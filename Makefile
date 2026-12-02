@@ -1,0 +1,33 @@
+# Convenience shortcuts for macOS/Linux. Windows: run the `uv run ...` commands from README.md.
+.PHONY: setup test demo view eval cad sheet vision compare check
+
+setup:            ## install deps + download MuJoCo models
+	uv sync --extra sim-extra
+	uv run python scripts/fetch_assets.py
+
+test:
+	uv run pytest
+
+demo:             ## sim pick-and-place with viewer
+	uv run python scripts/pick_place.py --object cube --viewer
+
+view:
+	uv run python scripts/view_scene.py --viewer
+
+eval:             ## batch sim evaluation, all objects
+	uv run python scripts/evaluate.py --trials 10
+
+cad:              ## export all fingertips to cad/out/
+	uv run python scripts/export_cad.py
+
+sheet:
+	uv run python scripts/make_marker_sheet.py
+
+vision:           ## sim vision -> grasp demo
+	uv run python scripts/vision_demo.py --execute
+
+compare:
+	uv run python scripts/compare_results.py logs/sim_trials.csv
+
+check:            ## robot laptop readiness (IP override: make check IP=172.16.0.2)
+	uv run python scripts/robot_check.py --robot-ip $(or $(IP),172.16.0.2)
