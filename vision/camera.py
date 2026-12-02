@@ -1,0 +1,115 @@
+"""Cameras behind one tiny interface: ``read() -> BGR uint8 image``.
+
+    cam = open_camera("0")            # webcam / MacBook camera (OpenCV)
+    cam = open_camera("realsense")    # Intel RealSense colour stream (needs pyrealsense2)
+    cam = open_camera("sim", env=env) # rendered MuJoCo "overhead" camera
+
+macOS: the first time, allow camera access for your terminal / VS Code
+(System Settings → Privacy & Security → Camera).
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+
+import cv2
+import numpy as np
+
+
+class Camera:
+    def read(self) -> np.ndarray:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class OpenCVCamera(Camera):
+    def __init__(self, index: int = 0, width: int = 1280, height: int = 720, warmup_frames: int = 5):
+        # DirectShow opens much faster than MSMF on Windows; AVFoundation is the macOS default.
+        backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+        self.cap = cv2.VideoCapture(index, backend)
+        if not self.cap.isOpened():
+            raise RuntimeError(
+                f"Cannot open camera {index}. Try another index (--camera 1), close other apps using it, "
+                "and on macOS grant camera permission to your terminal."
+            )
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        for _ in range(warmup_frames):  # auto-exposure settles
+            self.cap.read()
+
+    def read(self) -> np.ndarray:
+        ok, frame = self.cap.read()
+        if not ok:
+            raise RuntimeError("Camera read failed")
+        return frame
+
+    def close(self) -> None:
+        self.cap.release()
+
+
+class RealSenseCamera(Camera):
+    """Colour stream (+ aligned depth in metres via ``read_depth``)."""
+
+    def __init__(self, width: int = 1280, height: int = 720, fps: int = 30, depth: bool = True):
+        try:
+            import pyrealsense2 as rs
+        except ImportError as e:
+            raise ImportError("RealSense needs pyrealsense2: uv sync --extra realsense (Linux/Windows)") from e
+        self.rs = rs
+        self.pipe = rs.pipeline()
+        cfg = rs.config()
+        cfg.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
+        if depth:
+            cfg.enable_stream(rs.stream.depth, 848 if width > 640 else 640, 480, rs.format.z16, fps)
+        profile = self.pipe.start(cfg)
+        self.align = rs.align(rs.stream.color) if depth else None
+        self.depth_scale = profile.get_device().first_depth_sensor().get_depth_scale() if depth else None
+        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+        self.K = np.array([[intr.fx, 0, intr.ppx], [0, intr.fy, intr.ppy], [0, 0, 1]])
+        self._last_depth = None
+        for _ in range(15):
+            self.pipe.wait_for_frames()
+        time.sleep(0.1)
+
+    def read(self) -> np.ndarray:
+        frames = self.pipe.wait_for_frames()
+        if self.align is not None:
+            frames = self.align.process(frames)
+            d = frames.get_depth_frame()
+            self._last_depth = np.asanyarray(d.get_data()).astype(np.float32) * self.depth_scale if d else None
+        return np.asanyarray(frames.get_color_frame().get_data()).copy()
+
+    def read_depth(self) -> np.ndarray | None:
+        """Depth image [m] aligned to the last colour frame (None if depth disabled)."""
+        return self._last_depth
+
+    def close(self) -> None:
+        self.pipe.stop()
+
+
+class SimCamera(Camera):
+    def __init__(self, env, camera: str = "overhead", width: int = 1280, height: int = 960):
+        self.env, self.camera, self.width, self.height = env, camera, width, height
+        self.K = env.camera_intrinsics(camera, width, height)
+
+    def read(self) -> np.ndarray:
+        return self.env.render(self.camera, self.width, self.height)[:, :, ::-1].copy()
+
+
+def open_camera(spec: str = "0", env=None, **kw) -> Camera:
+    if spec == "sim":
+        if env is None:
+            raise ValueError("open_camera('sim') needs env=SimEnv")
+        return SimCamera(env, **kw)
+    if spec == "realsense":
+        return RealSenseCamera(**kw)
+    return OpenCVCamera(int(spec), **kw)

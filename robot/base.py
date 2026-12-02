@@ -31,7 +31,7 @@ class SafetyLimits:
     stock fingertips reach ~9 mm below the TCP.
     """
 
-    x: tuple[float, float] = (0.15, 0.85)
+    x: tuple[float, float] = (-0.2, 0.85)
     y: tuple[float, float] = (-0.6, 0.6)
     z_min: float = 0.005
     z_max: float = 0.9

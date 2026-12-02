@@ -251,15 +251,19 @@ def _add_cameras_and_lights(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:
 
 
 def _add_aruco(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:
+    """Flat ArUco markers on the table (visual only). ``side`` = black square side length.
+
+    Orientation: marker top points along robot +x (like the printed sheet placed with its
+    top edge away from the robot, sheet yaw = -90 deg; see vision/calibration.py).
+    """
     if not cfg.aruco_markers:
         return
-    from vision.aruco_markers import marker_texture_png
+    from vision.aruco_markers import QUIET_ZONE, marker_texture_png
 
     for mid, (x, y), side in cfg.aruco_markers:
-        png = marker_texture_png(mid)
         tex = spec.add_texture()
         tex.name = f"aruco_tex_{mid}"
-        tex.file = str(png)
+        tex.file = str(marker_texture_png(mid))
         tex.type = mujoco.mjtTexture.mjTEXTURE_2D
         mat = spec.add_material()
         mat.name = f"aruco_mat_{mid}"
@@ -267,11 +271,10 @@ def _add_aruco(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:
         g = spec.worldbody.add_geom()
         g.name = f"aruco_{mid}"
         g.type = mujoco.mjtGeom.mjGEOM_BOX
-        # The PNG includes a white quiet zone; see vision/aruco_markers.py.
-        g.size = [side / 2, side / 2, 0.0005]
+        half = side / 2 * (1 + 2 * QUIET_ZONE)  # texture includes the white quiet zone
+        g.size = [half, half, 0.0005]
         g.pos = [x, y, cfg.table_z + 0.0005]
-        # Rotate so the marker's image "up" points along +x (matches the printed sheet convention).
-        g.quat = [0.7071068, 0, 0, 0.7071068]
+        g.quat = [0.7071068, 0, 0, -0.7071068]
         g.material = mat.name
         g.contype = 0
         g.conaffinity = 0
@@ -306,6 +309,7 @@ def build_spec(cfg: SceneConfig | None = None) -> mujoco.MjSpec:
         s.size = [0.02, 0.0005, 0]
         s.type = mujoco.mjtGeom.mjGEOM_CYLINDER
         s.rgba = [0.1, 0.9, 0.1, 0.4]
+        s.group = 3  # hidden from camera renders by default (would confuse colour detection)
 
     return spec
 
