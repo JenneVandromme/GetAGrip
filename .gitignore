@@ -1,0 +1,27 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Generated outputs (regenerate with scripts/)
+cad/out/*
+!cad/out/.gitkeep
+logs/*
+!logs/.gitkeep
+results/
+*.mp4
+.cache/
+
+# Calibration files are per setup; commit them deliberately with `git add -f` if wanted
+vision/calib/*.json
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
