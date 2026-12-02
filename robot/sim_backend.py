@@ -33,6 +33,21 @@ class SimBackend(Robot):
         super().__init__(speed_factor=speed_factor, limits=limits)
         self.env = env if env is not None else SimEnv(scene, viewer=viewer)
         self._grasp_window: tuple[float, float] | None = None
+        self.fingertip_below_tcp = self._measure_fingertip_below_tcp()
+
+    def _measure_fingertip_below_tcp(self) -> float:
+        """Lowest point of the finger collision geometry below the TCP, at the home pose (TCP pointing down)."""
+        m, d = self.env.model, self.env.data
+        fingers = {m.body("hand_left_finger").id, m.body("hand_right_finger").id}
+        lowest = np.inf
+        for g in range(m.ngeom):
+            if m.geom_bodyid[g] not in fingers or not (m.geom_contype[g] or m.geom_conaffinity[g]):
+                continue
+            c, h = m.geom_aabb[g, :3], m.geom_aabb[g, 3:]
+            corners = c + h * np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+            world = d.geom_xpos[g] + corners @ d.geom_xmat[g].reshape(3, 3).T
+            lowest = min(lowest, world[:, 2].min())
+        return float(d.site("tcp").xpos[2] - lowest)
 
     # ------------------------------------------------------------ arm
     def _read_q(self) -> np.ndarray:

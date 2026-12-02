@@ -81,6 +81,10 @@ class SceneConfig:
     overhead_cam_xy: tuple[float, float] = (0.5, 0.0)
     timestep: float = 0.002
     with_table: bool = True
+    # Finger-object contact softness. MuJoCo's default (0.02 s) lets a 20 N grasp sink ~6 mm
+    # into the light fingers; 2 x timestep is the stiffest stable setting.
+    finger_contact_solref: tuple[float, float] | None = None  # None -> (2 * timestep, 1)
+    finger_contact_solimp: tuple[float, ...] = (0.95, 0.99, 0.001, 0.5, 2)
     finger_friction: float = 1.0
     """Sliding friction of the STOCK fingertip pads (rubber-ish). Custom tips use FingertipConfig.friction."""
     aruco_markers: list[tuple[int, tuple[float, float], float]] = field(default_factory=list)
@@ -189,6 +193,8 @@ def _add_finger_object_pairs(spec: mujoco.MjSpec, cfg: SceneConfig, object_bodie
                     roll = float(np.sqrt(g.friction[2] * og.friction[2]))
                     pair.friction = [mu, mu, tors, roll, roll]
                     pair.condim = 4
+                    pair.solref = list(cfg.finger_contact_solref or (max(2 * cfg.timestep, 0.002), 1.0))
+                    pair.solimp = list(cfg.finger_contact_solimp)
         for ob in object_bodies:
             ex = spec.add_exclude()
             ex.bodyname1 = finger

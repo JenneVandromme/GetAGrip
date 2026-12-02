@@ -68,6 +68,10 @@ class Robot(ABC):
     """Common robot API. Use as a context manager so the robot is always released."""
 
     name = "base"
+    # How far the fingertips reach below the TCP [m]. Stock Franka fingertips: ~9 mm.
+    # SimBackend measures it from the model; on the real robot set it per fingertip design
+    # (TODO(verify): measure with calipers, flange-to-tip minus 0.1034 m).
+    fingertip_below_tcp: float = 0.009
 
     def __init__(self, speed_factor: float = 0.2, limits: SafetyLimits | None = None, kin: Kinematics | None = None):
         self.speed_factor = speed_factor

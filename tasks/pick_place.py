@@ -35,9 +35,13 @@ class GraspParams:
     approach_height: float = 0.10  # above the grasp point
     open_margin: float = 0.02  # open this much wider than the object (total)
     grasp_depth: float = 0.025  # grasp at most this far below the object top
-    fingertip_below_tcp: float = 0.009  # TODO(verify per fingertip): how far the tips reach below the TCP
+    fingertip_below_tcp: float | None = None  # None -> robot.fingertip_below_tcp (sim: measured from the model)
     table_clearance: float = 0.002  # keep fingertip bottoms this far above the table
     table_z: float = 0.0
+    # Thicker/thinner printed tips shift the width the gripper reports (it measures at the finger
+    # carriage). width_offset = object width - reported width. Measure it once per fingertip by
+    # grasping a gauge block of known width (sim: custom tips here read ~3 mm narrow).
+    width_offset: float = 0.0
     grasp_speed: float = 0.05  # m/s
     grasp_force: float = 20.0  # N
     epsilon_inner: float = 0.01
@@ -62,10 +66,11 @@ class PickPlaceResult:
     phase_times: dict = field(default_factory=dict)
 
 
-def grasp_height(target: PickTarget, p: GraspParams) -> float:
+def grasp_height(target: PickTarget, p: GraspParams, fingertip_below_tcp: float = 0.009) -> float:
     top = target.z_center + target.height / 2
     z = max(target.z_center, top - p.grasp_depth)
-    return max(z, p.table_z + p.fingertip_below_tcp + p.table_clearance)
+    below = p.fingertip_below_tcp if p.fingertip_below_tcp is not None else fingertip_below_tcp
+    return max(z, p.table_z + below + p.table_clearance)
 
 
 def choose_grasp_quat(robot: Robot, pos, yaw: float) -> np.ndarray:
@@ -106,7 +111,7 @@ def pick_and_place(
             on_phase(name)
 
     try:
-        zg = grasp_height(target, p)
+        zg = grasp_height(target, p, robot.fingertip_below_tcp)
         grasp_pos = np.array([target.x, target.y, zg])
         above = grasp_pos + [0, 0, p.approach_height]
         quat = choose_grasp_quat(robot, grasp_pos, target.yaw)
@@ -117,7 +122,7 @@ def pick_and_place(
         robot.move_to_pose(grasp_pos, quat, speed_factor=slow, linear=True)
         phase("pregrasp")
         res.grasp_reported = robot.gripper_grasp(
-            target.width, p.grasp_speed, p.grasp_force, p.epsilon_inner, p.epsilon_outer
+            target.width - p.width_offset, p.grasp_speed, p.grasp_force, p.epsilon_inner, p.epsilon_outer
         )
         res.width_after_grasp = robot.get_state().gripper_width
         phase("grasp")
