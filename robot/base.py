@@ -131,7 +131,8 @@ class Robot(ABC):
             raise SafetyError(f"Joint target outside FR3 limits: {np.round(q, 3)}")
         self.limits.check_pos(self.kin.fk(q)[0])
         traj = JointTrajectory([self._read_q(), q], speed_factor or self.speed_factor)
-        self._execute(traj)
+        if traj.duration > 0:
+            self._execute(traj)
 
     def move_home(self, speed_factor: float | None = None) -> None:
         self.move_joints(self.kin.home, speed_factor)
@@ -158,7 +159,8 @@ class Robot(ABC):
         else:
             wps = np.array([q_now, self.kin.ik(pos, quat_wxyz, q_seed=q_now, posture_q=q_now)])
         traj = JointTrajectory(wps, speed_factor or self.speed_factor)
-        self._execute(traj)
+        if traj.duration > 0:
+            self._execute(traj)
 
     def plan_pose(self, pos, quat_wxyz, q_seed=None) -> np.ndarray:
         """IK only (no motion): useful to test reachability."""
