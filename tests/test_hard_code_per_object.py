@@ -169,12 +169,13 @@ def test_plan_cup_grasp_and_place_geometry():
     assert isinstance(plan, CupGraspPlan)
     # Approaches radially from base along [0, -1]
     assert np.allclose(plan.approach_dir, [0.0, -1.0])
-    # Pre-grasp is 10 cm before cup center, 10 cm above table_z
-    assert np.allclose(plan.T_pregrasp[:3, 3], [0.0, -0.40, table_z + 0.10])
-    # Grasp is 5 cm PAST cup center, 10 cm above table_z
-    assert np.allclose(plan.T_grasp[:3, 3], [0.0, -0.55, table_z + 0.10])
+    h = cfg.cup_grasp_height_m  # 7 cm
+    # Pre-grasp is 10 cm before cup center, cup_grasp_height_m above table_z
+    assert np.allclose(plan.T_pregrasp[:3, 3], [0.0, -0.40, table_z + h])
+    # Grasp is 5 cm PAST cup center, cup_grasp_height_m above table_z
+    assert np.allclose(plan.T_grasp[:3, 3], [0.0, -0.55, table_z + h])
     # Lift is 10 cm higher than grasp, wrist stays strictly horizontal (TCP z[2] == 0)
-    assert np.allclose(plan.T_lift[:3, 3], [0.0, -0.55, table_z + 0.20])
+    assert np.allclose(plan.T_lift[:3, 3], [0.0, -0.55, table_z + h + cfg.lift_height_m])
     for T in (plan.T_pregrasp, plan.T_grasp, plan.T_lift):
         assert np.isclose(T[2, 2], 0.0)
 
@@ -183,8 +184,8 @@ def test_plan_cup_grasp_and_place_geometry():
     assert isinstance(drop, CupPlacePlan)
     # Fingertips are 5 cm past target cup center along approach_dir ([0, -1]) -> y = -0.45
     assert np.allclose(drop.T_release[:2, 3], [0.20, -0.45])
-    # Release Z is 10 cm + release_clearance above table_z
-    assert np.isclose(drop.T_release[2, 3], table_z + 0.10 + cfg.release_clearance_m)
+    # Release Z is cup_grasp_height_m + release_clearance above table_z
+    assert np.isclose(drop.T_release[2, 3], table_z + h + cfg.release_clearance_m)
     # Retreat backs away horizontally (along -approach_dir = +y) to 10 cm before cup center
     assert np.allclose(drop.T_retreat[:2, 3], [0.20, -0.30])
     assert np.isclose(drop.T_retreat[2, 3], drop.T_release[2, 3])
@@ -447,3 +448,42 @@ def test_canonical_label():
     assert canonical_label("lid") == "lid"
     with pytest.raises(ValueError):
         canonical_label("banana")
+
+
+def test_lid_on_cup_plan_and_flow():
+    from tasks.hard_code_per_object import (
+        CUP_HEIGHT_M, LID2_TAP_M, LID2_UP_M, LID_CLOSE_PCT, LidOnCupPlan, execute_lid_on_cup, plan_lid_on_cup,
+    )
+
+    cfg = ScrapeGraspConfig()
+    table_z = -0.07
+    plan = plan_lid_on_cup([0.15, -0.45], [0.25, -0.40], table_z, arm_xy=[0.0, 0.0], cfg=cfg)
+    assert isinstance(plan, LidOnCupPlan)
+    # Centred on the lid, open fingertips 6 mm above the table, hand straight down
+    assert np.allclose(plan.T_touch[:3, 3], [0.15, -0.45, table_z + 0.006])
+    assert np.allclose(plan.T_touch[:3, 2], [0.0, 0.0, -1.0])
+    # Close: arm only rises (no sideways scrape), by exactly the fingertip drop at 52 %
+    rise = plan.comp.offset_at(plan.comp.duration)
+    assert np.allclose(rise[:2], 0.0)
+    assert np.isclose(rise[2], closed_z_offset_m(cfg.finger, 0.0, LID_CLOSE_PCT))
+    # Release: lid centre over cup centre, fingertips 1 cm above the 9.4 cm rim
+    assert np.allclose(plan.T_release[:2, 3], [0.25, -0.40])
+    assert np.isclose(plan.T_release[2, 3] - rise[2], table_z + CUP_HEIGHT_M + 0.01)
+
+    robot = _FakeRobot(arm_xy=(0.0, 0.0))
+    gripper = _FakeGripper(robot.events)
+
+    def fake_close(r, g, pl):  # no ServoCart in the fake: jump to the post-close pose
+        g.set_both(pl.comp.end, pl.comp.end)
+        r._tcp = pl.comp.pose_at(pl.comp.duration)
+
+    execute_lid_on_cup(robot, plan, gripper=gripper, cfg=cfg, close_fn=fake_close)
+    moves = [(e[0], float(e[1][2, 3])) for e in robot.events if e[0].startswith("move_")]
+    z_rel = plan.T_release[2, 3]
+    assert [m[0] for m in moves] == ["move_to_tcp_pose"] + ["move_linear_to_tcp_pose"] * 7
+    assert np.allclose([m[1] for m in moves][4:], [z_rel, z_rel + LID2_UP_M, z_rel + LID2_UP_M - LID2_TAP_M,
+                                                   z_rel + LID2_UP_M])
+    grips = [(e[1], e[2]) for e in robot.events if e[0] == "gripper_set_both"]
+    assert grips == [(0.0, 0.0), (LID_CLOSE_PCT, LID_CLOSE_PCT), (0.0, 0.0), (100.0, 100.0)]
+    speeds = [e[1] for e in robot.events if e[0] == "gripper_set_speed"]
+    assert 400 in speeds  # release at max speed

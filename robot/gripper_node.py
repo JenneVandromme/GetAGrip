@@ -71,6 +71,10 @@ class SimGripperBackend:
     def close(self, wait: bool = True) -> None:
         self.set_both(CLOSED, CLOSED, wait)
 
+    def grab_cup(self, wait: bool = True) -> None:
+        self.open(wait=True)
+        self.set_both(50.0, 50.0, wait)
+
     def set_speed(self, percent_per_s: float, finger: int | None = None) -> None:
         if percent_per_s <= 0:
             raise ValueError("speed must be > 0")
@@ -136,6 +140,8 @@ class GripperNode:
                 self.gripper.open(wait=wait)
             elif op == "close":
                 self.gripper.close(wait=wait)
+            elif op == "grab_cup":
+                self.gripper.grab_cup(wait=wait)
             elif op == "open_left":
                 self.gripper.open_left(wait=wait)
             elif op == "close_left":
@@ -200,6 +206,9 @@ class BusGripperClient:
 
     def close(self, wait: bool = True) -> None:
         self._cmd("close", wait=wait)
+
+    def grab_cup(self, wait: bool = True) -> None:
+        self._cmd("grab_cup", wait=wait)
 
     def set_left(self, percent: float, wait: bool = True) -> None:
         self._cmd("set_left", percent=_check(percent), wait=wait)
