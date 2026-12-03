@@ -33,3 +33,13 @@ Test objects, scoring/judging, schedule, deadlines, exact rules. When announced,
   (`uv sync`, `scripts/fetch_assets.py`). Do not add runtime downloads.
 * Python 3.12 via `uv`; pin new deps in `pyproject.toml`/`uv.lock` and regenerate
   `requirements.txt` (command in README). Run `uv run pytest` before pushing.
+
+## Hackathon mode (overrides the global "plan first / review" defaults)
+
+Speed beats polish: quick & dirty fixes are fine, good code still matters but efficiency comes first.
+
+* No reviewer agent / subagent reviews. Skip pre-commit unless something breaks.
+* Run only the quickest check that proves a change works (one test, one script run).
+* Don't propose a plan and wait for a go: pick the simplest approach, do it, say in one line what you did.
+  Ask only if truly ambiguous or risky for the hardware.
+* No refactors, abstractions or docs unless asked. Don't widen scope.

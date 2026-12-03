@@ -1,0 +1,11 @@
+{
+  "appId": "getagrip-zed-node",
+  "version": "1.0.0",
+  "platform": "linux",
+  "language": "python",
+  "entitlements": [
+    { "type": "camera", "mode": "direct" },
+    { "type": "gpu" },
+    { "type": "network", "mode": "host" }
+  ]
+}

@@ -75,3 +75,37 @@ def test_logger_roundtrip(tmp_path):
     df = load_trials(tmp_path / "t.csv")
     assert list(df["success"]) == [True, False]
     assert df["p_force"].iloc[0] == 20 and "new_column" in df
+
+
+def test_zed_camera_reads_frame_from_node():
+    import io
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from vision.camera import open_camera
+
+    buf = io.BytesIO()
+    depth = np.array([[0, 1500]], dtype=np.uint16)
+    np.savez(buf, color=np.zeros((1, 2, 3), np.uint8), depth=depth, K=np.eye(3), ts=0.0)
+    body = buf.getvalue()
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with open_camera(f"zed:127.0.0.1:{srv.server_port}") as cam:
+            assert cam.read().shape == (1, 2, 3)
+            d = cam.read_depth()
+            assert np.isnan(d[0, 0]) and d[0, 1] == 1.5
+            assert cam.K.shape == (3, 3)
+    finally:
+        srv.shutdown()
