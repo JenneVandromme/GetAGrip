@@ -83,3 +83,5 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   now as % of the arm's max with global override 100: `--table-speed 50` (MoveL down to / up from the table) and
   `--move-speed 80` (MoveJ to above, lift, shake). Script warns above 30 % and suggests halving for a first run.
   Replaces `--joint-speed/--linear-speed` in this script. ServoCart close is unaffected (follows the fingers).
+- 2026-12-03 15:55: at 150 deg the closed fingers show a small gap again; team decided to keep 150/150 for now
+  (re-measure later with `halberd_calibrate.py` if needed).
