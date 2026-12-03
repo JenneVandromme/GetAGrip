@@ -83,3 +83,10 @@ Measured object dimensions (cm):
   (`release_left_then_right`, `release_lid`, `release_both_fast`), `LID_CLOSE_PCT`, `LID2_CLOSE_SPEED`; the
   scrape and cup flows now call these helpers. Cup: `cup_grasp_height_m` 10 -> 7 cm (branch decision), order
   hover -> open -> approach -> squeeze (`squeeze_pct` = 50 %) -> lift (main opened before the pre-grasp move).
+- 2026-12-03 23:13: lid onto the cup (`plan_lid_on_cup`, `execute_lid_on_cup`, CLI `--object lid --xy <lid>
+  --cup-xy <cup>`, test script `--flow lid2`). Decided with Wolf: no scrape; centred over the lid with the fingers fully
+  open, open fingertips 6 mm above the table; close both to 52 % at 20 %/s while the arm only rises (new
+  `VerticalCompensation`, +16.8 mm, so the tips don't dig into the table); lift, carry the lid centre over the cup
+  centre, fingertips 1 cm above the rim (cup 9.4 cm); release both at max speed; up 5 cm; close fully; tap down 5 cm
+  and back up at 0.1 m/s. Lid detection is a placeholder (`locate_lid` raises): lid position typed, cup from
+  `--cup-xy` or the camera. Runs end to end in the sim; not run on the real arm. `table_demo` still skips the lid.

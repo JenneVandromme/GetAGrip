@@ -11,7 +11,11 @@ Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
     uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
     uv run python scripts/test_grasp_flow.py --flow scrape --no-arm   # no arm/camera: you move the gripper by hand
     uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, close to 52 %, release left, right, flick
-    uv run python scripts/test_grasp_flow.py --flow lid2 --no-arm     # lid v2: close to 52 % at 20 %/s, release both at max speed, up 10 cm, close, tap
+    uv run python scripts/test_grasp_flow.py --flow lid2 --no-arm     # lid v2 by hand
+    uv run python scripts/test_grasp_flow.py --flow lid2 --xy 0.15 -0.45 --cup-xy 0.25 -0.40 --table-z -0.0702
+        lid v2 = lid onto the cup: hover -> open -> down (open tips 6 mm above table) -> [y] close to 52 % at
+        20 %/s (arm only rises) -> lift -> over the cup -> 1 cm above the rim -> [y] release both at max speed
+        -> up 5 cm -> close fully -> tap (quickly down 5 cm and back up). --xy = lid (no lid detection yet).
 Without --flow the script asks which flow to run.
 """
 
@@ -48,6 +52,9 @@ from tasks.hard_code_per_object import (
     LID2_TAP_M,
     LID2_CLOSE_SPEED,
     print_plan,
+    LidOnCupPlan,
+    carry_lid_over_cup,
+    close_on_lid,
 )
 
 
@@ -123,11 +130,25 @@ def run_lid(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
     return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_lid)
 
 
-def run_lid2(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
-    """Lid v2: like the scrape flow, closes to ``LID_CLOSE_PCT`` at ``LID2_CLOSE_SPEED`` (cfg),
-    releases both fingers at once at max speed, then: arm up 10 cm, close both fingers fully,
-    tap (quickly down 10 cm and back up)."""
-    log = run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_both_fast)
+def run_lid2(robot, plan: LidOnCupPlan, gripper, cfg, args, q_hover) -> list[tuple]:
+    """Lid v2 = lid onto the cup (``execute_lid_on_cup`` with a y before the grab and before the release)."""
+    print("  -> hover over the lid");   move_to_hover(robot, plan, cfg, q_hover)
+    print("  -> open fingers");         open_fingers(gripper)
+    print("  -> down: open fingertips 6 mm above the table"); descend_to_table(robot, plan, cfg)
+    wait_for_y(f"CLOSE on the lid ({plan.comp.end:g} % at {plan.comp.speed:g} %/s)")
+    log: list[tuple] = []
+    if args.no_arm:  # no arm to rise: just close the fingers at the lid speed
+        if gripper is not None:
+            gripper.set_speed(plan.comp.speed)
+            gripper.set_both(plan.comp.end, plan.comp.end)
+    elif args.sim:  # fake SDK has no ServoCart: step straight to the post-close pose
+        _wait_move(robot.move_linear_to_tcp_pose(plan.comp.pose_at(plan.comp.duration),
+                                                 linear_speed=cfg.linear_speed), "sim_close", cfg.move_timeout_s)
+    else:
+        log = close_on_lid(robot, gripper, plan, cfg)
+    print("  -> lift, over the cup, down to 1 cm above the rim"); carry_lid_over_cup(robot, plan, cfg)
+    wait_for_y("RELEASE (both at max speed)")
+    release_both_fast(gripper)
     print(f"  -> up {LID2_UP_M * 100:g} cm");        move_vertical(robot, LID2_UP_M, cfg, step_name="lid2_up")
     print("  -> close both fingers fully");          close_fingers(gripper)
     print(f"  -> tap: quickly down {LID2_TAP_M * 100:g} cm and back up")
@@ -143,6 +164,7 @@ def main() -> None:
     p.add_argument("--flow", choices=tuple(FLOWS), help="which flow to test (asked if omitted)")
     p.add_argument("--object", default=None, help="scrape: bord / onderlegger / serviette (default bord)")
     p.add_argument("--xy", type=float, nargs=2, metavar=("X", "Y"), help="object centre in robot base frame [m]")
+    p.add_argument("--cup-xy", type=float, nargs=2, metavar=("X", "Y"), help="lid2: cup centre to put the lid on [m]")
     p.add_argument("--table-z", type=float, default=0.0, help="table surface z [m] (default 0.0)")
     p.add_argument("--yaw-deg", type=float, default=None, help="serviette long-axis yaw [deg]")
     p.add_argument("--from-json", default=None, help="take the object from logs/objects.json instead of --xy")
@@ -163,20 +185,27 @@ def main() -> None:
     label = "cup" if args.flow == "cup" else (args.object or "bord")
     if args.flow == "cup" and args.object and args.object not in ("cup", "coffee_cup"):
         raise SystemExit("--flow cup only grabs a cup: drop --object")
-    if args.flow in ("lid", "lid2"):
+    if args.flow == "lid":
         if not args.no_arm:
-            raise SystemExit(f"--flow {args.flow}: arm planning for the lid isn't there yet, use --no-arm")
+            raise SystemExit("--flow lid: by hand only (--no-arm); the lid on the arm is --flow lid2")
         label = "bord"  # by hand only the finger steps matter; reuse a flat-object plan
-    if args.xy is None and args.from_json is None:
+    if args.flow == "lid2":
+        label = "lid"
+        if args.no_arm and args.cup_xy is None:
+            args.cup_xy = (0.30, -0.30)  # dummy: by hand only the order of the steps matters
+        if args.cup_xy is None and args.from_json is None:
+            raise SystemExit("--flow lid2: give the cup position with --cup-xy X Y")
+    if args.xy is None and (args.from_json is None or args.flow == "lid2"):
         if not args.no_arm:
-            raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)")
+            raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)" if args.flow != "lid2"
+                             else "--flow lid2: give the lid position with --xy X Y (no lid detection yet)")
         args.xy = (0.40, -0.20)  # dummy position: only the order of the steps matters by hand
 
     cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0,
                             finger_end_pct=LID_CLOSE_PCT if args.flow in ("lid", "lid2") else 100.0,
                             finger_speed=LID2_CLOSE_SPEED if args.flow == "lid2" else 150.0)
     target_args = SimpleNamespace(camera=None, from_json=args.from_json, object=label, xy=args.xy,
-                                  table_z=args.table_z, yaw_deg=args.yaw_deg)
+                                  table_z=args.table_z, yaw_deg=args.yaw_deg, cup_xy=args.cup_xy)
 
     if args.no_arm:
         run_by_hand(args, cfg, target_args)
@@ -190,7 +219,7 @@ def main() -> None:
 
         arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
         plan = _load_target_from_args(target_args, arm_xy=arm_xy, cfg=cfg)
-        if (args.flow == "cup") != isinstance(plan, CupGraspPlan):
+        if (args.flow == "cup") != isinstance(plan, CupGraspPlan) or (args.flow == "lid2") != isinstance(plan, LidOnCupPlan):
             raise SystemExit(f"Selected object {plan.label!r} does not match --flow {args.flow}")
         print()
         print_plan(plan, cfg)
