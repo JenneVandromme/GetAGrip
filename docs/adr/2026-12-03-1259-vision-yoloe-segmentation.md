@@ -42,3 +42,7 @@ no background capture.
 - 2026-12-03 12:59: photo test (7 objects found, touching doily/plate split), synthetic segmenter test
   (doily mislabelled "paper_plate" corrected by height), fake-ZED-node end-to-end run of
   `locate_objects.py --camera zed:127.0.0.1:8555`; full suite 48 passed.
+- 2026-12-03 13:08: rebased on main (Fairino arm, Halberd gripper); 57 tests pass. The arm is a Fairino
+  FR3: output (robot base frame, metres, radians) matches airo's `get_tcp_pose` units, but
+  `calibrate_camera.py --touch` still uses the Franka backend, so calibrate with `--sheet-origin` (or
+  add a Fairino touch-off). Worktree moved to `.claude/worktrees/vision-localize`.

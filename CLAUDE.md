@@ -77,9 +77,8 @@ thin nodes (camera server, servo/gripper firmware). Keep code runnable without t
 
 * `main`: shared base.
 * `vision/localize`: 3D localisation of the test objects (paper plate, napkin, coffee cup,
-  onderleggertje) from the ZED: `vision/locate.py`, `scripts/locate_objects.py`. Checked out in
-  the separate worktree `../GetAGrip-vision`; don't switch branches in the main checkout, other
-  agents share it.
+  onderleggertje) from the ZED: YOLOE segmentation + depth, `vision/locate.py`,
+  `scripts/locate_objects.py`. Worktree `.claude/worktrees/vision-localize`.
 
 **Agents always work in a git worktree placed in `.claude/worktrees/`** (e.g.
 `git worktree add .claude/worktrees/<name> -b <branch>`), never directly in the main checkout. This
