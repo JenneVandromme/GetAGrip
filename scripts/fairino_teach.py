@@ -88,7 +88,8 @@ def cmd_record(robot, sdk, args) -> None:
                 continue
             q = np.round(np.degrees(robot.get_joint_configuration()), 2).tolist()
             poses.append(q)
-            print(f"saved pose {len(poses)}: {q}")
+            xyz = np.round(robot.get_tcp_pose()[:3, 3] * 1000, 1)
+            print(f"saved pose {len(poses)}: {q}  TCP xyz [mm] {xyz.tolist()} (z up: bigger z = higher)")
     finally:
         if args.drag:
             sdk.DragTeachSwitch(0)

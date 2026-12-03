@@ -13,7 +13,8 @@ time-of-flight). It mounts on the arm through the Halberd flange + bayonet conne
 **Current state (2026-12-03)**
 - Our board runs the two-finger BLE firmware `src/main.cpp`, advertising as **MEGAGRIPPER**.
 - Left finger = servo on **SERVO 1**, right finger = servo on **SERVO 2**.
-- Calibrated: left open 0° / closed 144°, right open 0° / closed 145° (500-2500 µs scale),
+- Calibrated: left open 0° / closed 150°, right open 0° / closed 150° (500-2500 µs scale; closed raised from
+  144/145 on 2026-12-03 after a hardware change),
   in `firmware/halberd/include/fingers_calibration.h`.
 - Teammates control it from Python with `HalberdFingers` (§5): open/close each finger, or 0-100 %.
 - The factory firmware is backed up in `firmware/halberd/factory/` (§3).
@@ -148,7 +149,7 @@ fingers; losing the BLE connection does the same.
 ### Calibrating "fully open" / "fully closed"
 
 What 0 % and 100 % mean is set **per finger in the firmware**, in `firmware/halberd/include/fingers_calibration.h` (`LEFT_OPEN_DEG`, `LEFT_CLOSED_DEG`, `RIGHT_OPEN_DEG`,
-`RIGHT_CLOSED_DEG`, plus servo pins and pulse range; default/max speed is in `src/main.cpp`). Current values (left 0/144, right 0/145, on a 500-2500 us scale) were measured on
+`RIGHT_CLOSED_DEG`, plus servo pins and pulse range; default/max speed is in `src/main.cpp`). Current values (left 0/150, right 0/150, on a 500-2500 us scale; 150 set by the team after a hardware change) were measured on
 our build on 2026-12-03. Re-check after any mechanical change (e.g. re-seating a gear):
 
 1. USB cable in, then `uv run python scripts/halberd_calibrate.py`
