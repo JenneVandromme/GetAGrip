@@ -42,6 +42,9 @@ class Detection:
     length: float | None = None  # long side [m]
     width: float | None = None  # short side [m]
     closing_yaw: float | None = None  # rad, direction ACROSS the short side (finger closing direction)
+    # filled by vision/locate.py (RGB-D):
+    height: float | None = None  # object top above the table [m]
+    polygon: np.ndarray | None = field(default=None, repr=False)  # footprint hull, Nx2 robot-frame xy [m]
 
 
 class ColorDetector:

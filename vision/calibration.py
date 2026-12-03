@@ -74,6 +74,8 @@ class TableCalibration:
     # Optional, for parallax correction of tall objects (objects' top faces appear shifted):
     camera_xy: tuple[float, float] | None = None  # point on the table right below the camera [m]
     camera_height: float | None = None  # camera height above the table [m]
+    # RGB-D cameras (ZED/RealSense): full camera pose, 4x4 camera frame -> robot base frame (from solvePnP).
+    T_base_cam: list | None = None
 
     @property
     def Hm(self) -> np.ndarray:
@@ -131,6 +133,34 @@ def calibrate(bgr: np.ndarray, refs: dict[int, MarkerRef], use_corners: bool = T
     rms = float(np.sqrt(np.mean(np.sum((pred - tb) ** 2, axis=1)))) * 1000
     h, w = bgr.shape[:2]
     return TableCalibration(H=H.tolist(), image_size=(w, h), rms_error_mm=round(rms, 2), n_points=len(px), **extra)
+
+
+def camera_pose_from_markers(bgr: np.ndarray, refs: dict[int, MarkerRef], K, table_z: float = 0.0):
+    """solvePnP on the table markers -> (T_base_cam 4x4, reprojection RMS [px]). Assumes a rectified image (ZED)."""
+    found = detect_markers(bgr)
+    obj, img = [], []
+    for mid, ref in refs.items():
+        if mid not in found:
+            continue
+        if ref.corners is not None:
+            obj += [(x, y, table_z) for x, y in ref.corners]
+            img += list(found[mid])
+        else:
+            obj.append((*ref.center, table_z))
+            img.append(found[mid].mean(axis=0))
+    if len(obj) < 4:
+        raise RuntimeError(f"Need >= 4 marker points for the camera pose, found markers {sorted(found)}")
+    obj, img, K = np.array(obj, np.float64), np.array(img, np.float64), np.asarray(K, np.float64)
+    ok, rvec, tvec = cv2.solvePnP(obj, img, K, None, flags=cv2.SOLVEPNP_IPPE)
+    if not ok:
+        raise RuntimeError("solvePnP failed")
+    rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, None, rvec, tvec)
+    proj, _ = cv2.projectPoints(obj, rvec, tvec, K, None)
+    rms = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - img) ** 2, axis=1))))
+    T_cam_base = np.eye(4)
+    T_cam_base[:3, :3] = cv2.Rodrigues(rvec)[0]
+    T_cam_base[:3, 3] = tvec.ravel()
+    return np.linalg.inv(T_cam_base), rms
 
 
 def draw_markers(bgr: np.ndarray) -> np.ndarray:
