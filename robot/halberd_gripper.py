@@ -82,6 +82,50 @@ class HalberdFingers:
         self.open(wait=True)
         self.set_both(50, 50, wait)
 
+    def move_pose(self, pose_name: str, wait: bool = True) -> None:
+        """Execute a firmware-declared named pose (e.g. 'open', 'cup', 'release_wiggle', 'grasp_gentle')."""
+        client = self._g.client
+        seq = client.move_pose(pose_name)
+        self._wait_command(seq, f"pose {pose_name!r}", wait)
+        self._emit_telemetry()
+
+    def release_wiggle(self, wait: bool = True) -> None:
+        """Anti-stick release for napkins/doilies/lids (uses firmware pose if available, else software flick)."""
+        if "release_wiggle" in self.poses:
+            self.move_pose("release_wiggle", wait=wait)
+            return
+        self.set_speed(400)
+        self.set_right(10.0, wait=True)
+        self.set_both(0.0, 0.0, wait=True)
+        self.set_right(45.0, wait=True)
+        self.set_right(0.0, wait=wait)
+
+    def grasp_gentle(self, effort_pct: float = 40.0, wait: bool = True) -> None:
+        """Force-regulated gentle close (uses firmware pressure control if present, else smooth 50 % close)."""
+        _check(effort_pct)
+        if "grasp_gentle" in self.poses:
+            self.set_effort(effort_pct)
+            self.move_pose("grasp_gentle", wait=wait)
+            return
+        self.set_speed(60)
+        self.set_both(50.0, 50.0, wait=wait)
+
+    def handshake_grip(self, wait: bool = True) -> None:
+        """Soft 35 % handshake grip (uses firmware pose if declared)."""
+        if "handshake" in self.poses:
+            self.move_pose("handshake", wait=wait)
+            return
+        self.set_speed(80)
+        self.set_both(35.0, 35.0, wait=wait)
+
+    def set_effort(self, percent: float, finger: int | None = None) -> None:
+        """Target grasp effort in 0..100 % for force-regulated firmware modes."""
+        val = _check(percent)
+        if not hasattr(self._g, "set_effort"):
+            return
+        for axis in (LEFT, RIGHT) if finger is None else (finger,):
+            self._g.set_effort(axis, val)
+
     # -- 0..100 % ---------------------------------------------------------------------------
     def set_left(self, percent: float, wait: bool = True) -> None:
         """Left finger to `percent` (0 = fully open, 100 = fully closed)."""
@@ -103,6 +147,44 @@ class HalberdFingers:
             self._g.set_speed(axis, float(percent_per_s))
 
     # -- state ------------------------------------------------------------------------------
+    @property
+    def poses(self) -> tuple[str, ...]:
+        """Named poses declared by the connected firmware."""
+        return tuple(getattr(self._g, "poses", ()) or ())
+
+    @property
+    def sensors(self) -> dict[str, float]:
+        """Latest sensor readings keyed by descriptor name (e.g. {'tof': 42.0, 'pressure': 2.81})."""
+        descs = getattr(self._g, "sensors", ()) or ()
+        if not descs:
+            return {}
+        try:
+            vals = self._g.sensor_values
+        except Exception:
+            return {}
+        return {d.name: float(v) for d, v in zip(descs, vals)}
+
+    @property
+    def tof_mm(self) -> float | None:
+        """Latest VL53L4CD time-of-flight distance [mm], or None if no ToF sensor is attached."""
+        val = self.sensors.get("tof")
+        return None if (val is None or val < 0.0) else float(val)
+
+    @property
+    def pressure_v(self) -> float | None:
+        """Latest pressure sensor voltage [V], or None if not exposed."""
+        val = self.sensors.get("pressure")
+        return None if val is None else float(val)
+
+    def is_grasped(self) -> bool:
+        """True when firmware sensor fusion reports an object is grasped."""
+        fn = getattr(self._g, "is_an_object_grasped", None)
+        return bool(fn()) if callable(fn) else False
+
+    @property
+    def is_connected(self) -> bool:
+        return bool(getattr(self._g.client, "is_connected", True))
+
     @property
     def left(self) -> float:
         """Current left finger position in % (0 = open, 100 = closed)."""
@@ -128,23 +210,39 @@ class HalberdFingers:
         self._g.disconnect()
 
     # -- internals --------------------------------------------------------------------------
-    def _move(self, targets: dict[int, float], wait: bool) -> None:
-        client = self._g.client
-        seq = client.move_axes(targets)
+    def _emit_telemetry(self, targets: dict[int, float] | None = None) -> None:
         from ui.telemetry import send  # no-op unless started from the UI (launch.py)
 
-        send({"fingers": {("left" if k == 0 else "right"): float(v) for k, v in targets.items()}})
+        if targets is not None:
+            f = {("left" if k == 0 else "right"): float(v) for k, v in targets.items()}
+        else:
+            f = {"left": float(self.left), "right": float(self.right)}
+        payload: dict = {"fingers": f}
+        s = self.sensors
+        if s:
+            payload["gripper_sensors"] = s
+            payload["grasped"] = self.is_grasped()
+        send(payload)
+
+    def _wait_command(self, seq: int, label: str, wait: bool) -> None:
         if not wait:
             return
+        client = self._g.client
         deadline = time.monotonic() + self.timeout
         while not client.is_command_terminal(seq):
             if time.monotonic() > deadline:
-                raise TimeoutError(f"Fingers did not reach {targets} within {self.timeout} s")
+                raise TimeoutError(f"Gripper {label} did not finish within {self.timeout} s")
             time.sleep(0.01)
         if client.command_status(seq) != CommandStatus.DONE:
             if not client.is_connected:
                 raise HalberdConnectionError("Lost the BLE connection to the gripper during the move")
-            raise RuntimeError(f"Gripper move {targets} did not complete ({client.command_status(seq).name})")
+            raise RuntimeError(f"Gripper {label} did not complete ({client.command_status(seq).name})")
+
+    def _move(self, targets: dict[int, float], wait: bool) -> None:
+        client = self._g.client
+        seq = client.move_axes(targets)
+        self._emit_telemetry(targets)
+        self._wait_command(seq, f"move {targets}", wait)
 
 
 def _check(percent: float) -> float:
