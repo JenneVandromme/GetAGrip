@@ -67,3 +67,10 @@ Measured object dimensions (cm):
   past cup center, squeezes to `CUP_DIAMETER_BOTTOM_M` (4.7 cm -> 50.0 %), keeps wrist strictly
   horizontal via `MoveL` throughout lift/transit/drop/retreat; enabled in `tasks/table_demo.py`
   (`lid` remains `NotImplementedError`); 29 tests passing.
+- 2026-12-03 22:33: ran full `tasks/table_demo.py --sim` end-to-end on the MuJoCo Fairino FR3
+  simulator with fake detections (`logs/sim_fake_objects.json`). Discovered exact Fairino FR3
+  reach envelopes: vertical flat-object grasps work across `r in [0.30, 0.54] m`, while horizontal
+  cup grasps need `r_cup in [0.58, 0.65] m` because the 310 mm flange+tool reaches forward (the
+  old `coffee_cup` target `(0.22, -0.36)` failed IK on pre-grasp!). Updated `TABLE_SETTING_TARGETS`
+  in `tasks/table_demo.py` to reachable poses; full set -> interactive point -> reverse cleanup
+  completed with 0 faults and 31/31 tests passing.

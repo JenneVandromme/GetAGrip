@@ -68,13 +68,14 @@ class ObjectPose:
 
 
 # Onderlegger and paper_plate share the exact same center point (plate sits on top of onderlegger).
-PLATE_CENTER_XY = (0.05, -0.50)
+PLATE_CENTER_XY = (0.05, -0.45)
 
 TABLE_SETTING_TARGETS: dict[str, ObjectPose] = {
     "onderleggertje": ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_plate":    ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
-    "paper_napkin":   ObjectPose(x=-0.18, y=-0.50, yaw=float(np.radians(90.0))),  # long side along Y
-    "coffee_cup":     ObjectPose(x=0.22, y=-0.36),                                # horizontal side grasp
+    "paper_napkin":   ObjectPose(x=-0.16, y=-0.45, yaw=float(np.radians(90.0))),  # long side along Y
+    # Cup uses a horizontal wrist (310 mm flange+tool reaches forward), so r ~ 0.58-0.65 m is ideal.
+    "coffee_cup":     ObjectPose(x=0.18, y=-0.58),                                # horizontal side grasp
 }
 
 # Exact order for setting the table; cleanup runs in the reverse order.
