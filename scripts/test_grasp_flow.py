@@ -9,6 +9,7 @@ Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
     uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --table-z 0.0
     uv run python scripts/test_grasp_flow.py --flow scrape --object bord --xy 0.30 -0.40 --table-z 0.0 --hover-mm 20
     uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
+    uv run python scripts/test_grasp_flow.py --flow scrape --no-arm   # no arm/camera: you move the gripper by hand
 Without --flow the script asks which flow to run.
 """
 
@@ -49,13 +50,38 @@ def wait_for_y(what: str) -> None:
             raise KeyboardInterrupt
 
 
+class HandArm:
+    """Stand-in for the arm (--no-arm): every arm move waits for you to do it by hand and press Enter."""
+
+    def __init__(self) -> None:
+        self.T = np.eye(4)
+
+    def _by_hand(self, T):
+        input("    (by hand) do this step, then press Enter ")
+        self.T = np.asarray(T, dtype=float)
+        return SimpleNamespace(wait=lambda timeout=None: SimpleNamespace(name="SUCCEEDED"))
+
+    def move_to_tcp_pose(self, T, **_):
+        return self._by_hand(T)
+
+    def move_linear_to_tcp_pose(self, T, **_):
+        return self._by_hand(T)
+
+    def get_tcp_pose(self):
+        return self.T
+
+
 def run_scrape(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
     print("  -> hover");                 move_to_hover(robot, plan, cfg, q_hover)
     print("  -> open fingers");          open_fingers(gripper, plan.comp.start)
     print("  -> descend to table");      descend_to_table(robot, plan, cfg)
     wait_for_y("CLOSE (compensated close)")
     log: list[tuple] = []
-    if args.sim:  # fake SDK has no ServoCart: step straight to the post-close pose
+    if args.no_arm:  # no arm to compensate: just close both fingers at the compensated-close speed
+        if gripper is not None:
+            gripper.set_speed(cfg.finger_speed)
+            gripper.set_both(plan.comp.end, plan.comp.end)
+    elif args.sim:  # fake SDK has no ServoCart: step straight to the post-close pose
         _wait_move(robot.move_linear_to_tcp_pose(plan.comp.pose_at(plan.comp.duration),
                                                  linear_speed=cfg.linear_speed), "sim_close", cfg.move_timeout_s)
     else:
@@ -90,6 +116,7 @@ def main() -> None:
     p.add_argument("--from-json", default=None, help="take the object from logs/objects.json instead of --xy")
     p.add_argument("--hover-mm", type=float, default=0.0, help="scrape: stop this many mm above the table (first test: 20)")
     p.add_argument("--no-lift", action="store_true", help="don't lift between grip and release")
+    p.add_argument("--no-arm", action="store_true", help="no arm/camera: gripper only, you do the arm moves by hand")
     p.add_argument("--ip", default="192.168.58.2")
     p.add_argument("--sim", action="store_true", help="simulated arm, no gripper")
     p.add_argument("--viewer", action="store_true", help="with --sim: MuJoCo viewer")
@@ -105,11 +132,17 @@ def main() -> None:
     if args.flow == "cup" and args.object and args.object not in ("cup", "coffee_cup"):
         raise SystemExit("--flow cup only grabs a cup: drop --object")
     if args.xy is None and args.from_json is None:
-        raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)")
+        if not args.no_arm:
+            raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)")
+        args.xy = (0.40, -0.20)  # dummy position: only the order of the steps matters by hand
 
     cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0)
     target_args = SimpleNamespace(camera=None, from_json=args.from_json, object=label, xy=args.xy,
                                   table_z=args.table_z, yaw_deg=args.yaw_deg)
+
+    if args.no_arm:
+        run_by_hand(args, cfg, target_args)
+        return
 
     with connect(args.ip, args.sim, args.viewer) as robot:
         sdk = robot.robot
@@ -157,6 +190,28 @@ def main() -> None:
                 save_log(log, SimpleNamespace(period=cfg.period))
             if gripper is not None:
                 gripper.disconnect()
+
+
+def run_by_hand(args, cfg, target_args) -> None:
+    """--no-arm: gripper over BLE, arm steps done by hand."""
+    from robot.halberd_gripper import HalberdFingers
+
+    plan = _load_target_from_args(target_args, arm_xy=None, cfg=cfg)
+    gripper = None
+    if not args.no_gripper:
+        print(f"Connecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
+        gripper = HalberdFingers.connect(args.gripper_name)
+    print(f"\n{args.flow} flow by hand (fingers will move; keep your fingers clear of the jaws).")
+    try:
+        (run_cup if args.flow == "cup" else run_scrape)(HandArm(), plan, gripper, cfg, args, None)
+        print("Done.")
+    except KeyboardInterrupt:
+        if gripper is not None:
+            gripper.stop()
+        print("Stopped.")
+    finally:
+        if gripper is not None:
+            gripper.disconnect()
 
 
 if __name__ == "__main__":
