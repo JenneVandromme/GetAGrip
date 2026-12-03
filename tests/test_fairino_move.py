@@ -13,8 +13,35 @@ except RuntimeError:
 
 from robot.base import SafetyError  # noqa: E402
 from robot.fairino_arm import FairinoArm, FairinoSafetyLimits  # noqa: E402
-from tasks.fairino_move import MoveParams, compute_grasp_pose, move_to_object, target_from_xyz  # noqa: E402
+from tasks.fairino_move import (  # noqa: E402
+    CLOSING_AXES,
+    MoveParams,
+    choose_strategy,
+    compute_grasp_pose,
+    move_to_object,
+    target_from_xyz,
+    tcp_pose_for_closing_axis,
+)
 from vision.api import load_json, save_json  # noqa: E402
+
+
+class _FakeGripper:
+    """Minimal HalberdFingers stub recording open/close/speed calls."""
+
+    def __init__(self):
+        self.left = 0.0
+        self.right = 0.0
+        self.calls = []
+
+    def set_speed(self, pct_per_s: float):
+        self.calls.append(("speed", pct_per_s))
+
+    def set_both(self, left: float, right: float, wait: bool = True):
+        self.left, self.right = float(left), float(right)
+        self.calls.append(("both", self.left, self.right, wait))
+
+    def stop(self):
+        self.calls.append(("stop",))
 
 
 def test_compute_grasp_pose_conventions():
@@ -96,3 +123,57 @@ def test_move_to_object_from_json_end_to_end(tmp_path):
         sdk = arm.sdk
 
     assert sdk.robot_state_pkg.robot_mode == 1  # returned to manual mode on exit
+
+
+def test_closing_axis_and_strategy_selection():
+    for ax_name, ax_vec in CLOSING_AXES.items():
+        r_xy = np.array([0.30, 0.10])
+        l_xy = np.array([0.37, 0.10])  # left -> right points along world -x
+        T = tcp_pose_for_closing_axis(r_xy, l_xy, tip_z=0.005, closing_axis=ax_name)
+        assert np.allclose(T[:3, 2], [0, 0, -1], atol=1e-6)
+        assert np.allclose(T[:3, :3] @ np.array(ax_vec), [-1.0, 0.0, 0.0], atol=1e-6)
+        assert np.isclose(np.linalg.det(T[:3, :3]), 1.0)
+
+    assert choose_strategy(target_from_xyz(0.3, 0.0, 0.01, label="paper_plate"), MoveParams()) == "scrape"
+    assert choose_strategy(target_from_xyz(0.3, 0.0, 0.01, label="onderleggertje"), MoveParams()) == "scrape"
+    assert choose_strategy(target_from_xyz(0.3, 0.0, 0.01, label="paper_napkin"), MoveParams()) == "scrape"
+    assert choose_strategy(target_from_xyz(0.3, 0.0, 0.11, label="coffee_cup"), MoveParams()) == "topdown"
+
+
+def test_scrape_compensated_close_end_to_end(tmp_path):
+    # Test flat napkin on real negative table height (-0.070 m) with JSON round-trip + fake gripper
+    napkin = target_from_xyz(
+        0.32,
+        -0.08,
+        -0.066,
+        yaw_rad=0.4,
+        table_z=-0.070,
+        label="paper_napkin",
+        size=(0.197, 0.103, 0.004),
+    )
+    loaded = load_json(save_json([napkin], tmp_path / "objects.json"))
+    grip = _FakeGripper()
+    seen_touch = {}
+
+    def on_touch(arm, obj):
+        seen_touch["tcp"] = arm.get_tcp_pose()
+
+    with FairinoArm(sim=True, speed_pct=80, joint_speed=1.5, linear_speed=0.5) as arm:
+        res = move_to_object(
+            arm,
+            loaded[0],
+            params=MoveParams(finger_speed=300.0, arm_lag=0.02, finger_delay=0.005),
+            gripper=grip,
+            on_at_grasp=on_touch,
+            place_xy=(0.24, -0.22),
+        )
+        assert res.strategy == "scrape"
+        assert res.reached_phases == ["approach", "grasp_pose", "close", "lift", "move", "place", "retreat"]
+        # Touch pose sits at table_z + table_clearance = -0.065 m, pointing straight down
+        assert seen_touch["tcp"][2, 3] == pytest.approx(-0.065, abs=0.003)
+        assert np.allclose(seen_touch["tcp"][:3, 2], [0, 0, -1], atol=0.02)
+        # Gripper sequence: open (0%) -> compensated close (100%) -> open at place (0%)
+        both_cmds = [c for c in grip.calls if c[0] == "both"]
+        assert both_cmds[0][:3] == ("both", 0.0, 0.0)
+        assert both_cmds[1] == ("both", 100.0, 100.0, False)
+        assert both_cmds[-1][:3] == ("both", 0.0, 0.0)

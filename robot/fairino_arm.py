@@ -362,6 +362,90 @@ class FairinoArm:
             raise RuntimeError(f"MoveJ(IK) did not reach target ({status}); fault {self.status()['fault']}")
         return T_resolved
 
+    def validate_poses(self, poses: list[np.ndarray], q_seed_rad: np.ndarray | None = None) -> np.ndarray:
+        """Verify every pose in ``poses`` is inside safety limits and IK-reachable. Returns final q_rad."""
+        q = self.current_joints_rad() if q_seed_rad is None else np.asarray(q_seed_rad, float)
+        for T in poses:
+            q, _ = self.solve_ik(_orthonormalize_se3(T), q_seed_rad=q, allow_flip=False)
+        return q
+
+    def stream_compensated_close(
+        self,
+        comp,
+        gripper=None,
+        period: float = 0.008,
+        arm_lag: float = 0.085,
+        finger_delay: float = 0.01,
+    ) -> np.ndarray:
+        """Stream ``FingerCompensation`` TCP poses via ``ServoCart`` synced with ``HalberdFingers``.
+
+        Returns the final TCP pose ``comp.pose_at(comp.duration)``.
+        """
+        if not 0.001 <= period <= 0.016:
+            raise ValueError(f"ServoCart period must be 0.001..0.016 s, got {period}")
+        samples = [comp.pose_at(float(t)) for t in np.linspace(0.0, comp.duration, 11)]
+        q_end = self.validate_poses(samples)
+        T_end = _orthonormalize_se3(comp.pose_at(comp.duration))
+
+        if self.dry_run:
+            print(
+                f"[dry-run] ServoCart compensated close {comp.start:g}->{comp.end:g}% "
+                f"({comp.duration:.2f}s, fixed={comp.fixed}) -> end xyz={np.round(T_end[:3, 3], 3).tolist()}"
+            )
+            self._dry_run_q_rad = q_end
+            return T_end
+
+        self._ensure_armed()
+        off_mm = float(np.linalg.norm(self.get_tcp_pose()[:3, 3] - comp.T_start[:3, 3]) * 1000.0)
+        if off_mm > 3.0:
+            raise RuntimeError(f"Arm is {off_mm:.1f} mm away from compensated close start pose: refusing ServoCart")
+
+        to_fairino = self.robot._convert_homogeneous_pose_to_fairino_pose
+        send_at = max(0.0, arm_lag - finger_delay)
+        shift = max(0.0, finger_delay - arm_lag)
+        extra_tail = 0.02 if self.sim else (arm_lag + 0.3)
+        end_t = send_at + comp.duration + shift + extra_tail
+
+        if gripper is not None:
+            gripper.set_speed(comp.speed)
+
+        err = self.sdk.ServoMoveStart()
+        if err not in (0, None):
+            raise RuntimeError(f"ServoMoveStart returned error code {err}")
+        try:
+            sent = False
+            t0 = tick = time.perf_counter()
+            while (t := time.perf_counter() - t0) < end_t:
+                if not sent and t >= send_at:
+                    if gripper is not None:
+                        gripper.set_both(comp.end, comp.end, wait=False)
+                    sent = True
+                T = _orthonormalize_se3(comp.pose_at(t - shift))
+                err = self.sdk.ServoCart(0, to_fairino(T).tolist(), [0.0] * 4, cmdT=period)
+                if err not in (0, None):
+                    raise RuntimeError(f"ServoCart returned error code {err}")
+                tick += period
+                time.sleep(max(0.0, tick - time.perf_counter()))
+        except BaseException:
+            try:
+                self.sdk.StopMotion()
+            except Exception:
+                pass
+            if gripper is not None:
+                try:
+                    gripper.stop()
+                except Exception:
+                    pass
+            raise
+        finally:
+            self.sdk.ServoMoveEnd()
+
+        if gripper is not None:
+            deadline = time.monotonic() + 2.0
+            while max(abs(gripper.left - comp.end), abs(gripper.right - comp.end)) > 1.0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return T_end
+
     def set_payload(self, mass_kg: float, cog_m=(0.0, 0.0, 0.0)) -> None:
         self.robot.set_payload(float(mass_kg), np.asarray(cog_m, float))
 

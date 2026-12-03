@@ -69,6 +69,7 @@ class FakeFairinoRPC:
         self._speed = 10.0
         self._plan = None  # (plan, t_start_sim, kind) ; kind "j" or "l"
         self._jog = None  # dict(joint, dir, v_target, v, acc, left, stopping) while jogging
+        self._servo_active = False
         self._lock = threading.RLock()
         q0 = np.asarray(start_joints_deg if start_joints_deg is not None
                         else self.cal.get("sim_start_joints_deg", [53.8, -69.0, 87.8, -160.6, -89.3, -44.9]), float)
@@ -409,6 +410,39 @@ class FakeFairinoRPC:
             self.robot_state_pkg.main_code, self.robot_state_pkg.sub_code = (1, 1)
             return 0
         return self.MoveJ(q.tolist(), tool, user, desc_pos=desc_pos, vel=vel, ovl=ovl)
+
+    def ServoMoveStart(self):
+        err = self._can_move()
+        if err:
+            return err
+        with self._lock:
+            self._plan = None
+            self._jog = None
+            self._servo_active = True
+        return 0
+
+    def ServoCart(self, mode, desc_pos, exaxis_pos=None, pos_gain=None, acc=0.0, vel=0.0, cmdT=0.008,
+                  filterT=0.0, gain=0.0, **kwargs):
+        if int(mode) != 0:
+            raise NotImplementedError(f"sim: ServoCart mode={mode} is not simulated (only mode=0 absolute base)")
+        err = self._can_move()
+        if err:
+            return err
+        if not self._servo_active:
+            return ERR_INTERFACE_FAILED
+        with self._lock:
+            q = self._ik_local(pose_to_matrix(desc_pos), self._q_deg(), iters=50)
+            if q is None or not self._in_limits(q):
+                self.robot_state_pkg.main_code, self.robot_state_pkg.sub_code = (1, 2)
+                return 0
+            self._q_cmd = ctrl_to_model(q, self.cal)
+            self._qd_cmd = np.zeros(6)
+        return 0
+
+    def ServoMoveEnd(self):
+        with self._lock:
+            self._servo_active = False
+        return 0
 
     def SetToolCoord(self, *args, **kwargs):
         return 0

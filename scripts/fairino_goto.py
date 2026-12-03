@@ -1,17 +1,21 @@
-"""Move the Fairino FR3 arm to objects detected by vision (or given by --x/--y/--z).
+"""Move the Fairino FR3 arm to objects detected by vision and pick them up with MEGAGRIPPER.
+
+Flat objects (paper_plate, onderleggertje, paper_napkin) default to Wolf's edge-inset
+scrape grasp + mirrored ``FingerCompensation`` ``ServoCart`` close (``--closing-axis -x``).
+``coffee_cup`` defaults to a top-down rim grasp.
 
 Examples:
     # Dry-run in sim from a vision JSON file (plans IK + checks safety, zero motion):
     uv run python scripts/fairino_goto.py --sim --objects-json logs/objects.json --dry-run
 
-    # Move in MuJoCo sim viewer to a manual target pose:
-    uv run python scripts/fairino_goto.py --sim --viewer --x 0.38 --y 0.05 --z 0.08 --go-only
+    # Watch the scrape + compensated close in MuJoCo sim viewer:
+    uv run python scripts/fairino_goto.py --sim --viewer --x 0.35 --y 0.05 --z 0.004 --label paper_napkin
 
     # Real robot: dry-run first from vision JSON, then live (asks 'yes' before moving):
     uv run python scripts/fairino_goto.py --objects-json logs/objects.json --dry-run
-    uv run python scripts/fairino_goto.py --objects-json logs/objects.json --pause-at-grasp
+    uv run python scripts/fairino_goto.py --objects-json logs/objects.json --gripper MEGAGRIPPER
 
-    # Live ZED camera + Fairino + optional Halberd BLE gripper:
+    # Live ZED camera + Fairino + Halberd BLE gripper:
     uv run python scripts/fairino_goto.py --camera zed:wendyos-hackathon-device-16.local --gripper MEGAGRIPPER
 """
 
@@ -28,7 +32,7 @@ import numpy as np  # noqa: E402
 from fairino_check import add_target_args  # noqa: E402
 
 from robot.fairino_arm import FairinoArm, FairinoSafetyLimits  # noqa: E402
-from tasks.fairino_move import MoveParams, move_to_object, target_from_xyz  # noqa: E402
+from tasks.fairino_move import CLOSING_AXES, MoveParams, move_to_object, target_from_xyz  # noqa: E402
 from vision.api import LABELS, ObjectLocator, SeenObject, load_json  # noqa: E402
 
 
@@ -73,7 +77,9 @@ def main() -> None:
     src.add_argument("--yaw", type=float, default=None, help="manual object long-axis yaw [deg]")
 
     mot = p.add_argument_group("motion & safety")
-    mot.add_argument("--go-only", action="store_true", help="stop at grasp pose (do not lift or place)")
+    mot.add_argument("--strategy", default="auto", choices=["auto", "scrape", "topdown"],
+                     help="grasp strategy: auto (scrape for flat objects, topdown for cup) | scrape | topdown")
+    mot.add_argument("--go-only", action="store_true", help="stop at grasp pose (do not close, lift, or place)")
     mot.add_argument("--place-x", type=float, default=None, help="optional place target x [m]")
     mot.add_argument("--place-y", type=float, default=None, help="optional place target y [m]")
     mot.add_argument("--approach-height", type=float, default=0.10, help="approach height above grasp [m] (default 0.10)")
@@ -87,10 +93,19 @@ def main() -> None:
     mot.add_argument("--linear-speed", type=float, default=0.05, help="MoveL linear speed [m/s] (default 0.05)")
     mot.add_argument("--park-joints", type=float, nargs=6, default=None, metavar="J",
                      help="optional 6 joint angles [deg] to park out of camera view")
-    mot.add_argument("--pause-at-grasp", action="store_true", help="wait for Enter at grasp pose")
-    mot.add_argument("--gripper", default=None, help="optional Halberd BLE gripper name (e.g. MEGAGRIPPER)")
+    mot.add_argument("--pause-at-grasp", action="store_true", help="wait for Enter at grasp pose before closing")
     mot.add_argument("--dry-run", action="store_true", help="plan IK & check safety limits only, move nothing")
     mot.add_argument("--yes", action="store_true", help="real robot: skip typed 'yes' confirmation")
+
+    grp = p.add_argument_group("gripper & compensated close")
+    grp.add_argument("--gripper", default=None, help="Halberd BLE gripper name (e.g. MEGAGRIPPER)")
+    grp.add_argument("--closing-axis", default="-x", choices=list(CLOSING_AXES),
+                     help="TCP axis from left to right finger (default -x, verified on real arm)")
+    grp.add_argument("--finger-speed", type=float, default=150.0, help="finger close speed %%/s (default 150)")
+    grp.add_argument("--arm-lag", type=float, default=0.085, help="arm ServoCart lag [s] (default 0.085)")
+    grp.add_argument("--finger-delay", type=float, default=0.01, help="BLE finger delay [s] (default 0.01)")
+    grp.add_argument("--open-span-mm", type=float, default=70.0, help="open fingertip span [mm] (default 70)")
+    grp.add_argument("--inset-mm", type=float, default=40.0, help="fixed-tip inset inside border [mm] (default 40)")
     args = p.parse_args()
 
     if (args.place_x is None) != (args.place_y is None):
@@ -101,10 +116,17 @@ def main() -> None:
         z_min=(-0.25 if args.table_z is None else args.table_z + args.table_clearance)
     )
     params = MoveParams(
+        strategy=args.strategy,
         approach_height=args.approach_height,
         lift_height=args.lift_height,
         table_clearance=args.table_clearance,
         tool_yaw_deg=args.tool_yaw_deg,
+        closing_axis=args.closing_axis,
+        right_inset_m=args.inset_mm / 1000.0,
+        open_span_m=args.open_span_mm / 1000.0,
+        finger_speed=args.finger_speed,
+        arm_lag=args.arm_lag,
+        finger_delay=args.finger_delay,
     )
 
     with contextlib.ExitStack() as stack:
@@ -134,22 +156,11 @@ def main() -> None:
 
             gripper = stack.enter_context(HalberdFingers.connect(args.gripper))
 
-        def on_before(_arm, _obj):
-            if gripper is not None:
-                gripper.open()
-
         def on_at_grasp(_arm, obj):
-            if gripper is not None:
-                gripper.close()
-            if args.pause_at_grasp and not args.dry_run:
-                try:
-                    input(f"At grasp pose for '{obj.label}'. Press Enter to continue ... ")
-                except EOFError:
-                    pass
-
-        def on_at_place(_arm, _obj):
-            if gripper is not None:
-                gripper.open()
+            try:
+                input(f"At grasp pose for '{obj.label}'. Press Enter to continue ... ")
+            except EOFError:
+                pass
 
         for i, obj in enumerate(objs, 1):
             x, y, z = obj.position
@@ -158,13 +169,15 @@ def main() -> None:
                 arm,
                 obj,
                 params=params,
-                on_before_approach=on_before,
-                on_at_grasp=on_at_grasp,
+                gripper=gripper,
+                on_at_grasp=(on_at_grasp if args.pause_at_grasp and not args.dry_run else None),
                 place_xy=place_xy,
-                on_at_place=on_at_place,
                 go_only=args.go_only,
             )
-            print(f"  done: phases={res.reached_phases}, grasp_xyz={np.round(res.T_grasp[:3, 3], 3).tolist()}, t={res.duration_s:.2f}s")
+            print(
+                f"  done [{res.strategy}]: phases={res.reached_phases}, "
+                f"grasp_xyz={np.round(res.T_grasp[:3, 3], 3).tolist()}, t={res.duration_s:.2f}s"
+            )
 
         if args.sim and args.viewer:
             try:
