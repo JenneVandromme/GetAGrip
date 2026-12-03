@@ -78,9 +78,9 @@ class HalberdFingers:
         self.set_both(CLOSED, CLOSED, wait)
 
     def grab_cup(self, wait: bool = True) -> None:
-        """Fully open both fingers, then close both to 52 % around a cup."""
+        """Fully open both fingers, then close both to 50 % around a cup."""
         self.open(wait=True)
-        self.set_both(52, 52, wait)
+        self.set_both(50, 50, wait)
 
     # -- 0..100 % ---------------------------------------------------------------------------
     def set_left(self, percent: float, wait: bool = True) -> None:
