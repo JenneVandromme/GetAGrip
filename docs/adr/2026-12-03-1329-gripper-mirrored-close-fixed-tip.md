@@ -74,3 +74,8 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
 - 2026-12-03 15:20: **verified on the robot**: `--closing-axis -x` (step 3 nudge + runs 15:17 in the air and 15:18 on
   the table at touch2: arm moved [+25.8, +30.8, +15.8] mm = 40.2 mm along -TCP x, right tip stayed in place; team:
   "everything is alright"). Defaults now: touch2, -x, 150 deg fingers, --speed 30, --finger-speed 150, arm lag 85 ms.
+- 2026-12-03 15:35: after the close the arm now carries the item: straight up (approach), then `--lift` higher,
+  then `--shakes` x right/left `--shake-mm` along the finger line, back to the middle (all MoveL, IK/limits checked
+  in `plan`). Team asked 300 mm lift: NOT reachable at touch2 (496 mm from the base axis, gripper straight down,
+  210 mm tool): max 125 mm with +/-100 or 175 mm with +/-50; full 300 + 100 needs a touch spot ~300 mm from the
+  base axis. Team chose 175 mm / +/-50 (defaults). Arm speed doubled: `--speed 60` (fingers stay 150 %/s).
