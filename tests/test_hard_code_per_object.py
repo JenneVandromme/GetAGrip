@@ -11,10 +11,13 @@ from tasks.hard_code_per_object import (
     SERVIETTE_WIDTH_M,
     ScrapeGraspConfig,
     canonical_label,
+    closed_z_offset_m,
     compensated_close,
+    pick_and_place_object,
     pick_from_camera,
     pick_object,
     plan_from_seen_object,
+    plan_place_object,
     plan_scrape_grasp,
     tcp_pose_from_fingers,
 )
@@ -271,6 +274,67 @@ def test_pick_from_camera_skips_unsupported_and_picks_live_detection():
     assert plan.label == "paper_plate"
     assert np.allclose(plan.center_xy, [0.40, -0.10])
     assert robot.robot.started and robot.robot.ended
+
+
+def test_plan_place_object_round_center_offset_and_z_clearance():
+    cfg = ScrapeGraspConfig()
+    # Picked bord from center [0.40, 0.0] with arm at [0.0, 0.0] -> closing_dir = [+1, 0]
+    grasp = plan_scrape_grasp("bord", [0.40, 0.0], table_z=-0.07, arm_xy=[0.0, 0.0], cfg=cfg)
+    assert np.allclose(grasp.closing_dir, [1.0, 0.0])
+    expected_offset = BORD_DIAMETER_M / 2.0 - cfg.right_finger_inset_m
+    assert np.isclose(grasp.center_offset_m, expected_offset)
+
+    # Drop at target center [0.10, -0.50]: object sticks out +expected_offset along closing_dir (+x),
+    # so closed TCP must go to target_center - expected_offset * [+1, 0]
+    place = plan_place_object("bord", [0.10, -0.50], table_z=-0.07, current_closing_dir=grasp.closing_dir, cfg=cfg)
+    assert np.allclose(place.place_tcp_xy, [0.10 - expected_offset, -0.50])
+    # Object center = place_tcp_xy + center_offset_m * closing_dir == target_center_xy
+    assert np.allclose(place.place_tcp_xy + place.center_offset_m * place.closing_dir, [0.10, -0.50])
+    # Release Z sits above table_z by closed_z_offset + release_clearance_m (5 mm clears 2.7 mm mid-open dip)
+    dz = closed_z_offset_m(cfg.finger)
+    assert np.isclose(place.T_release[2, 3], -0.07 + dz + cfg.release_clearance_m)
+    assert np.isclose(place.T_above[2, 3], place.T_release[2, 3] + cfg.lift_height_m)
+    # Hand stays perpendicular to table
+    assert np.allclose(place.T_release[:3, 2], [0.0, 0.0, -1.0])
+
+
+def test_plan_place_serviette_rotates_wrist_to_target_yaw():
+    cfg = ScrapeGraspConfig()
+    # Pick serviette with long axis along +x (yaw = 0) -> grasped along y
+    grasp = plan_scrape_grasp("serviette", [0.30, -0.20], table_z=0.0, yaw=0.0, arm_xy=[0.30, 0.0], cfg=cfg)
+    # Place serviette rotated 90 deg (long axis along +y, yaw = pi/2) -> closing_dir must align along +/-x
+    place = plan_place_object(
+        "serviette", [0.0, -0.50], table_z=0.0, target_yaw=np.pi / 2, current_closing_dir=grasp.closing_dir, cfg=cfg
+    )
+    # closing_dir is perpendicular to target long axis (y) -> must be [+/-1, 0]
+    assert np.isclose(abs(place.closing_dir[0]), 1.0)
+    assert np.isclose(place.closing_dir[1], 0.0)
+    # TCP closing_axis (-x) in world frame must equal place.closing_dir
+    assert np.allclose(-place.T_release[:2, 0], place.closing_dir)
+    # Reconstructed object center lands on target [0.0, -0.50]
+    assert np.allclose(place.place_tcp_xy + place.center_offset_m * place.closing_dir, [0.0, -0.50])
+
+
+def test_pick_and_place_object_full_sequence():
+    robot = _FakeRobot(arm_xy=(0.0, 0.0))
+    gripper = _FakeGripper(robot.events)
+    cfg = ScrapeGraspConfig(finger_speed=1000.0, arm_lag=0.0, finger_delay=0.0, period=0.008)
+
+    grasp, place = pick_and_place_object(
+        robot, "onderlegger",
+        pick_center_xy=[0.35, -0.30],
+        place_center_xy=[0.05, -0.50],
+        table_z=-0.07,
+        gripper=gripper,
+        cfg=cfg,
+    )
+    assert grasp.label == "onderleggertje"
+    assert place.label == "onderleggertje"
+    # Last gripper command opened the fingers back to 0 % to release
+    gripper_cmds = [e for e in robot.events if e[0] == "gripper_set_both"]
+    assert gripper_cmds[-1] == ("gripper_set_both", 0.0, 0.0, True)
+    # Final arm pose is place.T_retreat
+    assert np.allclose(robot.events[-1][1], place.T_retreat)
 
 
 def test_canonical_label():

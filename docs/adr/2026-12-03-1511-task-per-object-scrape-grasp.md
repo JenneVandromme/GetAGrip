@@ -55,3 +55,9 @@ Measured object dimensions (cm):
   `ParallelogramFinger`) and `scripts/fairino_finger_close.py` (`ServoCart` streaming, `armed`,
   `preflight`, `save_log`, IK/soft-limit pre-check, verified defaults `--closing-axis -x`,
   `--arm-lag 0.085`, `--finger-speed 150`, `--finger-delay 0.01`), plus live `--camera` support.
+- 2026-12-03 21:15: re-applied audit fixes (`--workspace -0.8 0.8 -1.0 0.8` for Fairino table,
+  `poses/touch2.json` IK seed, verified `move_to_joint_configuration` via IK); added drop/place
+  planning & execution (`plan_place_object`, `execute_place_object`, `pick_and_place_object`) with
+  `place_tcp_xy = target_center_xy - (half_extent - inset) * closing_dir` and 5 mm release clearance
+  above closed tip height; built high-level demo in `tasks/table_demo.py` (set table -> interactive
+  triple-tap move -> reverse-order cleanup, gesture & cup placeholders); 24 tests passing.
