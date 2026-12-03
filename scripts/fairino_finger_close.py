@@ -18,7 +18,7 @@ would drag the right tip 79 mm.
 --run does (after the same checks as fairino_teach.py play, and a typed `yes`):
   MoveJ to --approach mm above the touch pose -> both fingers to --start % -> MoveL down -> both fingers to
   --end % at --finger-speed while streaming the compensating TCP poses (ServoCart every --period) ->
-  MoveL straight up -> manual mode. The touch pose is made exactly perpendicular to the table (yaw kept).
+  MoveL straight up -> --lift mm higher -> --shakes x right/left --shake-mm -> manual mode. The touch pose is made exactly perpendicular to the table (yaw kept).
 --here: use where the arm is NOW as the touch pose (e.g. jogged there in the web app) instead of poses/<name>.json.
 Needs the BLE gripper firmware (MEGAGRIPPER), not the hold_right_cycle_left example. Ctrl+C stops arm + fingers.
 Every run writes logs/finger_close_<time>.csv (planned vs reported finger %, commanded and measured TCP).
@@ -66,6 +66,22 @@ def touch_pose(robot, args) -> tuple[np.ndarray, np.ndarray]:
     return q_touch, robot.forward_kinematics(q_touch)
 
 
+def carry_poses(T_retreat, comp: FingerCompensation, args) -> list[tuple[str, np.ndarray]]:
+    """After the close: lift --lift mm above the retreat pose, then --shakes x right/left by --shake-mm along
+    the finger line (right = toward the right finger), back to the middle. Pure translations."""
+    T_lift = above(T_retreat, args.lift - max(args.hover, 0.0))  # same top height with --hover (test step 4)
+    side = comp.sideways_dir if comp.fixed == "right" else -comp.sideways_dir  # base direction of "right"
+    poses = [("lift", T_lift)]
+    for i in range(args.shakes):
+        for name, sign in (("right", 1.0), ("left", -1.0)):
+            T = T_lift.copy()
+            T[:3, 3] += sign * side * args.shake_mm / 1000
+            poses.append((f"shake {i + 1} {name}", T))
+    if args.shakes:
+        poses.append(("middle", T_lift))
+    return poses
+
+
 def plan(robot, args, touch=None):
     """Returns (q_above, T_above, T_retreat, comp, problems). Reads the robot only.
 
@@ -91,6 +107,7 @@ def plan(robot, args, touch=None):
     q = q_above = robot.inverse_kinematics(T_above, q_touch)
     checks = [("pose above", T_above)] + [(f"t={t:.2f}s", comp.pose_at(t))
                                           for t in np.linspace(0, comp.duration, 11)] + [("retreat", T_retreat)]
+    checks += carry_poses(T_retreat, comp, args)
     for name, T in checks:
         q = robot.inverse_kinematics(T, q if q is not None else q_touch)
         if q is None:
@@ -231,12 +248,22 @@ def armed(sdk, speed: int, g: HalberdFingers | None = None):
         set_manual(sdk)
 
 
+def lin(robot, pct: float) -> float:
+    """MoveL speed (m/s) for `pct` % of the arm's max linear speed (airo turns it back into the MoveL vel %)."""
+    return robot.manipulator_specs.max_linear_speed * pct / 100
+
+
+def joint(robot, pct: float) -> float:
+    """MoveJ speed (rad/s) for `pct` % of the arm's max joint speed."""
+    return min(robot.manipulator_specs.max_joint_speeds) * pct / 100
+
+
 def go_above(robot, sdk, q_above, T_above, args) -> None:
     """To the pose above the touch pose. With --here the arm starts at the table: straight up, never sideways."""
     if args.here and np.linalg.norm(robot.get_tcp_pose()[:3, 3] - T_above[:3, 3]) > 0.002:
-        wait_ok(robot.move_linear_to_tcp_pose(T_above, linear_speed=args.linear_speed), "pose above", sdk)
+        wait_ok(robot.move_linear_to_tcp_pose(T_above, linear_speed=lin(robot, args.move_speed)), "pose above", sdk)
     else:
-        wait_ok(robot.move_to_joint_configuration(q_above, joint_speed=args.joint_speed), "pose above", sdk)
+        wait_ok(robot.move_to_joint_configuration(q_above, joint_speed=joint(robot, args.move_speed)), "pose above", sdk)
 
 
 def execute(robot, sdk, g: HalberdFingers, q_above, T_above, T_retreat, comp, args) -> None:
@@ -250,7 +277,7 @@ def execute(robot, sdk, g: HalberdFingers, q_above, T_above, T_retreat, comp, ar
             g.set_speed(100)
             g.set_both(comp.start, comp.start)
             print("  -> down to the table" + (f" (hover {args.hover:+g} mm)" if args.hover else ""))
-            wait_ok(robot.move_linear_to_tcp_pose(comp.T_start, linear_speed=args.linear_speed), "touch pose", sdk)
+            wait_ok(robot.move_linear_to_tcp_pose(comp.T_start, linear_speed=lin(robot, args.table_speed)), "touch pose", sdk)
             time.sleep(0.3)
             off = np.linalg.norm(robot.get_tcp_pose()[:3, 3] - comp.T_start[:3, 3]) * 1000
             if off > 1.0:
@@ -264,7 +291,10 @@ def execute(robot, sdk, g: HalberdFingers, q_above, T_above, T_retreat, comp, ar
                 time.sleep(0.02)
             print(f"     fingers now left {g.left:.0f} %, right {g.right:.0f} %")
             print("  -> straight up")
-            wait_ok(robot.move_linear_to_tcp_pose(T_retreat, linear_speed=args.linear_speed), "retreat", sdk)
+            wait_ok(robot.move_linear_to_tcp_pose(T_retreat, linear_speed=lin(robot, args.table_speed)), "retreat", sdk)
+            for name, T in carry_poses(T_retreat, comp, args):
+                print(f"  -> {name}")
+                wait_ok(robot.move_linear_to_tcp_pose(T, linear_speed=lin(robot, args.move_speed)), name, sdk)
             print("Done.")
     finally:
         save_log(log, args)
@@ -274,9 +304,12 @@ def describe(comp, args, first_jump: float) -> str:
     how = f"MoveL {args.approach:g} mm straight up" if args.here else "MoveJ above the touch pose"
     where = (f"down to {args.hover:g} mm ABOVE the table" if args.hover > 0 else
              f"down to {-args.hover:g} mm INTO the table" if args.hover < 0 else "down to the table")
-    return (f"set speed {args.speed}%, automatic mode, {how} (biggest joint change {first_jump:.0f} deg),\n"
+    return (f"global speed {args.speed}%, automatic mode, {how} at {args.move_speed:g}% (biggest joint change "
+            f"{first_jump:.0f} deg),\ndown to / up from the table at {args.table_speed:g}%, lift + shake at "
+            f"{args.move_speed:g}% (% of the arm's max),\n"
             f"both fingers to {comp.start:g} %, MoveL {where}, close both fingers while the arm keeps the\n"
-            f"{comp.fixed} tip in place, MoveL straight up, manual mode.")
+            f"{comp.fixed} tip in place, MoveL straight up, {args.lift:g} mm higher, "
+            f"{args.shakes}x right/left +/-{args.shake_mm:g} mm, manual mode.")
 
 
 def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
@@ -326,15 +359,28 @@ def add_args(p: argparse.ArgumentParser) -> None:
                         f"{phi_open_from_firmware():.1f} for its {firmware_servo_span_deg():g} deg servo span)")
     g.add_argument("--phi-closed", type=float, default=65.4, help="link angle at 100 %% (fully closed), deg (default 65.4)")
     p.add_argument("--period", type=float, default=0.008, help="ServoCart period s (0.001..0.016, default 0.008)")
-    p.add_argument("--speed", type=int, default=30,
-                   help="global speed override %%: scales the MoveJ/MoveL to, down and up (default 30)")
-    p.add_argument("--joint-speed", type=float, default=0.3, help="MoveJ to above the touch pose, rad/s (default 0.3)")
-    p.add_argument("--linear-speed", type=float, default=0.02, help="MoveL down / up, m/s (default 0.02)")
+    p.add_argument("--speed", type=int, default=100,
+                   help="global speed override %%, multiplies --table-speed/--move-speed (default 100)")
+    p.add_argument("--table-speed", type=float, default=50.0,
+                   help="MoveL down to / up from the table, %% of the arm's max linear speed (default 50)")
+    p.add_argument("--move-speed", type=float, default=80.0,
+                   help="other arm moves (to above the table, lift, shake), %% of the arm's max (default 80)")
+    p.add_argument("--lift", type=float, default=175.0,
+                   help="after the close: mm higher than the retreat (default 175 = max reachable at touch2 with +/-50)")
+    p.add_argument("--shakes", type=int, default=2, help="then: right/left this many times (default 2, 0 = none)")
+    p.add_argument("--shake-mm", type=float, default=50.0, help="right/left distance from the middle, mm (default 50)")
 
 
 def check_args(args) -> None:
     if not 1 <= args.speed <= 100:
         raise SystemExit("--speed must be between 1 and 100 %")
+    if not (0 < args.table_speed <= 100 and 0 < args.move_speed <= 100):
+        raise SystemExit("--table-speed and --move-speed must be 1..100 %")
+    fast = max(args.table_speed, args.move_speed) * args.speed / 100
+    if fast > 30:
+        print(f"WARNING: fast arm motion (up to ~{fast:.0f}% of the arm's max speed). Nobody within reach, e-stop in hand.\n"
+              f"         First time at these speeds? Halve them: --table-speed {args.table_speed / 2:g} "
+              f"--move-speed {args.move_speed / 2:g}")
     if not 0.001 <= args.period <= 0.016:
         raise SystemExit("--period must be 0.001..0.016 s")
     if not 0 < args.finger_speed <= 400:
@@ -343,6 +389,8 @@ def check_args(args) -> None:
         raise SystemExit("--start / --end must be 0..100 % and differ")
     if args.approach < 10 or args.hover < -3:
         raise SystemExit("--approach must be >= 10 mm and --hover >= -3 mm")
+    if not (0 <= args.lift <= 500 and 0 <= args.shakes <= 10 and 0 <= args.shake_mm <= 200):
+        raise SystemExit("--lift 0..500 mm, --shakes 0..10, --shake-mm 0..200 mm")
     if not (0 <= args.finger_delay <= 0.5 and 0 <= args.arm_lag <= 0.5):
         raise SystemExit("--finger-delay and --arm-lag must be 0..0.5 s")
 

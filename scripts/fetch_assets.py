@@ -28,3 +28,6 @@ if __name__ == "__main__":
 
     print(f"Fairino FR3: {fetch_fairino()}")
     print(f"OK: Fairino FR3 model with {build_fairino().nq} joints.")
+    from vision.hands import fetch_model as fetch_hand_model
+
+    print(f"OK: MediaPipe hand model: {fetch_hand_model()}")

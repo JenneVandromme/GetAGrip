@@ -156,6 +156,31 @@ Record raw ZED frames to work offline: `scripts/record_zed.py`, replay with `--c
 Colour ranges live in `vision/detect.py`. A learned detector plugs in via
 `vision/learned.py` (`uv sync --extra detector`, needs internet for weights).
 
+## Hand gestures (talk to the robot)
+
+`make gestures` (= `uv run python scripts/gesture_live.py`, laptop webcam; `make gestures CAM=zed-uvc` for the ZED).
+Hold a pose still ~0.8 s (a ring around the hand fills up):
+
+| Step | Gesture -> result |
+|---|---|
+| idle | open palm, fingers up -> robot nods, *listening* (6 s) |
+| listening | thumbs up -> set the table (or clear it when set) / point at an item, then at where it goes / thumbs down -> cancel |
+| confirm | thumbs up -> move it / thumbs down or open palm -> cancel |
+| busy | open palm -> STOP |
+
+Each step ignores all other gestures (no false triggers while eating). Arm is simulated for now; actions are
+printed in the terminal. Keys: `m` mirror, `s` sound, `q` quit. Code: `vision/gestures.py` (poses),
+`tasks/gesture_flow.py` (dialogue). Needs `uv sync --extra hands` + `scripts/fetch_assets.py` (hand model).
+
+## Handshake (start of the demo)
+
+`make handshake-sim` (= `uv run python scripts/handshake.py --sim`): show an open palm, the arm offers its hand,
+**shake by moving your palm up and down in front of the webcam** (in sim that plays the person), hold still =
+let go, the arm returns and the gesture dialogue starts. Real arm: first find a light drag feel with
+`scripts/fairino_drag_feel.py --payload <kg> --cog x y z`, record the pose with
+`scripts/fairino_teach.py record handshake --drag`, then `scripts/handshake.py --payload .. --cog .. --friction ..`.
+Checklist: `docs/adr/*-arm-handshake.md`.
+
 ## Troubleshooting
 
 | Symptom | Fix |

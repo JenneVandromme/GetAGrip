@@ -38,6 +38,9 @@ detector = [
     "torch>=2.6",  # listed so [tool.uv.sources] can pin the CPU build on Linux
     "torchvision>=0.21",
 ]
+hands = [
+    "mediapipe>=1.2.3",
+]
 
 [dependency-groups]
 dev = [

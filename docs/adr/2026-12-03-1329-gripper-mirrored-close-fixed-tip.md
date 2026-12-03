@@ -74,3 +74,14 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
 - 2026-12-03 15:20: **verified on the robot**: `--closing-axis -x` (step 3 nudge + runs 15:17 in the air and 15:18 on
   the table at touch2: arm moved [+25.8, +30.8, +15.8] mm = 40.2 mm along -TCP x, right tip stayed in place; team:
   "everything is alright"). Defaults now: touch2, -x, 150 deg fingers, --speed 30, --finger-speed 150, arm lag 85 ms.
+- 2026-12-03 15:35: after the close the arm now carries the item: straight up (approach), then `--lift` higher,
+  then `--shakes` x right/left `--shake-mm` along the finger line, back to the middle (all MoveL, IK/limits checked
+  in `plan`). Team asked 300 mm lift: NOT reachable at touch2 (496 mm from the base axis, gripper straight down,
+  210 mm tool): max 125 mm with +/-100 or 175 mm with +/-50; full 300 + 100 needs a touch spot ~300 mm from the
+  base axis. Team chose 175 mm / +/-50 (defaults). Arm speed doubled: `--speed 60` (fingers stay 150 %/s).
+- 2026-12-03 15:45: team: down/up too slow (was ~1 cm/s: MoveL 0.02 m/s = 1 % vel x 60 % override). Per-move speeds
+  now as % of the arm's max with global override 100: `--table-speed 50` (MoveL down to / up from the table) and
+  `--move-speed 80` (MoveJ to above, lift, shake). Script warns above 30 % and suggests halving for a first run.
+  Replaces `--joint-speed/--linear-speed` in this script. ServoCart close is unaffected (follows the fingers).
+- 2026-12-03 15:55: at 150 deg the closed fingers show a small gap again; team decided to keep 150/150 for now
+  (re-measure later with `halberd_calibrate.py` if needed).
