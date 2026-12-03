@@ -279,8 +279,7 @@ def plan_scrape_grasp(
 # ---------------------------------------------------------------------------
 # Cup: side grasp, hand parallel to the table
 # ---------------------------------------------------------------------------
-CUP_HEIGHT_M = 11.0 * CM            # vision ADR 2026-12-03-1144: ~11 cm tall
-CUP_GRASP_BELOW_TOP_M = 3.0 * CM    # fingertips this far below the rim (cup is ~6.4 cm wide there)
+CUP_GRASP_HEIGHT_M = 7.0 * CM       # fingertips this far above table_z (hard-coded, not from vision)
 CUP_STANDOFF_M = 10.0 * CM          # hover this far back from the cup, at grasp height
 
 
@@ -290,7 +289,7 @@ class CupGraspPlan:
 
     label: str
     center_xy: np.ndarray        # (2,) cup centre [m]
-    top_z: float                 # rim height [m]
+    table_z: float               # table surface height [m]
     approach_dir: np.ndarray     # (2,) unit vector from hover pose toward the cup
     T_hover: np.ndarray          # (4, 4) TCP pose CUP_STANDOFF_M back from the cup, at grasp height
     T_grasp: np.ndarray          # (4, 4) TCP pose with the fingertips around the cup
@@ -326,27 +325,27 @@ def side_tcp_pose(center_xy, z: float, approach_dir, cfg: ScrapeGraspConfig = Sc
 
 def plan_cup_grasp(
     center_xy,
-    top_z: float,
+    table_z: float,
     arm_xy=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
 ) -> CupGraspPlan:
-    """Plan a side grasp: approach horizontally from the arm side, fingertips ``CUP_GRASP_BELOW_TOP_M`` under the rim."""
+    """Plan a side grasp: approach horizontally from the arm side, fingertips ``CUP_GRASP_HEIGHT_M`` above the table."""
     c_xy = np.asarray(center_xy, dtype=float).reshape(2)
     # approach from the side facing the arm (default: from robot -x, like the flat objects)
     approach = -_choose_round_outward_dir(c_xy, None if arm_xy is None else np.asarray(arm_xy, float))
-    grasp_z = float(top_z) - CUP_GRASP_BELOW_TOP_M
+    grasp_z = float(table_z) + CUP_GRASP_HEIGHT_M
     T_grasp = side_tcp_pose(c_xy, grasp_z, approach, cfg)
     T_hover = side_tcp_pose(c_xy - CUP_STANDOFF_M * approach, grasp_z, approach, cfg)
     T_lift = T_grasp.copy()
     T_lift[2, 3] += cfg.lift_height_m
-    return CupGraspPlan("coffee_cup", c_xy, float(top_z), approach, T_hover, T_grasp, T_lift)
+    return CupGraspPlan("coffee_cup", c_xy, float(table_z), approach, T_hover, T_grasp, T_lift)
 
 
 def plan_grasp(label: str, center_xy, table_z: float, yaw: float | None = None, arm_xy=None,
-               cfg: ScrapeGraspConfig = ScrapeGraspConfig(), top_z: float | None = None):
+               cfg: ScrapeGraspConfig = ScrapeGraspConfig()):
     """Cup -> ``plan_cup_grasp``; flat objects -> ``plan_scrape_grasp``."""
     if canonical_label(label) == "coffee_cup":
-        return plan_cup_grasp(center_xy, table_z + CUP_HEIGHT_M if top_z is None else top_z, arm_xy, cfg)
+        return plan_cup_grasp(center_xy, table_z, arm_xy, cfg)
     return plan_scrape_grasp(label, center_xy, table_z, yaw=yaw, arm_xy=arm_xy, cfg=cfg)
 
 
@@ -356,8 +355,7 @@ def plan_from_seen_object(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
 ) -> ScrapeGraspPlan:
     """Plan a grasp (cup or flat object) directly from a ``vision.api.SeenObject``."""
-    return plan_grasp(obj.label, obj.position[:2], obj.table_z, yaw=obj.yaw, arm_xy=arm_xy, cfg=cfg,
-                      top_z=float(obj.position[2]))
+    return plan_grasp(obj.label, obj.position[:2], obj.table_z, yaw=obj.yaw, arm_xy=arm_xy, cfg=cfg)
 
 
 def check_plan_reachability(robot, plan) -> tuple[np.ndarray | None, list[str]]:
@@ -600,7 +598,7 @@ def print_plan(plan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
     """Human-readable summary of a ScrapeGraspPlan (incl. FingerCompensation profile) or CupGraspPlan."""
     if isinstance(plan, CupGraspPlan):
         print(f"Object:       {plan.label}")
-        print(f"Center XY:    {np.round(plan.center_xy, 4)} m   (rim z={plan.top_z:.4f} m)")
+        print(f"Center XY:    {np.round(plan.center_xy, 4)} m   (table_z={plan.table_z:.4f} m, grasp {CUP_GRASP_HEIGHT_M * 100:g} cm above)")
         print(f"Approach dir: {np.round(plan.approach_dir, 4)}   (closing_axis={cfg.closing_axis})")
         print(f"TCP hover:    {np.round(plan.T_hover[:3, 3] * 1000, 1)} mm")
         print(f"TCP grasp:    {np.round(plan.T_grasp[:3, 3] * 1000, 1)} mm")

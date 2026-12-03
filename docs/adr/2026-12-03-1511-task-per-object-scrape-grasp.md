@@ -61,3 +61,4 @@ Measured object dimensions (cm):
   `HalberdFingers.grab_cup` (open, then both 55 %), lift 10 cm. Fingertips 3 cm below the rim (rim from
   `SeenObject`, else table_z + 11 cm). `plan_grasp`/`execute_plan` pick the flow by label. Not tested on the real arm;
   sim IK check rejects both the flat and cup plans (pre-existing sim issue, unrelated to the split).
+- 2026-12-03 20:44: cup grasp height hard-coded: fingertips `CUP_GRASP_HEIGHT_M` = 7 cm above table_z (no longer from the vision rim height).
