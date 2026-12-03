@@ -159,10 +159,13 @@ class BusPerceptionClient:
         self.bus.wait_for(TOPIC_GESTURES, lambda d: isinstance(d, dict) and d.get("pose") == "open_palm")
 
     def sample_hand_y(self) -> tuple[float, float] | None:
-        h = self.bus.get_latest(TOPIC_HANDS, max_age=0.5) or self._last_hands
+        now = time.time()
+        h = self._last_hands
+        if not (isinstance(h, dict) and "palm_y" in h and "hand_size" in h and (now - float(h.get("ts", 0.0))) <= 0.5):
+            h = self.bus.get_latest(TOPIC_HANDS, max_age=0.5)
         if not isinstance(h, dict) or "palm_y" not in h or "hand_size" not in h:
             return None
-        if (time.time() - float(h.get("ts", 0.0))) > 0.5:
+        if (now - float(h.get("ts", 0.0))) > 0.5:
             return None
         return float(h["palm_y"]), float(h["hand_size"])
 

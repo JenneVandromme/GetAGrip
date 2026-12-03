@@ -182,6 +182,7 @@ class PerceptionNode:
         self._tracked_footprints: dict[str, np.ndarray] = {}
         self._tracked_table_z: float = float(getattr(self.table_calib, "table_z", 0.0) or 0.0)
         self._win = "GetAGrip Perception HUD (s: scan, m: mirror, q: quit)"
+        self._consecutive_read_errors = 0
 
         # Register bus services & subscriptions
         self.bus.register_service(SERVICE_SCAN_OBJECTS, self._rpc_scan_objects)
@@ -307,8 +308,17 @@ class PerceptionNode:
         """Grab one frame, update hand/gesture tracking, publish events, and render HUD. Returns False on quit."""
         import cv2
 
-        img = self.cam.read()
-        depth_raw = self.cam.read_depth() if self._has_depth else None
+        try:
+            img = self.cam.read()
+            depth_raw = self.cam.read_depth() if self._has_depth else None
+        except Exception as exc:
+            self._consecutive_read_errors += 1
+            print(f"[perception_node] camera read error ({self._consecutive_read_errors}): {exc}")
+            if self._consecutive_read_errors >= 25:
+                return False
+            time.sleep(0.1)
+            return True
+        self._consecutive_read_errors = 0
         depth_disp = cv2.flip(depth_raw, 1) if (self.mirror and depth_raw is not None) else depth_raw
         if self.mirror:
             img = cv2.flip(img, 1)

@@ -208,15 +208,23 @@ def set_the_table(
 
         from_pose = current_poses[label]
         to_pose = targets[label]
-        place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if label == "paper_plate" else 0.0
+        ond_at_target = (
+            "onderleggertje" in current_poses
+            and float(np.linalg.norm(current_poses["onderleggertje"].xy - to_pose.xy)) <= 0.04
+        )
+        place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and ond_at_target) else 0.0
 
         print(f"\n-> Placing {label} at ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
               + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
-        moved = move_object(
-            robot, gripper, label, from_pose, to_pose, table_z,
-            place_stack_z_m=place_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-            scene_tracker=scene_tracker,
-        )
+        try:
+            moved = move_object(
+                robot, gripper, label, from_pose, to_pose, table_z,
+                place_stack_z_m=place_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+                scene_tracker=scene_tracker,
+            )
+        except RuntimeError as exc:
+            print(f"  [Error] Could not place '{label}': {exc}. Skipping to next item.")
+            continue
         if moved:
             current_poses[label] = to_pose
 
@@ -339,11 +347,15 @@ def clean_the_table(
 
         print(f"\n-> Returning {label} to start position ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
               + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
-        moved = move_object(
-            robot, gripper, label, from_pose, to_pose, table_z,
-            pick_stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-            scene_tracker=scene_tracker,
-        )
+        try:
+            moved = move_object(
+                robot, gripper, label, from_pose, to_pose, table_z,
+                pick_stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+                scene_tracker=scene_tracker,
+            )
+        except RuntimeError as exc:
+            print(f"  [Error] Could not return '{label}': {exc}. Continuing cleanup.")
+            continue
         if moved:
             current_poses[label] = to_pose
 
@@ -536,6 +548,11 @@ def watch_and_move_objects(
             )
             _pub(f"watch_moving:{lbl}", detected, tz)
             tracker = SceneObjectTracker(robot, tz) if not dry_run else None
+            if tracker is not None:
+                tracker.set_all_resting({
+                    k: ObjectPose(float(v.position[0]), float(v.position[1]), v.yaw)
+                    for k, v in detected.items()
+                })
             try:
                 ok = move_object(
                     robot,

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import inspect
 import json
 import os
 import queue
@@ -202,7 +203,9 @@ class BusServer:
                 if self._services.get(svc) is client:
                     del self._services[svc]
             for req_id, (caller, svc_name, _) in list(self._pending_rpc.items()):
-                if self._services.get(svc_name) is None and svc_name in client.services:
+                if caller is client:
+                    del self._pending_rpc[req_id]
+                elif self._services.get(svc_name) is None and svc_name in client.services:
                     del self._pending_rpc[req_id]
                     failed_rpcs.append((caller, req_id, svc_name))
         for caller, req_id, svc_name in failed_rpcs:
@@ -629,9 +632,9 @@ class Bus:
                             matching_cbs.append(cb)
         for cb in matching_cbs:
             try:
-                try:
+                if _takes_three_args(cb):
                     cb(topic, data, msg)
-                except TypeError:
+                else:
                     cb(data)
             except Exception as exc:
                 print(f"[bus] subscriber error on {topic!r}: {exc}", file=sys.stderr)
@@ -665,6 +668,21 @@ class Bus:
                 "ok": False,
                 "error": f"{type(exc).__name__}: {exc}",
             })
+
+
+def _takes_three_args(cb: Callable) -> bool:
+    """True when `cb` accepts `(topic, data, envelope)` rather than single-arg `(data)`."""
+    try:
+        sig = inspect.signature(cb)
+    except (TypeError, ValueError):
+        return False
+    pos = 0
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            pos += 1
+    return pos >= 3
 
 
 def connect_bus(
