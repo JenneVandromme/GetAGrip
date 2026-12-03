@@ -155,6 +155,30 @@ def build_spec(cal: dict | None = None, tool_offset_mm_deg=None, table: bool = T
     tcp.size = [0.01, 0, 0]
     tcp.rgba = [1, 0.3, 0.1, 1]
 
+    # Visual-only stand-in for the gripper: two fingers on the finger line (finger_axis_deg), so the
+    # viewer shows how the real fingers are oriented. No collision.
+    phi = np.radians(cal.get("finger_axis_deg", 0.0))
+    R_f = T_tool[:3, :3] @ Rotation.from_euler("z", phi).as_matrix()  # x = finger line, z = tool axis
+    q_f = Rotation.from_matrix(R_f).as_quat(scalar_first=True)
+    tip = np.array([0, 0, cal["flange_offset_m"]]) + T_tool[:3, 3]
+    for name, side, rgba in (("finger_a", 1, [0.1, 0.7, 0.2, 1]), ("finger_b", -1, [0.1, 0.4, 0.9, 1])):
+        g = w3.add_geom()
+        g.name = name
+        g.type = mujoco.mjtGeom.mjGEOM_BOX
+        g.size = [0.006, 0.012, 0.03]
+        g.pos = (tip + R_f @ np.array([side * 0.03, 0, -0.03])).tolist()
+        g.quat = q_f
+        g.rgba = rgba
+        g.contype, g.conaffinity = 0, 0
+    palm = w3.add_geom()
+    palm.name = "gripper_palm"
+    palm.type = mujoco.mjtGeom.mjGEOM_BOX
+    palm.size = [0.045, 0.02, 0.008]
+    palm.pos = (tip + R_f @ np.array([0, 0, -0.068])).tolist()
+    palm.quat = q_f
+    palm.rgba = [0.3, 0.3, 0.3, 1]
+    palm.contype, palm.conaffinity = 0, 0
+
     return spec  # no actuators: the fake controller drives the joints kinematically (see fake_sdk.py)
 
 
