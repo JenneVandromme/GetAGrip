@@ -46,3 +46,58 @@ def test_still_holding_is_not_done():
     for i in range(60):
         st = det.update((len(zs) + i) / FPS, REF + [0, 0, 0.01 * np.sin(i / 3)])
     assert st == "shaking"
+
+
+def test_run_handshake_sim_end_to_end():
+    import sys
+    import types
+    from pathlib import Path
+    import pytest
+
+    pytest.importorskip("mujoco")
+    from sim.fairino.model import fetch
+
+    try:
+        fetch(verbose=False)
+    except RuntimeError:
+        pytest.skip("Fairino model not downloaded")
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import airo_robots.manipulators.hardware.fairino as airo_fairino
+    from sim.fairino.fake_sdk import FakeFairinoRPC
+    from tasks.handshake import run_handshake
+
+    fake = types.SimpleNamespace(Robot=types.SimpleNamespace(RPC=lambda ip: FakeFairinoRPC()))
+    airo_fairino._import_fairino_api = lambda: fake
+    robot = airo_fairino.Fairino("sim")
+    try:
+        robot.robot.Mode(0)
+        q_start = np.asarray(robot.get_joint_configuration())
+
+        class _SimHandGestures:
+            def __init__(self):
+                self.opened = False
+                self.t0 = None
+
+            def wait_for_open_palm(self):
+                self.opened = True
+
+            def sample_hand_y(self):
+                import time
+                if self.t0 is None:
+                    self.t0 = time.perf_counter()
+                dt = time.perf_counter() - self.t0
+                # 2 Hz shake for 1.8 s (~3.6 strokes of +/- 30 mm), then hold still >= 1.5 s
+                if dt < 1.8:
+                    return 300.0 - 60.0 * np.sin(2.0 * np.pi * 2.0 * dt), 100.0
+                return 300.0, 100.0
+
+        g = _SimHandGestures()
+        ok = run_handshake(robot, gestures=g, sim=True, joint_speed=1.0, shake_timeout=5.0)
+        assert ok is True
+        assert g.opened is True
+        assert np.allclose(robot.get_joint_configuration(), q_start, atol=1e-2)
+    finally:
+        robot.close()

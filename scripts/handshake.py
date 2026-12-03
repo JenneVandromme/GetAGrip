@@ -15,7 +15,6 @@ One typed 'yes' before the first motion. Keys: h = offer the hand now, m mirror,
 from __future__ import annotations
 
 import argparse
-import json
 import time
 
 import cv2
@@ -24,13 +23,11 @@ from fairino_check import add_target_args, confirm, connect, problems_before_mov
 from gesture_live import POSE_NAMES, play, text
 
 from tasks.gesture_flow import GestureFlow
-from tasks.handshake import STILL_TIME, ShakeDetector
-from vision.camera import open_camera
+from tasks.handshake import LIMIT_MARGIN_DEG, STILL_TIME, ShakeDetector, load_pose_deg, sim_offer_pose
+from tasks.handshake import wait_robot_state as wait_state
 from vision.gestures import PoseHold
 from vision.hands import HandDetector, draw_hands
 
-POSES_DIR = __import__("pathlib").Path(__file__).resolve().parents[1] / "poses"
-LIMIT_MARGIN_DEG = 10.0  # offer pose must be this far from every joint limit (people pull on it)
 WIN = "handshake (q to quit)"
 PROMPTS = {
     "greet": "say hi: show an OPEN PALM",
@@ -39,15 +36,6 @@ PROMPTS = {
     "return": "nice to meet you!",
     "fault": "CONTROLLER FAULT: drag the joint back inside its limit, then press r (reset)",
 }
-
-
-def wait_state(sdk, cond, timeout=3.0) -> bool:
-    t_end = time.time() + timeout
-    while time.time() < t_end:
-        if cond(read_status(sdk)):
-            return True
-        time.sleep(0.05)
-    return False
 
 
 class Arm:
@@ -140,19 +128,11 @@ class Arm:
         set_manual(self.sdk)
 
 
-def load_pose_deg(name: str) -> list[float] | None:
-    f = POSES_DIR / f"{name}.json"
-    return json.loads(f.read_text())["joints_deg"][0] if f.exists() else None
-
-
-def sim_offer_pose(robot, q_start) -> np.ndarray:
-    """No recorded offer pose in sim: 10 cm higher than the start pose (just to exercise the flow)."""
-    T = robot.forward_kinematics(q_start)
-    T[2, 3] += 0.10
-    q = robot.inverse_kinematics(T)
-    if q is None:
-        raise SystemExit("sim: could not compute a fallback offer pose; record one (poses/handshake.json)")
-    return np.asarray(q)
+def sim_offer_pose_checked(robot, q_start) -> np.ndarray:
+    try:
+        return sim_offer_pose(robot, q_start)
+    except RuntimeError as exc:
+        raise SystemExit(f"sim: {exc}") from exc
 
 
 def main() -> None:
@@ -186,7 +166,7 @@ def main() -> None:
         if offer is not None:
             q_offer = np.radians(offer)
         elif args.sim:
-            q_offer = sim_offer_pose(robot, q_start)
+            q_offer = sim_offer_pose_checked(robot, q_start)
             print(f"(sim) no poses/{args.offer_pose}.json: offering 10 cm above the start pose")
         else:
             raise SystemExit(f"No poses/{args.offer_pose}.json. Record the handshake pose first:\n"

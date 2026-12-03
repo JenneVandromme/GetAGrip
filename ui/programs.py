@@ -7,6 +7,16 @@ input=True : the script asks for typed input (e.g. the 'yes' before motion): use
 
 PROGRAMS = [
     {
+        "id": "table_demo", "title": "Full table demo", "category": "Demo", "module": "tasks.table_demo",
+        "robot": True, "camera": True, "input": True, "moves": True,
+        "about": "Set table -> interactive gesture pointing to move items -> reverse-order cleanup (optional --handshake).",
+        "variants": [
+            {"label": "ZED + terminal", "args": ["--camera", "zed"]},
+            {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
+        ],
+        "placeholder": "--handshake --hover-mm 20",
+    },
+    {
         "id": "handshake", "title": "Handshake", "category": "Demo", "script": "scripts/handshake.py",
         "robot": True, "camera": True, "input": True, "moves": True,
         "about": "Open palm -> arm offers its hand -> shake (drag mode) -> back to start -> gesture dialogue. "
@@ -18,14 +28,14 @@ PROGRAMS = [
         "id": "gestures", "title": "Gesture dialogue", "category": "Demo", "script": "scripts/gesture_live.py",
         "robot": False, "camera": True,
         "about": "Open palm = wake/stop, point = select, thumbs up/down = yes/no. Arm actions are simulated.",
-        "variants": [{"label": "Laptop cam", "args": []}, {"label": "ZED (USB)", "args": ["--camera", "zed-uvc"]}],
+        "variants": [{"label": "ZED (3D)", "args": []}, {"label": "Laptop cam", "args": ["--camera", "0"]}],
     },
     {
         "id": "hand_point", "title": "Point -> arm goes there", "category": "Demo", "script": "scripts/hand_point.py",
         "robot": True, "camera": True, "input": True, "moves": True,
-        "about": "Fingertip on the TABLE -> the arm hovers above it (homography calibration). Camera must stay put.",
+        "about": "Fingertip in ZED 3D / table plane -> the arm hovers above it. Camera must stay put.",
         "variants": [{"label": "Test", "args": ["test"]}, {"label": "Calibrate", "args": ["calibrate"]}],
-        "placeholder": "--camera zed-uvc --hover 0.05",
+        "placeholder": "--camera zed --hover 0.05",
     },
     {
         "id": "check", "title": "Arm status & recovery", "category": "Arm", "script": "scripts/fairino_check.py",
