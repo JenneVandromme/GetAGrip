@@ -5,7 +5,7 @@ import json
 import numpy as np
 import pytest
 
-from tests.test_locate import FakeSegmenter, K, SHEET_ORIGIN, SHEET_YAW, look_at, objects, render
+from tests.test_locate import BOARD_ORIGIN, BOARD_YAW, FakeSegmenter, K, look_at, objects, render
 
 
 class FakeZed:
@@ -27,18 +27,14 @@ class FakeZed:
 @pytest.fixture(scope="module")
 def seen(tmp_path_factory):
     from vision.api import ObjectLocator
-    from vision.aruco_markers import make_marker_sheet
-    from vision.calibration import calibrate, camera_pose_from_markers, markers_from_sheet
+    from vision.calibration import calibrate_board
 
     tmp = tmp_path_factory.mktemp("api")
     rng = np.random.default_rng(0)
-    layout = json.loads(make_marker_sheet(tmp / "s.pdf").with_suffix(".json").read_text())
-    refs = markers_from_sheet(layout, SHEET_ORIGIN, SHEET_YAW)
     T_true = look_at((0.55, -0.55, 0.85), (0.55, 0.0, 0.0))
-    empty, _ = render(T_true, [], layout, rng)
-    cal = calibrate(empty, refs)
-    cal.T_base_cam = camera_pose_from_markers(empty, refs, K)[0].tolist()
-    img, depth = render(T_true, objects(), layout, rng)
+    empty, _ = render(T_true, [], rng)
+    cal, _ = calibrate_board(empty, K, BOARD_ORIGIN, BOARD_YAW)
+    img, depth = render(T_true, objects(), rng)
     seg = FakeSegmenter(render.idx, ["paper_plate", "coffee_cup", "paper_napkin", "paper_plate"])
     with ObjectLocator(FakeZed(img, depth, 1234.5), calib=cal, seg=seg) as v:
         return {o.label: o for o in v.get_objects()}

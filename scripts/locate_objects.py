@@ -1,8 +1,8 @@
 """Locate the challenge objects in 3D (robot base frame) from the ZED.
 
 Order on site (camera fixed; ZED on this laptop: --camera zed, see docs/ZED.md; or on the Jetson: zed:<host>):
-  1. calibrate:   uv run python scripts/calibrate_camera.py --camera zed:<host> --sheet-origin X Y --sheet-yaw -90
-  2. background:  clear the table (sheet may stay), then
+  1. calibrate:   ChArUco board flat in view: uv run python scripts/calibrate_camera.py --camera zed  (see --help)
+  2. background:  clear the table (board may stay), then
                   uv run python scripts/locate_objects.py --camera zed:<host> --background
   3. run:         uv run python scripts/locate_objects.py --camera zed:<host> --show
                   -> prints objects, writes logs/objects.json (schema: vision/api.py) + logs/objects.png

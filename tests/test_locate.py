@@ -1,4 +1,4 @@
-"""RGB-D localisation (vision/locate.py) on a synthetic ZED frame: PnP pose from the sheet, background, 4 objects."""
+"""RGB-D localisation (vision/locate.py) on a synthetic ZED frame: ChArUco board pose, background, 4 objects."""
 
 import json
 
@@ -8,7 +8,7 @@ import numpy as np
 W, H = 1280, 720  # ZED HD720
 K = np.array([[700.0, 0, 640], [0, 700.0, 360], [0, 0, 1]])
 TABLE = (150, 175, 200)  # BGR light wood (see the object photo)
-SHEET_ORIGIN, SHEET_YAW = (0.25, 0.30), np.radians(-90)
+BOARD_ORIGIN, BOARD_YAW = (0.25, 0.30), np.radians(-90)  # top of the page away from the robot
 
 
 def look_at(eye, target):
@@ -21,17 +21,12 @@ def look_at(eye, target):
     return T
 
 
-def sheet_raster(layout):
-    """A4 at 0.5 mm/px, sheet frame centred, +Y up the page."""
-    from vision.aruco_markers import dictionary
+def board_page():
+    """The ChArUco board as printed, 0.5 mm/px, read with the calib.io text on the left (page frame)."""
+    from vision.calibration import charuco_board
 
-    img = np.full((594, 420), 255, np.uint8)
-    s = int(layout["marker_size_m"] * 2000)
-    for mid, (mx, my) in layout["markers"].items():
-        m = cv2.aruco.generateImageMarker(dictionary(), int(mid), s)
-        c, r = int(210 + mx * 2000 - s / 2), int(297 - my * 2000 - s / 2)
-        img[r:r + s, c:c + s] = m
-    return img
+    img = charuco_board().generateImage((560, 400), marginSize=0)  # OpenCV frame: 7 wide x 5 high
+    return cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)  # -> portrait 400 x 560: OpenCV origin at the top-right
 
 
 def objects():
@@ -60,7 +55,7 @@ def heightfield(xy, objs):
     return h, idx
 
 
-def render(T, objs, layout, rng):
+def render(T, objs, rng):
     u, v = np.meshgrid(np.arange(W), np.arange(H))
     rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)], -1) @ T[:3, :3].T
     t = T[:3, 3]
@@ -77,14 +72,14 @@ def render(T, objs, layout, rng):
     depth = s.copy()  # rays have unit camera-z, so s = Z in the camera frame
     img = np.empty((H, W, 3), np.uint8)
     img[:] = TABLE
-    # sheet on the table
-    c, sn = np.cos(SHEET_YAW), np.sin(SHEET_YAW)
-    d = P[..., :2] - SHEET_ORIGIN
+    # ChArUco board on the table (page frame: origin centre, +X right, +Y up)
+    c, sn = np.cos(BOARD_YAW), np.sin(BOARD_YAW)
+    d = P[..., :2] - BOARD_ORIGIN
     sx, sy = d[..., 0] * c + d[..., 1] * sn, -d[..., 0] * sn + d[..., 1] * c
-    col, row = np.round(210 + sx * 2000).astype(int), np.round(297 - sy * 2000).astype(int)
-    on = ~hit & (col >= 0) & (col < 420) & (row >= 0) & (row < 594)
-    ras = sheet_raster(layout)
-    img[on] = ras[row[on], col[on], None]
+    col, row = np.floor((sx + 0.10) * 2000).astype(int), np.floor((0.14 - sy) * 2000).astype(int)
+    on = ~hit & (col >= 0) & (col < 400) & (row >= 0) & (row < 560)
+    page = board_page()
+    img[on] = page[row[on], col[on], None]
     idx = heightfield(P[..., :2] + 0.0, objs)[1] if objs else np.full((H, W), -1)
     for i, o in enumerate(objs):
         img[hit & (idx == i)] = o[6]
@@ -95,22 +90,19 @@ def render(T, objs, layout, rng):
 
 
 def test_locate_paper_objects(tmp_path):
-    from vision.aruco_markers import make_marker_sheet
-    from vision.calibration import calibrate, camera_pose_from_markers, markers_from_sheet
+    from vision.calibration import calibrate_board
     from vision.locate import Background, Locator
 
     rng = np.random.default_rng(0)
-    layout = json.loads(make_marker_sheet(tmp_path / "s.pdf").with_suffix(".json").read_text())
-    refs = markers_from_sheet(layout, SHEET_ORIGIN, SHEET_YAW)
     T_true = look_at((0.55, -0.55, 0.85), (0.55, 0.0, 0.0))
 
-    empty, _ = render(T_true, [], layout, rng)
-    T, rms = camera_pose_from_markers(empty, refs, K)
-    assert rms < 1.0 and np.linalg.norm(T[:3, 3] - T_true[:3, 3]) < 0.02
-    cal = calibrate(empty, refs)
-    cal.T_base_cam = T.tolist()
+    empty, _ = render(T_true, [], rng)
+    cal, rep = calibrate_board(empty, K, BOARD_ORIGIN, BOARD_YAW)
+    T = rep["T_base_cam"]
+    assert len(rep["corners"]) >= 16 and rep["rms_px"] < 0.5, (rep["corners"], rep["rms_px"])
+    assert np.linalg.norm(T[:3, 3] - T_true[:3, 3]) < 0.01 and np.allclose(T[:3, :3], T_true[:3, :3], atol=0.01)
 
-    img, depth = render(T_true, objects(), layout, rng)
+    img, depth = render(T_true, objects(), rng)
     dets = Locator(cal, Background.capture([empty])).locate(img, depth, K)
     found = {d.label: d for d in dets}
     assert sorted(found) == sorted(o[0] for o in objects()), [(d.label, d.area_m2, d.circularity, d.height) for d in dets]
@@ -133,19 +125,15 @@ class FakeSegmenter:
 
 
 def test_locate_with_segmenter_fixes_labels_by_height(tmp_path):
-    from vision.aruco_markers import make_marker_sheet
-    from vision.calibration import calibrate, camera_pose_from_markers, markers_from_sheet
+    from vision.calibration import calibrate_board
     from vision.locate import Locator
 
     rng = np.random.default_rng(0)
-    layout = json.loads(make_marker_sheet(tmp_path / "s.pdf").with_suffix(".json").read_text())
-    refs = markers_from_sheet(layout, SHEET_ORIGIN, SHEET_YAW)
     T_true = look_at((0.55, -0.55, 0.85), (0.55, 0.0, 0.0))
-    empty, _ = render(T_true, [], layout, rng)
-    cal = calibrate(empty, refs)
-    cal.T_base_cam = camera_pose_from_markers(empty, refs, K)[0].tolist()
+    empty, _ = render(T_true, [], rng)
+    cal, _ = calibrate_board(empty, K, BOARD_ORIGIN, BOARD_YAW)
 
-    img, depth = render(T_true, objects(), layout, rng)
+    img, depth = render(T_true, objects(), rng)
     # model says: plate, cup, napkin correct; doily called "paper_plate" (as YOLOE at 640 px does)
     seg = FakeSegmenter(render.idx, ["paper_plate", "coffee_cup", "paper_napkin", "paper_plate"])
     dets = Locator(cal, segmenter=seg).locate(img, depth, K)  # no background needed

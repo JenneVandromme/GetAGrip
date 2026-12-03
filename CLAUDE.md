@@ -34,6 +34,8 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - The Franka backend (`robot/real_backend.py`, `pylibfranka`) does not work with it. Use
   `airo_robots.manipulators.hardware.fairino.Fairino` / `scripts/fairino_*.py`.
 - Record & replay poses: `scripts/fairino_teach.py record|show|play <name>` (`poses/<name>.json`, committed).
+- Simulator: every `fairino_*.py` script takes `--sim [--viewer]` (`sim/fairino/`, FAIRINO URDF + fake controller).
+  Calibrate/validate it against the real arm with `fairino_capture.py` + `fairino_compare.py` (docs/FAIRINO.md §8).
 - Motion code must keep the checks in `scripts/fairino_check.py` (`problems_before_moving`, `set_manual`)
   and the typed `yes` before moving. Never command motion without the user's go.
 
@@ -47,7 +49,8 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
   in vision) -> airo `move_to_tcp_pose`; or `obj.to_pick_target()` for `tasks/pick_place.py`.
 - Other processes: `scripts/locate_objects.py` writes the same data to `logs/objects.json`
   (`vision.api.load_json`, schema 1). Take the picture with the arm parked out of view.
-- Needs a camera calibration (`scripts/calibrate_camera.py --camera zed:<host> --sheet-origin X Y`);
+- Needs a camera calibration with the ChArUco board (`scripts/calibrate_camera.py --camera zed`, see its
+  `--help`); raw ZED recordings for offline work: `scripts/record_zed.py` -> `--camera "replay:data/..."`;
   ADRs `docs/adr/*-vision-*.md`.
 
 ## Working with the hardware

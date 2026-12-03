@@ -5,6 +5,7 @@
     cam = open_camera("zed")          # ZED on this laptop's USB (ZED SDK + NVIDIA GPU, docs/ZED.md)
     cam = open_camera("zed:<host>")   # ZED 2i served by zed_node/ on the Jetson (RGB + depth)
     cam = open_camera("sim", env=env) # rendered MuJoCo "overhead" camera
+    cam = open_camera("replay:data/<session>")   # recorded ZED frames (scripts/record_zed.py), offline
 
 macOS: the first time, allow camera access for your terminal / VS Code
 (System Settings → Privacy & Security → Camera).
@@ -187,6 +188,60 @@ class SimCamera(Camera):
         return self.env.render(self.camera, self.width, self.height)[:, :, ::-1].copy()
 
 
+# --------------------------------------------------------------------------- recordings
+# One frame = one .npz, same layout as zed_node's /frame.npz: color (H,W,3 BGR uint8), depth (H,W uint16 mm,
+# 0 = invalid), K (3x3), ts (capture time, unix s). Written by scripts/record_zed.py.
+
+
+def save_frame(path, color: np.ndarray, depth_m: np.ndarray | None, K, ts: float) -> None:
+    d = np.zeros(color.shape[:2], np.uint16) if depth_m is None else \
+        np.clip(np.rint(np.nan_to_num(depth_m * 1000.0, nan=0.0, posinf=0.0, neginf=0.0)), 0, 65535).astype(np.uint16)
+    np.savez_compressed(path, color=np.ascontiguousarray(color), depth=d, K=np.asarray(K, float), ts=float(ts))
+
+
+def load_frame(path) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """-> (color BGR, depth [m] NaN = invalid, K, ts)."""
+    f = np.load(path)
+    d = f["depth"].astype(np.float32) / 1000.0
+    d[d == 0] = np.nan
+    return f["color"], d, f["K"], float(f["ts"])
+
+
+class ReplayCamera(Camera):
+    """Recorded frames as a camera: ``open_camera("replay:<dir | file.npz | glob>")``. Cycles through the frames in name
+    order; same surface as the live ZED (read, read_depth, K, stamp), so every vision script runs offline."""
+
+    def __init__(self, path: str, loop: bool = True):
+        from pathlib import Path
+
+        import glob
+
+        p = Path(path)
+        if any(ch in path for ch in "*?["):
+            self.files = [Path(f) for f in sorted(glob.glob(path))]
+        else:
+            self.files = sorted(p.glob("*.npz")) if p.is_dir() else [p]
+        if not self.files:
+            raise FileNotFoundError(f"No .npz frames in {path}")
+        self.loop, self.i = loop, 0
+        self.file = None
+        self.read()
+        self.i = 0  # the probe read above doesn't consume a frame
+
+    def read(self) -> np.ndarray:
+        if self.i >= len(self.files):
+            if not self.loop:
+                raise StopIteration("end of recording")
+            self.i = 0
+        self.file = self.files[self.i]
+        self.i += 1
+        color, self._last_depth, self.K, self.stamp = load_frame(self.file)
+        return color
+
+    def read_depth(self) -> np.ndarray | None:
+        return self._last_depth
+
+
 def open_camera(spec: str = "0", env=None, **kw) -> Camera:
     if spec == "sim":
         if env is None:
@@ -196,6 +251,8 @@ def open_camera(spec: str = "0", env=None, **kw) -> Camera:
         return RealSenseCamera(**kw)
     if spec == "zed":
         return LocalZedCamera(**kw)
+    if spec.startswith("replay:"):
+        return ReplayCamera(spec[len("replay:"):], **kw)
     if spec.startswith("zed:"):
         host, _, port = spec[4:].partition(":")
         return ZedCamera(host, int(port or 8554), **kw)
