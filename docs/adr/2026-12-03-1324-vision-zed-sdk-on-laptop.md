@@ -33,7 +33,6 @@ RTX 4070 Laptop GPU (Ubuntu 26.04, kernel 7.0.0-44), so the SDK can run locally.
 ## Consequences / open questions
 - NEURAL depth downloads + optimises its model on the first open per machine: do it once with internet.
 - Not yet run: table calibration + `locate_objects.py --camera zed` with the camera mounted over the table.
-- `vision/zed-sdk` contains `vision/localize` (merged); merge it into main / localize when the vision owner agrees.
 - Torch stays CPU-only (from vision/localize) even on this GPU laptop: YOLOE ~1 s/frame on CPU here. CUDA torch
   is an option if speed matters (needs its own index for this machine only).
 - ZED 2i minimum depth ~0.3 m: closer pixels are NaN.
@@ -45,3 +44,5 @@ RTX 4070 Laptop GPU (Ubuntu 26.04, kernel 7.0.0-44), so the SDK can run locally.
 - 2026-12-03 13:45: chmod fix applied; NEURAL depth works (first open optimised the model in ~25 s on the
   RTX 4070 although its ETA said 6 min; cached after; 31 fps HD720). Merged origin/vision/localize; YOLOE (`fetch_assets.py --yoloe`) segments live
   ZED frames, depth read per mask. `uv sync --extra zed --extra detector --reinstall-package opencv-contrib-python`.
+- 2026-12-03 14:00: on main (64ce4d0); `LocalZedCamera.stamp` = ZED image timestamp for `vision/api`. Branches
+  vision/localize, vision/api, vision/zed-sdk deleted (all content on main).

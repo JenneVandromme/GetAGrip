@@ -39,6 +39,7 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 
 ## Vision -> arm (object positions)
 - One interface: `vision/api.py`. `ObjectLocator("zed:<host>").get_objects()` -> `list[SeenObject]`
+  (`"zed"` instead of `"zed:<host>"` = ZED on this laptop's USB, needs an NVIDIA GPU + ZED SDK: `docs/ZED.md`)
   (label, confidence, `T_base_object` 4x4, size, yaw or None for round objects, table_z, footprint,
   capture stamp, relabelled). Robot base frame, metres, radians; `T_base_object` origin = top-surface
   centre, z up, x = long axis. Labels: `coffee_cup`, `paper_plate`, `paper_napkin`, `onderleggertje`.
@@ -88,8 +89,8 @@ thin nodes (camera server, servo/gripper firmware). Keep code runnable without t
 ## Branches / who works where
 
 * `main`: shared base.
-* Vision (object localisation, merged into main; current branch `vision/api`): worktree
-  `.claude/worktrees/vision-localize`. Interface: section "Vision -> arm" above.
+* Vision (object localisation, ZED on USB): merged into main, vision branches deleted (2026-12-03).
+  Interface: section "Vision -> arm" above.
 
 **Agents always work in a git worktree placed in `.claude/worktrees/`** (e.g.
 `git worktree add .claude/worktrees/<name> -b <branch>`), never directly in the main checkout. This
