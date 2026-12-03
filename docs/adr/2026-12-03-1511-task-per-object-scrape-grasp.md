@@ -1,0 +1,57 @@
+# Per-object hard-coded grasp strategy (scrape grasp for flat objects)
+
+Status: Accepted
+Area: task
+Branch: main   Owner: task / grasp strategy session
+
+## Context
+Flat test objects (`bord`/`paper_plate`, `onderlegger`/`onderleggertje`, `serviette`/`paper_napkin`)
+cannot be picked reliably with a standard top-down pinch; they need a perpendicular-to-surface scrape
+grasp where the right fingertip anchors inside the border while the left fingertip sweeps inward from
+outside the border.
+
+Measured object dimensions (cm):
+- `onderlegger` (`onderleggertje`): diameter 18.8 cm
+- `bord` (`paper_plate`): diameter 18.1 cm
+- `serviette` (`paper_napkin`): length 19.7 cm, width 10.3 cm
+- `cup` (`coffee_cup`): bottom diameter 4.7 cm, top diameter 7.0 cm
+- `lid`: diameter 7.5 cm
+
+## Decision
+- Implemented in `tasks/hard_code_per_object.py` (moved from `robot/hard_code_per_object.py`, since
+  `robot/` is for low-level drivers/transforms and `tasks/` is for manipulation behaviour).
+- **Perpendicular-to-surface scrape grasp** for `bord`, `onderlegger`, `serviette`:
+  1. Open both fingers completely (open span 7.9 cm = `2 * 39.5 mm` from finger compensation geometry).
+  2. Approach perpendicular to the table, hovering 5 cm above `table_z`:
+     - Right finger placed 4 cm inside the object border (`radius - 4 cm` for round objects;
+       `serviette_width / 2 - 4 cm` along the short/width axis for `serviette`).
+     - Left finger placed outward from the center (~3.9 cm outside the border).
+     - Orientation: for round objects (`bord`, `onderlegger`), pick the border point closest to the
+       current arm XY; for `serviette`, align along the short axis (perpendicular to `SeenObject.yaw`)
+       on whichever side is closer to the arm.
+  3. Descend linearly (`move_linear_to_tcp_pose`) until both fingertips touch `table_z`.
+  4. Close while keeping the right fingertip fixed on the table (delegates to
+     `tasks/finger_compensation.py` once merged from `gripper/finger-compensation`, or custom
+     `close_left_fn`; falls back to `HalberdFingers.close_left()`).
+  5. Lift linearly from the **actual post-close TCP pose** (since compensated mirrored closing shifts
+     the TCP ~39.5 mm sideways and +14.2 mm up), keeping the hand perpendicular to the table.
+- Tool-frame orientation uses `--closing-axis` (`y`, `-y`, `x`, `-x`, left finger -> right finger),
+  matching `scripts/fairino_finger_close.py`.
+- `lid` and `cup`/`coffee_cup` (parallel-to-surface grasp) raise `NotImplementedError` for now.
+- Accepts both Dutch shorthand names and `vision/api.py` `LABELS`, plus `SeenObject` / `objects.json`.
+
+## Consequences / open questions
+- `gripper/finger-compensation` is not merged into `main` yet: once pushed, wire `_default_close_left`
+  to the exact function signature in `tasks/finger_compensation.py`.
+- `--closing-axis` (default `y`), `tcp_to_fingertip_z_m` (default `0.0`), and `surface_z_offset_m`
+  must be verified on the real Fairino + Halberd hardware (start with hover run).
+- `lid` and `cup` parallel-to-surface grasps remain to be implemented.
+
+## Log
+- 2026-12-03 15:11: moved `robot/hard_code_per_object.py` -> `tasks/hard_code_per_object.py`,
+  implemented planner/executor/CLI aligned with `fairino_finger_close.py` (`--closing-axis` +
+  post-close lift); added 18 unit tests in `tests/test_hard_code_per_object.py` (all passing).
+- 2026-12-03 15:35: integrated `tasks/finger_compensation.py` (`FingerCompensation`,
+  `ParallelogramFinger`) and `scripts/fairino_finger_close.py` (`ServoCart` streaming, `armed`,
+  `preflight`, `save_log`, IK/soft-limit pre-check, verified defaults `--closing-axis -x`,
+  `--arm-lag 0.085`, `--finger-speed 150`, `--finger-delay 0.01`), plus live `--camera` support.
