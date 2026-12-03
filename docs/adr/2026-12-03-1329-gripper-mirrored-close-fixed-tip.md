@@ -1,6 +1,6 @@
 # Mirrored close with one fingertip fixed in the world, gripper kept perpendicular
 
-Status: Accepted
+Status: Done
 Area: gripper
 Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
 
@@ -71,3 +71,6 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   moved perpendicular to the fingers: it moved along TCP y as commanded, so after the hardware change the fingers
   close along TCP **x** (gripper presumably remounted 90 deg on the flange). Default `--closing-axis x`; the SIGN
   (x vs -x) is not verified yet: step 3 of test_finger_close.py decides it.
+- 2026-12-03 15:20: **verified on the robot**: `--closing-axis -x` (step 3 nudge + runs 15:17 in the air and 15:18 on
+  the table at touch2: arm moved [+25.8, +30.8, +15.8] mm = 40.2 mm along -TCP x, right tip stayed in place; team:
+  "everything is alright"). Defaults now: touch2, -x, 150 deg fingers, --speed 30, --finger-speed 150, arm lag 85 ms.
