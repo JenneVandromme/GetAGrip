@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from fairino_check import (DEFAULT_IP, PROGRAM_STATE, connect, print_status, problems_before_moving, read_status,
+from fairino_check import (add_target_args, confirm, DEFAULT_IP, PROGRAM_STATE, connect, print_status, problems_before_moving, read_status,
                            set_manual)
 
 LUA_DIR_ON_ROBOT = "/fruser/"
@@ -97,7 +97,7 @@ def check_points(sdk, lua_text: str) -> bool:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--ip", default=DEFAULT_IP)
+    add_target_args(p)
     p.add_argument("--show", metavar="NAME.lua", help="download a program and print it (read only)")
     p.add_argument("--run", metavar="NAME.lua", help="run this program on the robot")
     p.add_argument("--speed", type=int, default=10, help="global speed override in %% (default 10, 1..100)")
@@ -107,7 +107,7 @@ def main() -> None:
     if not 1 <= args.speed <= 100:
         raise SystemExit("--speed must be between 1 and 100 %")
 
-    with connect(args.ip) as robot:
+    with connect(args.ip, args.sim, args.viewer) as robot:
         sdk = robot.robot
         time.sleep(0.5)
         names = lua_names(sdk)
@@ -157,7 +157,7 @@ def main() -> None:
         print(f"\nAbout to: set speed {args.speed}%, switch to AUTOMATIC mode, load and RUN {name}.")
         print("Read the program above: the first motion goes from where the arm is NOW to its first point.")
         print("Area clear? E-stop in hand? Ctrl+C stops the program.")
-        if input("Type 'yes' to continue: ").strip().lower() != "yes":
+        if not confirm(args):
             print("Aborted, nothing was sent.")
             return
 

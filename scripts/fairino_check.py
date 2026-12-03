@@ -14,6 +14,10 @@ Keep the e-stop in your hand. Ctrl+C stops the motion.
 
 from __future__ import annotations
 
+import _common  # repo root on sys.path
+
+_common.ensure_mjpython()  # macOS: --viewer needs mjpython (re-launches this script under it)
+
 import argparse
 import contextlib
 import io
@@ -25,21 +29,51 @@ import numpy as np
 DEFAULT_IP = "192.168.58.2"
 
 
+def add_target_args(p: argparse.ArgumentParser) -> None:
+    """--ip / --sim / --viewer, shared by all fairino_* scripts."""
+    p.add_argument("--ip", default=DEFAULT_IP, help=f"controller IP (default {DEFAULT_IP})")
+    p.add_argument("--sim", action="store_true",
+                   help="use the simulated controller (MuJoCo Fairino FR3) instead of the real robot")
+    p.add_argument("--viewer", action="store_true", help="with --sim: show the MuJoCo viewer")
+
+
+def confirm(args, prompt: str = "Type 'yes' to continue: ") -> bool:
+    """Typed 'yes' before motion on the REAL robot. The simulator auto-confirms."""
+    if getattr(args, "sim", False):
+        print("(sim) auto-confirmed")
+        return True
+    return input(prompt).strip().lower() == "yes"
+
+
 @contextlib.contextmanager
-def connect(ip: str):
-    """Open a Fairino connection, hiding the SDK's own (Chinese) debug prints on connect/close.
+def connect(ip: str, sim: bool = False, viewer: bool = False):
+    """Open a Fairino connection (real robot, or the simulator with sim=True).
 
-    Set FAIRINO_VERBOSE=1 to see them again.
+    Real robot: hides the SDK's own (Chinese) debug prints on connect/close (FAIRINO_VERBOSE=1 shows them).
+    Sim: airo's real Fairino driver runs on top of sim/fairino/fake_sdk.py, so the code path is the same.
     """
-    from airo_robots.manipulators.hardware.fairino import Fairino
+    import airo_robots.manipulators.hardware.fairino as airo_fairino
 
-    hush = (lambda: contextlib.nullcontext()) if os.environ.get("FAIRINO_VERBOSE") else (
+    if sim:
+        from sim.fairino.fake_sdk import fake_fairino_module
+
+        fake = fake_fairino_module(viewer=viewer)
+        airo_fairino._import_fairino_api = lambda: fake
+        ip = "sim"
+    hush = (lambda: contextlib.nullcontext()) if os.environ.get("FAIRINO_VERBOSE") or sim else (
         lambda: contextlib.redirect_stdout(io.StringIO()))
     with hush():
-        robot = Fairino(ip)
+        robot = airo_fairino.Fairino(ip)
+    if sim:
+        print("[SIM] connected to the simulated Fairino FR3 (no real robot involved)")
     try:
         yield robot
     finally:
+        if sim and viewer:
+            try:
+                input("[SIM] done. Press Enter to close the viewer ... ")
+            except EOFError:
+                pass
         with hush():
             robot.close()
 
@@ -105,7 +139,7 @@ def problems_before_moving(st: dict) -> list[str]:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--ip", default=DEFAULT_IP, help=f"controller IP (default {DEFAULT_IP})")
+    add_target_args(p)
     p.add_argument("--move", action="store_true", help="actually move (default: read only)")
     p.add_argument("--reset", action="store_true",
                    help="clear resettable controller faults (ResetAllError). Does not move the robot.")
@@ -118,7 +152,7 @@ def main() -> None:
     if not 0 < args.degrees <= 20:
         raise SystemExit("--degrees must be between 0 and 20")
 
-    with connect(args.ip) as robot:
+    with connect(args.ip, args.sim, args.viewer) as robot:
         sdk = robot.robot  # the raw Fairino SDK object
         time.sleep(0.5)  # let the state stream deliver a few packets
         st = read_status(sdk)
@@ -166,7 +200,7 @@ def main() -> None:
         print(f"\nAbout to: {', '.join(steps)},")
         print(f"rotate joint 6 by +/-{args.degrees} deg and back, then return to manual mode.")
         print("Area clear? E-stop in hand?")
-        if input("Type 'yes' to continue: ").strip().lower() != "yes":
+        if not confirm(args):
             print("Aborted, nothing was sent.")
             return
 
