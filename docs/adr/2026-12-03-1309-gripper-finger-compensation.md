@@ -30,3 +30,11 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
 
 ## Log
 - 2026-12-03 13:09: module + `tests/test_finger_compensation.py` pass; profile via `python -m tasks.finger_compensation`.
+- 2026-12-03 13:27: `scripts/fairino_finger_close.py` links it to the arm, reusing Jenne's `fairino_check`
+  (connect, `problems_before_moving`, `set_manual`, typed `yes`) and `fairino_teach` (pose files, soft limits).
+  Flow: touch pose (`poses/touch.json` pose 1, or `--here`) -> MoveJ/MoveL `--approach` mm above -> fingers
+  right closed / left open -> MoveL down -> `set_left(100, wait=False)` + own ServoMoveStart/ServoCart(abs,
+  base, every `--period` 8 ms)/ServoMoveEnd stream of `pose_at(t - finger_delay)` -> MoveL up -> manual.
+  Refuses if FK and measured TCP differ > 1 mm (tool frame) or gripper tilt > 10 deg. CSV log per run in
+  `logs/`. Verified only with a fake arm + fake gripper (8.0 ms loop, lift 0 -> 2.72 -> 0 mm).
+  Untested on hardware: ServoCart arg order copied from airo (SDK not installed here), BLE delay guessed 30 ms.
