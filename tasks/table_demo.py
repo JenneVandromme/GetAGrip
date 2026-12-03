@@ -1,17 +1,17 @@
-"""High-level table-setting, interactive tap-to-move, and cleanup demo for the Fairino FR3.
+"""High-level table-setting, interactive gesture-to-move, and cleanup demo for the Fairino FR3.
 
 Demo sequence:
-  1. Wait for a THUMBS UP gesture (placeholder until gesture detection is integrated).
+  1. Wait for a THUMBS UP gesture (camera via ``--gesture-camera``, else terminal placeholder).
   2. Detect all objects currently on the table via camera and save their start poses (for cleanup).
   3. Set the table in order:
        onderleggertje -> paper_plate (on top of onderleggertje, same center XY)
-       -> paper_napkin (rotated to target yaw) -> coffee_cup (placeholder)
+       -> paper_napkin (rotated to target yaw) -> coffee_cup (horizontal side grasp)
   4. Interactive mode (wait for hand gestures):
-       - TRIPLE TAP at (x, y): grab the object closest to (x, y), wait for a second TRIPLE TAP
-         at (x2, y2), and drop the object there.
+       - POINT at (x, y): grab the object closest to (x, y), wait for a second POINT
+         at (x2, y2) (or THUMBS DOWN / OPEN PALM to cancel and put it back), and drop it there.
        - THUMBS UP: finish interactive mode and start cleanup.
   5. Clean the table: return every object to its saved start pose in the exact opposite order:
-       coffee_cup (placeholder) -> paper_napkin -> paper_plate -> onderleggertje
+       coffee_cup -> paper_napkin -> paper_plate -> onderleggertje
 
 Edit the ``TABLE_SETTING_TARGETS`` magic numbers right below to tune the set-table layout!
 
@@ -19,8 +19,8 @@ Run from the repo root:
     # Dry run (no robot motion; simulates gestures in terminal):
     uv run python -m tasks.table_demo --from-json logs/objects.json --dry-run
 
-    # Real robot hover test (20 mm above the table):
-    uv run python -m tasks.table_demo --camera zed --hover-mm 20
+    # Real robot hover test (20 mm above the table) + live hand gestures on webcam:
+    uv run python -m tasks.table_demo --camera zed --gesture-camera 0 --hover-mm 20
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ from tasks.hard_code_per_object import (
     CupGraspPlan,
     ScrapeGraspConfig,
     canonical_label,
+    check_place_reachability,
+    check_plan_reachability,
     execute_grasp,
     execute_place_object,
     plan_object_grasp,
@@ -84,23 +86,23 @@ PLATE_ON_ONDERLEGGER_Z_M = 0.002
 
 
 # ===========================================================================
-# GESTURE PLACEHOLDERS (swap these out once the gesture module is ready)
+# GESTURE SOURCES (camera static poses + fingertip homography, or terminal)
 # ===========================================================================
 @dataclass(frozen=True)
 class GestureEvent:
     """One recognized hand gesture from the gesture detector."""
 
-    kind: Literal["thumbs_up", "triple_tap"]
-    xy: tuple[float, float] | None = None  # table XY [m] in robot base frame (for triple_tap)
+    kind: Literal["thumbs_up", "point", "triple_tap"]
+    xy: tuple[float, float] | None = None  # table XY [m] in robot base frame (for point / triple_tap)
 
 
 class TerminalGesturePlaceholder:
-    """Placeholder gesture source using terminal input until real hand-gesture detection is plugged in.
+    """Terminal input gesture source (used when ``--gesture-camera`` is not supplied).
 
-    Real gesture code only needs to expose the same 3 methods:
+    Camera gesture sources expose the same methods:
       - ``wait_for_thumbs_up() -> None``
-      - ``wait_for_gesture() -> GestureEvent``   (returns thumbs_up or triple_tap(x, y))
-      - ``wait_for_triple_tap() -> tuple[float, float]``
+      - ``wait_for_gesture() -> GestureEvent``   (returns thumbs_up or point(x, y))
+      - ``wait_for_drop_xy() -> tuple[float, float] | None`` (or ``wait_for_triple_tap``)
     """
 
     def wait_for_thumbs_up(self, prompt: str = "Waiting for THUMBS UP [press Enter to trigger]: ") -> None:
@@ -108,27 +110,161 @@ class TerminalGesturePlaceholder:
 
     def wait_for_gesture(self) -> GestureEvent:
         while True:
-            raw = input("Waiting for gesture — enter 't' (thumbs up) or 'x y' (triple tap in metres): ").strip().lower()
+            raw = input("Waiting for gesture — enter 't' (thumbs up) or 'x y' (point XY in metres): ").strip().lower()
             if raw in ("t", "thumbs", "thumbs_up", "up", ""):
                 return GestureEvent(kind="thumbs_up")
             parts = raw.replace(",", " ").split()
             if len(parts) == 2:
                 try:
-                    return GestureEvent(kind="triple_tap", xy=(float(parts[0]), float(parts[1])))
+                    return GestureEvent(kind="point", xy=(float(parts[0]), float(parts[1])))
                 except ValueError:
                     pass
-            print("  Invalid input. Type 't' for thumbs up, or two numbers like '0.05 -0.50' for a triple tap.")
+            print("  Invalid input. Type 't' for thumbs up, or two numbers like '0.05 -0.50' for a table XY.")
 
-    def wait_for_triple_tap(self, prompt: str = "Waiting for drop TRIPLE TAP — enter 'x y' [m]: ") -> tuple[float, float]:
+    def wait_for_drop_xy(self, prompt: str = "Waiting for drop POINT — enter 'x y' [m] (or 'c' to cancel): ") -> tuple[float, float] | None:
         while True:
-            raw = input(prompt).strip()
+            raw = input(prompt).strip().lower()
+            if raw in ("c", "cancel"):
+                return None
             parts = raw.replace(",", " ").split()
             if len(parts) == 2:
                 try:
                     return (float(parts[0]), float(parts[1]))
                 except ValueError:
                     pass
-            print("  Invalid input. Enter two numbers in metres, e.g. '0.15 -0.45'.")
+            print("  Invalid input. Enter two numbers in metres, e.g. '0.15 -0.45', or 'c' to cancel.")
+
+    def wait_for_triple_tap(self, prompt: str = "Waiting for drop POINT — enter 'x y' [m]: ") -> tuple[float, float] | None:
+        return self.wait_for_drop_xy(prompt)
+
+
+class VisionGestureSource:
+    """Live gesture source using MediaPipe hands, held static poses, and table-plane pointing.
+
+    Uses ``vision/hands.py`` (``HandDetector``), ``vision/gestures.py`` (``PoseHold``), and
+    ``vision/hand_point.py`` (``HandPointCalibration``, calibrated by ``scripts/hand_point.py``).
+    """
+
+    def __init__(
+        self,
+        camera_spec: str = "0",
+        hand_calib_path: str | Path | None = None,
+        *,
+        mirror: bool = True,
+        hold_time: float = 0.8,
+        show: bool = True,
+        cam=None,
+        det=None,
+        calib=None,
+    ) -> None:
+        from vision.camera import open_camera
+        from vision.gestures import PoseHold
+        from vision.hand_point import DEFAULT_FILE, HandPointCalibration
+        from vision.hands import HandDetector
+
+        self.calib = calib if calib is not None else HandPointCalibration.load(hand_calib_path or DEFAULT_FILE)
+        if not self.calib.ready:
+            raise ValueError(
+                f"Hand-point calibration {hand_calib_path or DEFAULT_FILE} needs >= 4 points. "
+                "Run: uv run python scripts/hand_point.py calibrate"
+            )
+        self._own_cam = cam is None
+        self._own_det = det is None
+        self.cam = open_camera(camera_spec) if cam is None else cam
+        self.det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=mirror) if det is None else det
+        self.hold = PoseHold(hold_time=hold_time)
+        self.mirror = mirror
+        self.show = show
+        self._win = "table_demo gestures (q/Esc to quit)"
+
+    def __enter__(self) -> "VisionGestureSource":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._own_det:
+            self.det.close()
+        if self._own_cam:
+            self.cam.close()
+        if self.show:
+            import cv2
+
+            cv2.destroyAllWindows()
+
+    def _map_tip_to_table_xy(self, tip_uv, img_shape) -> tuple[float, float] | None:
+        """Convert (potentially mirrored) fingertip pixel coordinates into calibrated table XY [m]."""
+        u, v = float(tip_uv[0]), float(tip_uv[1])
+        if self.mirror:
+            u = float(img_shape[1] - 1) - u
+        xy = self.calib.pixel_to_robot((u, v))[:2]
+        if not self.calib.inside(xy):
+            print(f"  [Gesture] Pointed spot ({xy[0]:+.3f}, {xy[1]:+.3f}) m is outside calibrated area — ignored.")
+            return None
+        return (float(xy[0]), float(xy[1]))
+
+    def _wait_pose(self, allowed: set[str], prompt: str):
+        import cv2
+
+        from vision.gestures import classify_pose
+        from vision.hands import draw_hands
+
+        print(f"  [Gesture] {prompt}")
+        while True:
+            img = self.cam.read()
+            if self.mirror:
+                img = cv2.flip(img, 1)
+            self.det.mirrored = self.mirror
+            t = time.perf_counter()
+            hands = self.det(img, t)
+            ev = self.hold.update(hands, t)
+
+            if self.show:
+                vis = draw_hands(img, hands, boxes=False)
+                for h in hands:
+                    p = classify_pose(h)
+                    if p:
+                        x0, y0, _, _ = h.bbox
+                        cv2.putText(vis, p.upper(), (x0, max(24, y0 - 10)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+                if self.hold.hand is not None and self.hold.progress > 0:
+                    c = tuple(int(v) for v in self.hold.hand.points[[0, 5, 9, 13, 17]].mean(axis=0))
+                    r = int(1.3 * max(abs(self.hold.hand.points[0] - self.hold.hand.points[9]).max(), 20))
+                    col = (0, 255, 0) if self.hold.progress >= 1 else (255, 255, 255)
+                    cv2.ellipse(vis, c, (r, r), -90, 0, 360 * self.hold.progress, col, 6, cv2.LINE_AA)
+                cv2.rectangle(vis, (0, 0), (vis.shape[1], 44), (0, 0, 0), -1)
+                cv2.putText(vis, prompt, (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.imshow(self._win, vis)
+                if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+                    raise KeyboardInterrupt("Aborted from gesture window.")
+
+            if ev is not None and ev.pose in allowed:
+                return ev, img.shape
+
+    def wait_for_thumbs_up(self) -> None:
+        self._wait_pose({"thumbs_up"}, "Show THUMBS UP to start demo")
+
+    def wait_for_gesture(self) -> GestureEvent:
+        while True:
+            ev, shape = self._wait_pose({"thumbs_up", "point"}, "POINT at item to move, or THUMBS UP to clean up")
+            if ev.pose == "thumbs_up":
+                return GestureEvent(kind="thumbs_up")
+            xy = self._map_tip_to_table_xy(ev.tip, shape)
+            if xy is not None:
+                return GestureEvent(kind="point", xy=xy)
+
+    def wait_for_drop_xy(self) -> tuple[float, float] | None:
+        while True:
+            ev, shape = self._wait_pose({"point", "thumbs_down", "open_palm"}, "POINT where to drop (or THUMBS DOWN to cancel)")
+            if ev.pose in ("thumbs_down", "open_palm"):
+                return None
+            xy = self._map_tip_to_table_xy(ev.tip, shape)
+            if xy is not None:
+                return xy
+
+    def wait_for_triple_tap(self) -> tuple[float, float] | None:
+        return self.wait_for_drop_xy()
 
 
 # ===========================================================================
@@ -170,6 +306,18 @@ def _is_plate_on_onderlegger(current_poses: dict[str, ObjectPose], tol_m: float 
     return dist <= tol_m
 
 
+def _check_reachability_if_supported(robot, plan, *, is_place: bool = False):
+    """Run Fairino IK + soft-limit validation when ``robot`` exposes ``inverse_kinematics`` and Fairino limits."""
+    sdk = getattr(robot, "robot", None)
+    if not (hasattr(robot, "inverse_kinematics") and hasattr(sdk, "GetJointSoftLimitDeg")):
+        return None
+    fn = check_place_reachability if is_place else check_plan_reachability
+    q_first, issues = fn(robot, plan)
+    if issues:
+        raise RuntimeError("Plan failed IK/joint-limit check: " + "; ".join(issues))
+    return q_first
+
+
 def grab_object(
     robot,
     gripper,
@@ -203,7 +351,8 @@ def grab_object(
         print_plan(grasp_plan, cfg)
         return grasp_plan
 
-    execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn)
+    q_first = _check_reachability_if_supported(robot, grasp_plan, is_place=False)
+    execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first)
     return grasp_plan
 
 
@@ -237,7 +386,8 @@ def drop_held_object(
         print_place_plan(place_plan)
         return place_plan
 
-    execute_place_object(robot, place_plan, gripper=gripper, cfg=cfg)
+    q_above = _check_reachability_if_supported(robot, place_plan, is_place=True)
+    execute_place_object(robot, place_plan, gripper=gripper, cfg=cfg, q_above=q_above)
     return place_plan
 
 
@@ -333,30 +483,38 @@ def handle_interactive_taps(
     close_fn: Callable | None = None,
     dry_run: bool = False,
 ) -> None:
-    """Wait for hand gestures: triple-tap moves the closest object to a second triple-tap; thumbs up ends."""
-    print("\n=== STEP 2: INTERACTIVE MODE (triple-tap to move an object, thumbs up to clean up) ===")
+    """Wait for hand gestures: point moves the closest object to a second point; thumbs up ends."""
+    print("\n=== STEP 2: INTERACTIVE MODE (point to move an object, thumbs up to clean up) ===")
     while True:
         event = gestures.wait_for_gesture()
         if event.kind == "thumbs_up":
             print("  [Gesture] THUMBS UP detected — starting cleanup!")
             return
 
-        if event.kind == "triple_tap" and event.xy is not None:
+        if event.kind in ("point", "triple_tap") and event.xy is not None:
             label = find_closest_object(event.xy, current_poses)
             from_pose = current_poses[label]
             pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and _is_plate_on_onderlegger(current_poses)) else 0.0
 
-            print(f"\n  [Gesture] TRIPLE TAP at ({event.xy[0]:+.3f}, {event.xy[1]:+.3f}) -> closest object is '{label}'")
+            print(f"\n  [Gesture] {event.kind.upper()} at ({event.xy[0]:+.3f}, {event.xy[1]:+.3f}) -> closest object is '{label}'")
             grasp_plan = grab_object(
                 robot, gripper, label, from_pose, table_z,
                 stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
             )
             if grasp_plan is None:
-                continue  # e.g. coffee_cup placeholder skipped
+                continue  # e.g. lid placeholder skipped
 
-            drop_xy = gestures.wait_for_triple_tap()
-            print(f"  [Gesture] Drop TRIPLE TAP at ({drop_xy[0]:+.3f}, {drop_xy[1]:+.3f}) -> dropping '{label}'")
-            # Keep the object's current yaw (e.g. serviette keeps its orientation when moved by tap)
+            drop_xy = gestures.wait_for_drop_xy() if hasattr(gestures, "wait_for_drop_xy") else gestures.wait_for_triple_tap()
+            if drop_xy is None:
+                print(f"  [Gesture] Drop cancelled — returning '{label}' back to ({from_pose.x:+.3f}, {from_pose.y:+.3f})")
+                drop_held_object(
+                    robot, gripper, grasp_plan, from_pose, table_z,
+                    stack_z_m=pick_stack_z, cfg=cfg, dry_run=dry_run,
+                )
+                continue
+
+            print(f"  [Gesture] Drop target at ({drop_xy[0]:+.3f}, {drop_xy[1]:+.3f}) -> dropping '{label}'")
+            # Keep the object's current yaw (e.g. serviette keeps its orientation when moved by gesture)
             to_pose = ObjectPose(x=float(drop_xy[0]), y=float(drop_xy[1]), yaw=from_pose.yaw)
             place_stack_z = (
                 PLATE_ON_ONDERLEGGER_Z_M
@@ -372,6 +530,9 @@ def handle_interactive_taps(
                 stack_z_m=place_stack_z, cfg=cfg, dry_run=dry_run,
             )
             current_poses[label] = to_pose
+
+
+handle_interactive_gestures = handle_interactive_taps
 
 
 def clean_the_table(
@@ -468,6 +629,11 @@ def main() -> None:
     p.add_argument("--finger-delay", type=float, default=0.01, help="BLE + servo start delay [s] (default 0.01)")
     p.add_argument("--arm-lag", type=float, default=0.085, help="arm ServoCart lag [s] (default 0.085)")
     p.add_argument("--period", type=float, default=0.008, help="ServoCart period [s] (default 0.008)")
+    p.add_argument("--gesture-camera", default=None,
+                   help="camera spec for live hand gestures + pointing (e.g. '0' or 'zed-uvc'); default: terminal input")
+    p.add_argument("--hand-calib", type=Path, default=None,
+                   help="hand-point calibration JSON (default: vision/calib/hand_point.json)")
+    p.add_argument("--no-mirror", action="store_true", help="disable selfie mirroring on --gesture-camera")
     args = p.parse_args()
 
     if not args.camera and not args.from_json:
@@ -498,8 +664,24 @@ def main() -> None:
 
         return load_json(args.from_json)
 
+    def _make_gestures():
+        if args.gesture_camera:
+            # Overhead ZED streams are non-selfie views; laptop webcams default to selfie-mirrored.
+            mirror = (not args.no_mirror) and (not args.gesture_camera.startswith("zed"))
+            return VisionGestureSource(
+                args.gesture_camera,
+                hand_calib_path=args.hand_calib,
+                mirror=mirror,
+            )
+        return TerminalGesturePlaceholder()
+
     if args.dry_run:
-        run_demo(None, None, get_objects, cfg=cfg, dry_run=True)
+        gestures = _make_gestures()
+        try:
+            run_demo(None, None, get_objects, gestures=gestures, cfg=cfg, dry_run=True)
+        finally:
+            if hasattr(gestures, "close"):
+                gestures.close()
         return
 
     scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
@@ -520,7 +702,7 @@ def main() -> None:
                 print("  -", issue)
             return
 
-        print(f"\nAbout to start the table demo (speed {args.speed}%"
+        print(f"\nAbout to start the table demo (speed {args.speed}%, linear {args.linear_speed:.3f} m/s"
               + (f", +{args.hover_mm:g} mm hover" if args.hover_mm else "") + ").")
         print("Park the arm out of camera view! Area clear? E-stop in hand? Ctrl+C stops.")
         if not confirm(args):
@@ -528,7 +710,9 @@ def main() -> None:
             return
 
         gripper = None
+        gestures = None
         try:
+            gestures = _make_gestures()
             if not args.no_gripper and not args.sim:
                 from robot.halberd_gripper import HalberdFingers
 
@@ -549,10 +733,12 @@ def main() -> None:
                 close_fn = _sim_close
 
             with armed(sdk, args.speed, gripper):
-                run_demo(robot, gripper, get_objects, cfg=cfg, close_fn=close_fn)
+                run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, close_fn=close_fn)
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
         finally:
+            if gestures is not None and hasattr(gestures, "close"):
+                gestures.close()
             if gripper is not None:
                 gripper.disconnect()
 

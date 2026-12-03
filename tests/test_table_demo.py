@@ -189,3 +189,127 @@ def test_full_demo_set_tap_and_cleanup_order(monkeypatch):
     # Every object (including coffee_cup!) ended back at its exact saved start pose
     for lbl in ("onderleggertje", "paper_plate", "paper_napkin", "coffee_cup"):
         assert final_poses[lbl] == start_poses[lbl]
+
+
+def test_interactive_point_and_cancel_returns_object():
+    from tasks.table_demo import VisionGestureSource, handle_interactive_gestures
+    from vision.hand_point import HandPointCalibration
+    from vision.hands import Hand
+
+    # Simple identity-like calibration mapping pixels [0..600] -> [0..0.6] m
+    calib = HandPointCalibration(
+        pixels=[[0, 0], [500, 0], [500, 500], [0, 500]],
+        robot_xyz=[[0.0, 0.0, -0.07], [0.5, 0.0, -0.07], [0.5, -0.5, -0.07], [0.0, -0.5, -0.07]],
+        image_size=[640, 480],
+    )
+
+    class _FakeCam:
+        def read(self):
+            return np.zeros((480, 640, 3), dtype=np.uint8)
+
+        def close(self):
+            pass
+
+    def _make_hand(pose: str, tip=(250.0, 250.0)) -> Hand:
+        pts = np.zeros((21, 2), dtype=float)
+        pts[0] = [300.0, 400.0]
+        pts[9] = [300.0, 300.0]  # upright palm size = 100 px
+        if pose == "thumbs_up":
+            pts[2] = [300.0, 320.0]
+            pts[4] = [300.0, 220.0]  # thumb pointing up
+            w = np.zeros((21, 3), dtype=float)
+            for mcp, pip, tip_i in [(5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)]:
+                w[mcp] = [0.0, 0.05, 0.0]
+                w[pip] = [0.0, 0.06, 0.0]
+                w[tip_i] = [0.0, 0.04, 0.0]
+            w[3] = [0.05, 0.02, 0.0]
+            w[4] = [0.09, 0.05, 0.0]
+            w[17] = [-0.04, 0.04, 0.0]
+            return Hand(pts, np.zeros(21), "Right", 0.99, w)
+        if pose == "thumbs_down":
+            pts[2] = [300.0, 220.0]
+            pts[4] = [300.0, 320.0]  # thumb pointing down
+            w = np.zeros((21, 3), dtype=float)
+            for mcp, pip, tip_i in [(5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)]:
+                w[mcp] = [0.0, 0.05, 0.0]
+                w[pip] = [0.0, 0.06, 0.0]
+                w[tip_i] = [0.0, 0.04, 0.0]
+            w[3] = [0.05, 0.02, 0.0]
+            w[4] = [0.09, -0.05, 0.0]
+            w[17] = [-0.04, 0.04, 0.0]
+            return Hand(pts, np.zeros(21), "Right", 0.99, w)
+        # "point"
+        w = np.zeros((21, 3), dtype=float)
+        pts[8] = tip
+        w[5], w[6], w[8] = [0.0, 0.08, 0.0], [0.0, 0.12, 0.0], [0.0, 0.16, 0.0]
+        for mcp, pip, tip_i in [(9, 10, 12), (13, 14, 16), (17, 18, 20)]:
+            w[mcp], w[pip], w[tip_i] = [0.0, 0.05, 0.0], [0.0, 0.06, 0.0], [0.0, 0.04, 0.0]
+        w[3], w[4], w[17] = [0.02, 0.02, 0.0], [0.03, 0.02, 0.0], [-0.04, 0.04, 0.0]
+        return Hand(pts, np.zeros(21), "Right", 0.99, w)
+
+    # Scripted sequence of hands across frames (hold_time=0.001 so 2 ms sleep fires on second frame)
+    seq = [
+        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],               # start
+        [_make_hand("point", (200.0, 200.0))], [_make_hand("point", (200.0, 200.0))],  # pick near (0.2, -0.2)
+        [_make_hand("thumbs_down")], [_make_hand("thumbs_down")],           # cancel drop -> return object to start
+        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],               # finish interactive mode
+    ]
+
+    class _FakeDet:
+        mirrored = False
+
+        def __call__(self, img, t=None):
+            import time
+            time.sleep(0.002)
+            return seq.pop(0) if seq else []
+
+        def close(self):
+            pass
+
+    src = VisionGestureSource(cam=_FakeCam(), det=_FakeDet(), calib=calib, mirror=False, hold_time=0.001, show=False)
+    src.wait_for_thumbs_up()
+    ev = src.wait_for_gesture()
+    assert ev.kind == "point"
+    assert np.allclose(ev.xy, (0.2, -0.2), atol=1e-4)
+
+    # Cancel drop returns object to its original pose and preserves current_poses
+    poses = {"paper_plate": ObjectPose(0.20, -0.20)}
+    cfg = ScrapeGraspConfig(finger_speed=1000.0, arm_lag=0.0, finger_delay=0.0, period=0.008)
+
+    class _CancelThenDoneGestures:
+        def __init__(self):
+            self._events = [ev, GestureEvent(kind="thumbs_up")]
+
+        def wait_for_gesture(self):
+            return self._events.pop(0)
+
+        def wait_for_drop_xy(self):
+            return src.wait_for_drop_xy()  # reads thumbs_down -> None
+
+    handle_interactive_gestures(_FakeRobot(), _FakeGripper(), poses, -0.07, _CancelThenDoneGestures(), cfg=cfg)
+    assert poses["paper_plate"] == ObjectPose(0.20, -0.20)
+    ev_end = src.wait_for_gesture()
+    assert ev_end.kind == "thumbs_up"
+
+
+def test_reachability_check_refuses_unreachable_target():
+    import pytest
+    from tasks.table_demo import _check_reachability_if_supported
+    from tasks.hard_code_per_object import plan_object_grasp
+
+    class _FakeSDKWithLimits:
+        def GetJointSoftLimitDeg(self):
+            return 0, [-175, 175] * 6
+
+    class _FakeFairinoLike:
+        robot = _FakeSDKWithLimits()
+
+        def get_joint_configuration(self):
+            return np.zeros(6)
+
+        def inverse_kinematics(self, T, seed):
+            return None  # unreachable!
+
+    plan = plan_object_grasp("bord", [5.0, 5.0], table_z=-0.07)
+    with pytest.raises(RuntimeError, match="IK/joint-limit"):
+        _check_reachability_if_supported(_FakeFairinoLike(), plan, is_place=False)
