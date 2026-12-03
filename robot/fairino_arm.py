@@ -98,6 +98,14 @@ def set_manual(sdk) -> bool:
     return False
 
 
+def _orthonormalize_se3(T: np.ndarray) -> np.ndarray:
+    """Project a 4x4 matrix's 3x3 block onto SO(3) (handles rounded JSON matrices for spatialmath.SE3)."""
+    out = np.array(T, dtype=float, copy=True)
+    out[:3, :3] = R.from_matrix(out[:3, :3]).as_matrix()
+    out[3, :] = [0.0, 0.0, 0.0, 1.0]
+    return out
+
+
 def _candidate_seeds_rad(xyz, q_ref_rad: np.ndarray) -> list[np.ndarray]:
     """Current config first, then Fairino +X and -X elbow postures aimed at (x, y)."""
     az = float(np.degrees(np.arctan2(xyz[1], xyz[0])))
@@ -228,7 +236,7 @@ class FairinoArm:
         If ``allow_flip=True``, also tests ``T_base_tcp @ Rz(pi)`` (180 deg wrist flip for a
         symmetric 2-finger gripper) and returns ``(q_rad, T_resolved)``.
         """
-        T = np.asarray(T_base_tcp, dtype=float)
+        T = _orthonormalize_se3(T_base_tcp)
         self.limits.check_pos(T[:3, 3])
         q_ref = self.current_joints_rad() if q_seed_rad is None else np.asarray(q_seed_rad, float)
 
@@ -322,7 +330,7 @@ class FairinoArm:
         allow_flip: bool = False,
     ) -> np.ndarray:
         """Move TCP to 4x4 ``T_base_tcp`` (metres). Returns the resolved 4x4 pose."""
-        T = np.asarray(T_base_tcp, dtype=float)
+        T = _orthonormalize_se3(T_base_tcp)
         if linear:
             q_rad, T_resolved = self.solve_ik(T, allow_flip=False)
             spd = self.linear_speed if speed is None else float(speed)

@@ -22,3 +22,4 @@ Branch: arm/fairino-move   Owner: arm movement session
 
 ## Log
 - 2026-12-03 15:26: implemented `fake_sdk.py` IK fix, `robot/fairino_arm.py`, `tasks/fairino_move.py`, `scripts/fairino_goto.py`, `tests/test_fairino_move.py`; verified `fairino_goto.py --sim` (dry-run + live sim pick-place) and `test_fairino_move.py` + `test_fairino_sim.py` (8 passed).
+- 2026-12-03 15:37: projected `T_base_object` / TCP rotation blocks onto `SO(3)` (`_orthonormalize_se3`) after hitting a `spatialmath.SE3` rejection on 5-decimal-rounded `logs/objects.json` poses with non-zero yaw; re-verified multi-object JSON sim (`coffee_cup` + `paper_napkin`) and `tests/test_fairino_move.py` (3 passed).

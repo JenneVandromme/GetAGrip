@@ -51,7 +51,8 @@ def test_dry_run_and_safety_box():
 
 def test_move_to_object_from_json_end_to_end(tmp_path):
     cup = target_from_xyz(0.35, 0.10, 0.11, yaw_rad=None, table_z=0.0, label="coffee_cup")
-    json_path = save_json([cup], tmp_path / "objects.json")
+    napkin = target_from_xyz(0.32, -0.05, 0.02, yaw_rad=0.5, table_z=0.0, label="paper_napkin")
+    json_path = save_json([cup, napkin], tmp_path / "objects.json")
     loaded = load_json(json_path)
 
     events = {}
@@ -80,9 +81,8 @@ def test_move_to_object_from_json_end_to_end(tmp_path):
         assert np.allclose(events["grasp_tcp"][:3, 2], [0, 0, -1], atol=0.02)
         assert np.linalg.norm(events["place_tcp"][:2, 3] - [0.25, -0.20]) < 0.003
 
-        # Also check go_only mode stops right at the grasp pose
-        napkin = target_from_xyz(0.32, -0.05, 0.02, yaw_rad=0.4, table_z=0.0, label="paper_napkin")
-        res_go = move_to_object(arm, napkin, go_only=True)
+        # Also check go_only mode stops right at the grasp pose (with rounded JSON non-zero yaw)
+        res_go = move_to_object(arm, loaded[1], go_only=True)
         assert res_go.reached_phases == ["approach", "grasp_pose"]
         tcp_now = arm.get_tcp_pose()
         assert np.linalg.norm(tcp_now[:3, 3] - res_go.T_grasp[:3, 3]) < 0.003

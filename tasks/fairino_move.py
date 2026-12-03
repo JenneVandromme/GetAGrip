@@ -82,6 +82,8 @@ def compute_grasp_pose(
         R_tool = np.eye(4)
         R_tool[:3, :3] = R.from_euler("z", np.radians(p.tool_yaw_deg)).as_matrix()
         T = T @ R_tool
+    T[:3, :3] = R.from_matrix(T[:3, :3]).as_matrix()
+    T[3, :] = [0.0, 0.0, 0.0, 1.0]
     T[2, 3] = max(T[2, 3], obj.table_z + p.table_clearance)
     return T
 
