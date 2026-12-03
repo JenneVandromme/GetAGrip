@@ -1,5 +1,5 @@
 # Convenience shortcuts for macOS/Linux. Windows: run the `uv run ...` commands from README.md.
-.PHONY: setup test demo view eval cad sheet vision zed-live hands compare check firmware flash halberd
+.PHONY: setup test demo view eval cad sheet vision zed-live hands gestures compare check firmware flash halberd
 
 setup:            ## install deps + download MuJoCo models + Halberd toolchain (needs internet)
 	uv sync --extra sim-extra
@@ -29,6 +29,9 @@ zed-live:         ## live ZED + YOLOE feed (override: make zed-live CAM=zed)
 
 hands:            ## live hand detection (MediaPipe) on the ZED over USB (override: make hands CAM=1)
 	uv run python scripts/hand_live.py --camera $(or $(CAM),zed-uvc)
+
+gestures:         ## gesture dialogue demo (palm/point/thumbs) on the laptop cam (override: make gestures CAM=zed-uvc)
+	uv run python scripts/gesture_live.py --camera $(or $(CAM),0)
 
 compare:
 	uv run python scripts/compare_results.py logs/sim_trials.csv
