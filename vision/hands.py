@@ -159,7 +159,40 @@ class HandDetector:
 SIDE_COLORS = {"Left": (255, 140, 0), "Right": (0, 200, 255), "?": (200, 200, 200)}  # BGR
 
 
-def draw_hands(bgr: np.ndarray, hands: list[Hand], boxes: bool = True) -> np.ndarray:
+def sample_depth_m(depth: np.ndarray | None, uv, radius: int = 3) -> float | None:
+    """Median valid depth [m] in a small patch around pixel ``uv`` (None if missing)."""
+    if depth is None:
+        return None
+    h, w = depth.shape[:2]
+    u, v = int(round(float(uv[0]))), int(round(float(uv[1])))
+    if not (0 <= u < w and 0 <= v < h):
+        return None
+    patch = depth[max(0, v - radius):min(h, v + radius + 1), max(0, u - radius):min(w, u + radius + 1)]
+    vals = patch[np.isfinite(patch) & (patch > 0.05)]
+    return float(np.median(vals)) if vals.size else None
+
+
+def pixel_to_camera_3d(uv, depth: np.ndarray | None, K, radius: int = 3) -> np.ndarray | None:
+    """Back-project pixel ``uv`` into camera-frame (x, y, z) [m] using aligned depth and intrinsics ``K``."""
+    if K is None:
+        return None
+    d = sample_depth_m(depth, uv, radius=radius)
+    if d is None:
+        return None
+    K = np.asarray(K, float)
+    u, v = float(uv[0]), float(uv[1])
+    return np.array([(u - K[0, 2]) / K[0, 0] * d, (v - K[1, 2]) / K[1, 1] * d, d], dtype=float)
+
+
+def hand_camera_xyz(hand: Hand, depth: np.ndarray | None, K, index: int | None = None,
+                    radius: int = 3) -> np.ndarray | None:
+    """3D camera-frame coordinates [m] of ``hand.center`` (default) or landmark ``index`` (e.g. 8 = index tip)."""
+    uv = hand.center if index is None else hand.points[index]
+    return pixel_to_camera_3d(uv, depth, K, radius=radius)
+
+
+def draw_hands(bgr: np.ndarray, hands: list[Hand], boxes: bool = True,
+               depth: np.ndarray | None = None, K=None) -> np.ndarray:
     vis = bgr.copy()
     for hand in hands:
         col = SIDE_COLORS.get(hand.side, SIDE_COLORS["?"])
@@ -169,9 +202,17 @@ def draw_hands(bgr: np.ndarray, hands: list[Hand], boxes: bool = True) -> np.nda
         for i, q in enumerate(p):
             cv2.circle(vis, tuple(q), 5 if i in TIPS else 3, (255, 255, 255), -1, cv2.LINE_AA)
             cv2.circle(vis, tuple(q), 5 if i in TIPS else 3, col, 1, cv2.LINE_AA)
+        xyz = hand_camera_xyz(hand, depth, K) if depth is not None else None
+        d_txt = ""
+        if xyz is not None:
+            d_txt = f" ({xyz[0]:+.2f},{xyz[1]:+.2f},{xyz[2]:.2f}m)"
+        elif depth is not None:
+            d = sample_depth_m(depth, hand.center)
+            if d is not None:
+                d_txt = f" {d:.2f}m"
         if boxes:
             x0, y0, x1, y1 = hand.bbox
             cv2.rectangle(vis, (x0 - 10, y0 - 10), (x1 + 10, y1 + 10), col, 1)
-            cv2.putText(vis, f"{hand.side} hand {hand.score:.2f}", (x0 - 10, max(15, y0 - 16)),
+            cv2.putText(vis, f"{hand.side} hand {hand.score:.2f}{d_txt}", (x0 - 10, max(15, y0 - 16)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2, cv2.LINE_AA)
     return vis

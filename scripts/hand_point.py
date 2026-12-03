@@ -28,12 +28,16 @@ from __future__ import annotations
 import argparse
 import time
 
+from pathlib import Path
+
 import cv2
 import numpy as np
 from fairino_check import add_target_args, confirm, connect, problems_before_moving, read_status, set_manual
+from zed_live import open_live_camera
 
-from vision.camera import open_camera
-from vision.hand_point import DEFAULT_FILE, FingertipAverager, HandPointCalibration
+from vision.calibration import DEFAULT_CALIB as DEFAULT_TABLE_CALIB, TableCalibration
+from vision.camera import supports_depth
+from vision.hand_point import DEFAULT_FILE, FingertipAverager, HandPointCalibration, pixel_to_robot_3d
 from vision.hands import HandDetector, draw_hands
 
 INDEX_TIP = 8
@@ -193,8 +197,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["calibrate", "test"])
     add_target_args(ap)
-    ap.add_argument("--camera", default="zed-uvc", help="camera spec (default zed-uvc = ZED over USB)")
-    ap.add_argument("--calib", default=str(DEFAULT_FILE), help=f"calibration file (default {DEFAULT_FILE})")
+    ap.add_argument("--camera", default="zed", help="camera spec (default zed = 3D ZED over USB)")
+    ap.add_argument("--calib", default=str(DEFAULT_FILE), help=f"hand-point calibration file (default {DEFAULT_FILE})")
+    ap.add_argument("--table-calib", default=str(DEFAULT_TABLE_CALIB),
+                    help=f"3D table calibration JSON fallback/3D mode (default {DEFAULT_TABLE_CALIB})")
+    ap.add_argument("--use-3d", action="store_true", help="test: use ZED 3D depth + --table-calib instead of --calib")
+    ap.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout [s] for zed:<host>")
     ap.add_argument("--hand", default="any", help="use only this hand: Left | Right | any (default)")
     ap.add_argument("--hover", type=float, default=0.05, help="test: height above the table [m] (default 0.05)")
     ap.add_argument("--linear-speed", type=float, default=0.05, help="test: TCP speed [m/s] (default 0.05)")
@@ -211,18 +219,30 @@ def main() -> None:
         print(f"WARNING: fast ({args.linear_speed} m/s) and the target is near your hand. Keep the e-stop in hand.")
 
     calib = HandPointCalibration()
-    try:
-        if not args.fresh:
-            calib = HandPointCalibration.load(args.calib)
-            print(f"Loaded {calib.n} calibration points from {args.calib}")
-    except FileNotFoundError:
-        pass
-    if args.mode == "test" and not calib.ready:
-        raise SystemExit(f"No usable calibration in {args.calib} (need >= 4 points): run `calibrate` first.")
+    table_calib = None
+    if args.mode == "test" and (args.use_3d or (not Path(args.calib).exists() and Path(args.table_calib).exists())):
+        table_calib = TableCalibration.load(args.table_calib)
+        print(f"Using 3D table calibration from {args.table_calib}")
+    else:
+        try:
+            if not args.fresh:
+                calib = HandPointCalibration.load(args.calib)
+                print(f"Loaded {calib.n} calibration points from {args.calib}")
+        except FileNotFoundError:
+            pass
+    if args.mode == "test" and table_calib is None and not calib.ready:
+        raise SystemExit(f"No usable calibration in {args.calib} (need >= 4 points) or {args.table_calib}: "
+                         "run `calibrate` or `calibrate_touch.py` first.")
     calib.camera = args.camera
 
-    kw = {"resolution": "HD720", "fps": 30} if args.camera.startswith("zed-uvc") else {}
-    cam = open_camera(args.camera, **kw)
+    if args.camera.startswith("zed:"):
+        cam = open_live_camera(args.camera, args.timeout)
+    elif args.camera.startswith("zed-uvc"):
+        from vision.camera import open_camera
+        cam = open_camera(args.camera, resolution="HD720", fps=30)
+    else:
+        from vision.camera import open_camera
+        cam = open_camera(args.camera)
     det = HandDetector()
     avg = FingertipAverager()
     pending_px = None
@@ -236,19 +256,28 @@ def main() -> None:
         try:
             while True:
                 img = cam.read()
-                if calib.image_size is None:
+                depth = cam.read_depth() if supports_depth(cam) else None
+                K = getattr(cam, "K", None)
+                expected_size = table_calib.image_size if table_calib is not None else calib.image_size
+                if expected_size is None:
                     calib.image_size = [int(img.shape[1]), int(img.shape[0])]
-                elif list(calib.image_size) != [img.shape[1], img.shape[0]]:
-                    raise SystemExit(f"Camera image {img.shape[1]}x{img.shape[0]} != calibration {calib.image_size}")
+                elif list(expected_size) != [img.shape[1], img.shape[0]]:
+                    raise SystemExit(f"Camera image {img.shape[1]}x{img.shape[0]} != calibration {expected_size}")
                 hands = det(img)
                 hand = pick_hand(hands, args.hand)
                 tip = hand.points[INDEX_TIP] if hand is not None else None
-                vis = draw_hands(img, hands, boxes=False)
+                vis = draw_hands(img, hands, boxes=False, depth=depth, K=K)
                 lines = []
                 target = None
                 if tip is not None:
                     cv2.circle(vis, tuple(tip.astype(int)), 12, (0, 0, 255), 2, cv2.LINE_AA)
-                    if calib.ready:
+                    if table_calib is not None:
+                        target, used_d = pixel_to_robot_3d(tip, depth, K, table_calib)
+                        tag = "3D" if used_d else "plane"
+                        cv2.putText(vis, f"({target[0]:+.3f}, {target[1]:+.3f}, {target[2]:+.3f})m [{tag}]",
+                                    tuple((tip + [16, -16]).astype(int)), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                                    (0, 255, 0), 2, cv2.LINE_AA)
+                    elif calib.ready:
                         target = calib.pixel_to_robot(tip)
                         ok = calib.inside(target[:2])
                         cv2.putText(vis, f"({target[0]:+.3f}, {target[1]:+.3f}) m" + ("" if ok else " OUTSIDE"),
@@ -308,7 +337,9 @@ def main() -> None:
                             p = arm.tcp()[:3, 3]
                             msg = f"arrived: TCP ({p[0]:+.3f}, {p[1]:+.3f}, {p[2]:+.3f}) m. SPACE = next target"
                     e = calib.errors_mm()
-                    lines = [f"TEST  calibration: {calib.n} points, ~{e.get('loo_rms', e.get('fit_rms', 0)):.0f} mm",
+                    cal_desc = (f"3D table ({table_calib.n_points} pts)" if table_calib is not None
+                                else f"{calib.n} points, ~{e.get('loo_rms', e.get('fit_rms', 0)):.0f} mm")
+                    lines = [f"TEST  calibration: {cal_desc}",
                              msg, "SPACE move   b back   Esc STOP   q quit"]
                     if read_status(arm.sdk)["fault"] != (0, 0):
                         lines.append(f"CONTROLLER FAULT {read_status(arm.sdk)['fault']}: fairino_check.py --reset")
@@ -364,7 +395,7 @@ def main() -> None:
                     if k == ord(" ") and frozen is None and arm.done():
                         if target is None:
                             msg = "no fingertip seen"
-                        elif not calib.inside(target[:2]):
+                        elif table_calib is None and not calib.inside(target[:2]):
                             msg = "target is OUTSIDE the calibrated area: refused"
                         else:
                             cv2.waitKey(1)

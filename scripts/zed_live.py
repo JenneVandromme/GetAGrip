@@ -73,7 +73,7 @@ def main() -> None:
     ap.add_argument("--no-seg", action="store_true", help="start without YOLOE segmentation (toggle with 's')")
     ap.add_argument("--depth", action="store_true", help="show side-by-side depth panel (toggle with 'd')")
     ap.add_argument("--weights", default="yoloe-26s-seg.pt")
-    ap.add_argument("--conf", type=float, default=0.15, help="YOLOE confidence threshold")
+    ap.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold")
     ap.add_argument("--imgsz", type=int, default=640, help="YOLOE inference size")
     ap.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout [s] for zed:<host>")
     args = ap.parse_args()

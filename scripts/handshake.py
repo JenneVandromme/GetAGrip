@@ -158,7 +158,8 @@ def sim_offer_pose(robot, q_start) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_target_args(ap)
-    ap.add_argument("--camera", default="0", help="OpenCV index (default 0 = laptop cam), zed-uvc")
+    ap.add_argument("--camera", default="0", help="OpenCV index (default 0 = laptop cam), zed, zed:<host>, zed-uvc")
+    ap.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout [s] for zed:<host>")
     ap.add_argument("--no-mirror", action="store_true")
     ap.add_argument("--no-sound", action="store_true")
     ap.add_argument("--offer-pose", default="handshake", help="poses/<name>.json, first pose (default handshake)")
@@ -197,10 +198,13 @@ def main() -> None:
         if not arm.arm():
             return
 
-        cam = open_camera(args.camera)
+        from zed_live import open_live_camera
+
+        cam = open_live_camera(args.camera, args.timeout)
         det = HandDetector(num_hands=2, min_confidence=0.5)
         hold, flow = PoseHold(), GestureFlow()
-        mirror, sound = not args.no_mirror, not args.no_sound
+        mirror = (not args.no_mirror) and (not args.camera.startswith("zed"))
+        sound = not args.no_sound
         state, msg = "greet", ""
         shake = None
         t_state = t_hand = time.perf_counter()

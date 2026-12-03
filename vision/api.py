@@ -23,11 +23,13 @@ JSON (``save_json`` / ``load_json``, written by scripts/locate_objects.py to log
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from robot.transforms import wrap_half_turn
@@ -141,17 +143,112 @@ def load_json(path: str | Path = "logs/objects.json") -> list[SeenObject]:
     return [SeenObject.from_dict(o) for o in d["objects"]]
 
 
+def _merge_cluster(hits: list[SeenObject]) -> SeenObject:
+    """Aggregate repeated detections of the same physical object across frames."""
+    counts = Counter(o.label for o in hits)
+    label = max(
+        counts,
+        key=lambda lbl: (counts[lbl], float(np.mean([o.confidence for o in hits if o.label == lbl]))),
+    )
+    same = [o for o in hits if o.label == label]
+    xs = [float(o.position[0]) for o in hits]
+    ys = [float(o.position[1]) for o in hits]
+    mx, my = float(np.median(xs)), float(np.median(ys))
+    height = float(np.median([o.height for o in hits]))
+    table_z = float(np.median([o.table_z for o in hits]))
+    length = float(np.median([o.length for o in hits]))
+    width = float(np.median([o.width for o in hits]))
+    yaws = [o.yaw for o in same if o.yaw is not None]
+    if len(yaws) <= len(same) // 2:
+        yaw = None
+    else:
+        s = float(np.mean([np.sin(2.0 * y) for y in yaws]))
+        c = float(np.mean([np.cos(2.0 * y) for y in yaws]))
+        yaw = float(wrap_half_turn(0.5 * np.arctan2(s, c)))
+    a = 0.0 if yaw is None else yaw
+    T = np.eye(4)
+    T[:3, :3] = [[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]]
+    T[:3, 3] = [mx, my, table_z + height]
+    rep = min(same, key=lambda o: float(np.hypot(o.position[0] - mx, o.position[1] - my)))
+    return SeenObject(
+        label=label,
+        confidence=float(np.mean([o.confidence for o in same])),
+        T_base_object=T,
+        size=(length, width, height),
+        yaw=yaw,
+        table_z=table_z,
+        footprint=rep.footprint.copy(),
+        stamp=max(o.stamp for o in hits),
+        relabelled=rep.relabelled,
+        model_label=rep.model_label,
+        depth_coverage=float(np.median([o.depth_coverage for o in hits])),
+    )
+
+
+def _stabilize_frames(
+    per_frame: list[list[SeenObject]], min_hits: int, match_radius_m: float
+) -> list[SeenObject]:
+    """Match objects across frames by robot-frame XY proximity, dropping transient false positives."""
+    clusters: list[list[SeenObject]] = []
+    centers: list[np.ndarray] = []
+    for objs in per_frame:
+        used_clusters: set[int] = set()
+        for o in objs:
+            xy = o.position[:2]
+            best_idx, best_key = None, None
+            for idx, grp in enumerate(clusters):
+                if idx in used_clusters:
+                    continue
+                d = float(np.linalg.norm(xy - centers[idx]))
+                if d <= match_radius_m:
+                    same_lbl = any(g.label == o.label for g in grp)
+                    key = (0 if same_lbl else 1, d)
+                    if best_key is None or key < best_key:
+                        best_idx, best_key = idx, key
+            if best_idx is None:
+                clusters.append([o])
+                centers.append(xy.copy())
+                used_clusters.add(len(clusters) - 1)
+            else:
+                clusters[best_idx].append(o)
+                centers[best_idx] = np.median([h.position[:2] for h in clusters[best_idx]], axis=0)
+                used_clusters.add(best_idx)
+    return [_merge_cluster(grp) for grp in clusters if len(grp) >= min_hits]
+
+
+def match_object_at(
+    objs: list[SeenObject], xy_or_xyz, max_dist_m: float = 0.15
+) -> SeenObject | None:
+    """Return the object at/closest to a robot-frame table point (or None if nothing within ``max_dist_m``)."""
+    if not objs:
+        return None
+    pt = (float(xy_or_xyz[0]), float(xy_or_xyz[1]))
+    inside = []
+    for o in objs:
+        if len(o.footprint) >= 3:
+            if cv2.pointPolygonTest(o.footprint.astype(np.float32), pt, False) >= 0:
+                inside.append(o)
+    if inside:
+        return max(inside, key=lambda o: (round(float(o.position[2]), 3), -o.length * o.width, o.confidence))
+    best = min(objs, key=lambda o: float(np.hypot(o.position[0] - pt[0], o.position[1] - pt[1])))
+    dist = float(np.hypot(best.position[0] - pt[0], best.position[1] - pt[1]))
+    return best if dist <= max_dist_m else None
+
+
 class ObjectLocator:
     """Camera + calibration + segmenter, loaded once. ``get_objects()`` per pick.
 
     camera: a spec ("zed:<host>[:port]", "realsense") or an open camera object with read(), read_depth(), K
     seg:    "yoloe" (default; ``seg_kw`` -> YoloeSegmenter, e.g. conf), "background" (empty-table capture
             from scripts/locate_objects.py --background), or a segmenter object
+    frames: number of frames to average/vote across per ``get_objects()`` call (default 3; 1 = single frame)
     locator_kw -> vision.locate.Locator (workspace, min_height, color_thresh, ...)
     """
 
     def __init__(self, camera="zed:wendyos-hackathon-device-16.local", calib=None, seg: str = "yoloe",
-                 seg_kw: dict | None = None, background=None, min_confidence: float = 0.0, **locator_kw):
+                 seg_kw: dict | None = None, background=None, min_confidence: float | None = None,
+                 frames: int = 3, min_hits: int | None = None, match_radius_m: float = 0.06,
+                 **locator_kw):
         from vision.calibration import DEFAULT_CALIB, TableCalibration
         from vision.camera import open_camera
         from vision.locate import DEFAULT_BACKGROUND, Background, Locator
@@ -173,19 +270,44 @@ class ObjectLocator:
         else:
             segmenter = seg  # anything with segment(bgr) -> [(label, score, mask)], e.g. a fine-tuned model
         self.locator = Locator(self.calib, bg, segmenter=segmenter, **locator_kw)
-        self.min_confidence = min_confidence
+        if min_confidence is None:
+            min_confidence = float((seg_kw or {}).get("conf", 0.25))
+        self.min_confidence = float(min_confidence)
+        self.frames = max(1, int(frames))
+        self.min_hits = min_hits
+        self.match_radius_m = float(match_radius_m)
         self._own_cam = isinstance(camera, str)
         self.cam = open_camera(camera) if self._own_cam else camera
         self.last_image, self.last_detections = None, []
 
-    def get_objects(self, labels: tuple[str, ...] | None = None) -> list[SeenObject]:
-        """Grab one fresh frame and return the objects on the table, most confident first."""
-        img = self.cam.read()
-        stamp = getattr(self.cam, "stamp", None) or time.time()
-        dets = self.locator.locate(img, self.cam.read_depth(), self.cam.K)
-        self.last_image, self.last_detections = img, dets
-        objs = [SeenObject.from_detection(d, self.calib.table_z, stamp) for d in dets]
-        objs = [o for o in objs if o.confidence >= self.min_confidence and (labels is None or o.label in labels)]
+    def get_objects(self, labels: tuple[str, ...] | None = None, frames: int | None = None,
+                    min_hits: int | None = None) -> list[SeenObject]:
+        """Grab ``frames`` fresh frames, stabilize detections across them, and return objects (most confident first)."""
+        n = self.frames if frames is None else max(1, int(frames))
+        per_frame: list[list[SeenObject]] = []
+        for i in range(n):
+            try:
+                img = self.cam.read()
+            except StopIteration:
+                if i == 0:
+                    raise
+                break
+            stamp = getattr(self.cam, "stamp", None) or time.time()
+            dets = self.locator.locate(img, self.cam.read_depth(), self.cam.K)
+            self.last_image, self.last_detections = img, dets
+            frame_objs = [SeenObject.from_detection(d, self.calib.table_z, stamp) for d in dets]
+            frame_objs = [o for o in frame_objs if o.confidence >= self.min_confidence]
+            per_frame.append(frame_objs)
+        if len(per_frame) == 1:
+            objs = per_frame[0]
+        else:
+            need = self.min_hits if min_hits is None else min_hits
+            if need is None:
+                need = (len(per_frame) // 2) + 1
+            need = max(1, min(int(need), len(per_frame)))
+            objs = _stabilize_frames(per_frame, need, self.match_radius_m)
+        if labels is not None:
+            objs = [o for o in objs if o.label in labels]
         return sorted(objs, key=lambda o: -o.confidence)
 
     def close(self) -> None:

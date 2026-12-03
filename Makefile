@@ -27,11 +27,11 @@ vision:           ## sim vision -> grasp demo
 zed-live:         ## live ZED + YOLOE feed (override: make zed-live CAM=zed)
 	uv run python scripts/zed_live.py --camera $(or $(CAM),zed:wolf.local)
 
-hands:            ## live hand detection (MediaPipe) on the ZED over USB (override: make hands CAM=1)
-	uv run python scripts/hand_live.py --camera $(or $(CAM),zed-uvc)
+hands:            ## live hand detection (MediaPipe) on the 3D ZED stream (override: make hands CAM=zed-uvc)
+	uv run python scripts/hand_live.py --camera $(or $(CAM),zed)
 
-gestures:         ## gesture dialogue demo (palm/point/thumbs) on the laptop cam (override: make gestures CAM=zed-uvc)
-	uv run python scripts/gesture_live.py --camera $(or $(CAM),0)
+gestures:         ## gesture dialogue demo on the 3D ZED stream (override: make gestures CAM=0)
+	uv run python scripts/gesture_live.py --camera $(or $(CAM),zed)
 
 handshake-sim:    ## handshake demo on the simulated arm (shake = palm up/down in front of the laptop cam)
 	uv run python scripts/handshake.py --sim --camera $(or $(CAM),0)

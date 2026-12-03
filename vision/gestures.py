@@ -84,13 +84,15 @@ class PoseHold:
     """Turns per-frame poses into events: same pose, hand still, for HOLD_TIME s -> one event.
     The same pose fires again only after it was released or the hand moved (e.g. pointing elsewhere)."""
 
-    def __init__(self, hold_time: float = HOLD_TIME):
+    def __init__(self, hold_time: float = HOLD_TIME, dropout: float = DROPOUT):
         self.hold_time = hold_time
+        self.dropout = dropout
         self.pose: str | None = None
         self.hand = None
         self.progress = 0.0
         self._t0 = self._t_seen = 0.0
         self._start = None
+        self._tips: list[np.ndarray] = []
         self._fired = False
 
     def update(self, hands, t: float) -> GestureEvent | None:
@@ -98,17 +100,19 @@ class PoseHold:
         found = [(p, h) for p, h in found if p]
         poses = {p for p, _ in found}
         if len(poses) != 1:  # nothing, or two hands disagreeing
-            if self.pose and t - self._t_seen > DROPOUT:
-                self.pose, self.hand, self.progress = None, None, 0.0
+            if self.pose and t - self._t_seen > self.dropout:
+                self.pose, self.hand, self.progress, self._tips = None, None, 0.0, []
             return None
         pose, hand = found[0]
         size = max(float(np.linalg.norm(hand.points[0] - hand.points[9])), 1.0)
         c = _palm(hand.points)
         if pose != self.pose or np.linalg.norm(c - self._start) > MAX_MOVE * size:
-            self.pose, self._t0, self._start, self._fired = pose, t, c, False
+            self.pose, self._t0, self._start, self._tips, self._fired = pose, t, c, [], False
         self.hand, self._t_seen = hand, t
+        self._tips.append(np.asarray(hand.points[8], dtype=np.float32))
         self.progress = 1.0 if self._fired else min((t - self._t0) / self.hold_time, 1.0)
         if not self._fired and t - self._t0 >= self.hold_time:
             self._fired = True
-            return GestureEvent(pose, t, hand.points[8].copy(), hand)
+            tip = np.median(np.stack(self._tips[-5:]), axis=0).astype(np.float32)
+            return GestureEvent(pose, t, tip, hand)
         return None

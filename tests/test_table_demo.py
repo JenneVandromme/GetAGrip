@@ -313,3 +313,57 @@ def test_reachability_check_refuses_unreachable_target():
     plan = plan_object_grasp("bord", [5.0, 5.0], table_z=-0.07)
     with pytest.raises(RuntimeError, match="IK/joint-limit"):
         _check_reachability_if_supported(_FakeFairinoLike(), plan, is_place=False)
+
+
+def test_vision_gesture_source_3d_table_calib():
+    from tasks.table_demo import VisionGestureSource
+    from vision.calibration import TableCalibration
+    from vision.hands import Hand
+
+    K = np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])
+    T = np.array([
+        [1.0, 0.0, 0.0, 0.1],
+        [0.0, -1.0, 0.0, -0.5],
+        [0.0, 0.0, -1.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    tcal = TableCalibration(H=np.eye(3).tolist(), image_size=(640, 480), rms_error_mm=0.0, n_points=8,
+                            table_z=-0.05, T_base_cam=T.tolist())
+
+    class _Fake3DCam:
+        def __init__(self):
+            self.K = K
+
+        def read(self):
+            return np.zeros((480, 640, 3), dtype=np.uint8)
+
+        def read_depth(self):
+            return np.full((480, 640), 0.90, dtype=np.float32)
+
+        def close(self):
+            pass
+
+    w = np.zeros((21, 3), dtype=float)
+    w[5], w[6], w[8] = [0.0, 0.08, 0.0], [0.0, 0.12, 0.0], [0.0, 0.16, 0.0]
+    for mcp, pip, tip_i in [(9, 10, 12), (13, 14, 16), (17, 18, 20)]:
+        w[mcp], w[pip], w[tip_i] = [0.0, 0.05, 0.0], [0.0, 0.06, 0.0], [0.0, 0.04, 0.0]
+    w[3], w[4], w[17] = [0.02, 0.02, 0.0], [0.03, 0.02, 0.0], [-0.04, 0.04, 0.0]
+    pts = np.zeros((21, 2), dtype=float)
+    pts[0], pts[9], pts[8] = [320.0, 400.0], [320.0, 300.0], [370.0, 240.0]
+    h = Hand(pts, np.zeros(21), "Right", 0.99, w)
+
+    class _FakeDet:
+        mirrored = False
+
+        def __call__(self, img, t=None):
+            import time
+            time.sleep(0.002)
+            return [h]
+
+        def close(self):
+            pass
+
+    src = VisionGestureSource(cam=_Fake3DCam(), det=_FakeDet(), table_calib=tcal, mirror=False, hold_time=0.001, show=False)
+    ev = src.wait_for_gesture()
+    assert ev.kind == "point"
+    assert np.allclose(ev.xy, [0.1 + 0.1 * 0.90, -0.5], atol=1e-4)
