@@ -43,7 +43,7 @@ def main() -> None:
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_robot_args(ap)
-    ap.add_argument("--camera", default=None, help="'sim' (default for sim), camera index, or 'realsense'")
+    ap.add_argument("--camera", default=None, help="'sim' (default for sim), camera index, 'realsense', or 'zed:<host>'")
     ap.add_argument("--calib", default=str(DEFAULT_CALIB))
     ap.add_argument("--detector", default="color", help="color | yolo (needs --extra detector)")
     ap.add_argument("--color", default="any")
@@ -140,8 +140,7 @@ def main() -> None:
         cv2.imwrite(args.save, vis)
         print(f"Annotated image: {args.save}")
         if args.show:
-            cv2.imshow("detections", vis)
-            cv2.waitKey(0)
+            _common.show_image("detections", vis, args.save)
 
         if args.execute:
             from tasks.pick_place import GraspParams, pick_and_place
