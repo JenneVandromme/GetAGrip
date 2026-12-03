@@ -164,6 +164,7 @@ class LocalZedCamera(Camera):
             raise RuntimeError("ZED grab failed")
         self.zed.retrieve_image(self._img, sl.VIEW.LEFT)
         self.zed.retrieve_measure(self._depth, sl.MEASURE.DEPTH)
+        self.stamp = self.zed.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds() / 1e9  # capture time, unix s
         d = self._depth.get_data().astype(np.float32)
         d[~np.isfinite(d)] = np.nan
         self._last_depth = d
