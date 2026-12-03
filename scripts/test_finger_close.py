@@ -189,6 +189,8 @@ def main() -> None:
         print("Test stopped.")
     except KeyboardInterrupt:
         print("\nStopped by Ctrl+C (arm stopped, manual mode).")
+    except EOFError:
+        print("\nNo keyboard input: run this in a normal terminal (not with `!` in Claude Code). Nothing moved.")
     print(f"\nSession flags: --closing-axis {args.closing_axis} --finger-delay {args.finger_delay} --arm-lag {args.arm_lag}")
 
 

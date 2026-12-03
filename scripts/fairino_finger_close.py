@@ -281,7 +281,12 @@ def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
         first_jump = np.degrees(np.abs(q_above - robot.get_joint_configuration())).max()
         print("\nAbout to: " + describe(comp, args, first_jump))
         print("Area clear? E-stop in hand? Ctrl+C stops.")
-        if input("Type 'yes' to continue: ").strip().lower() != "yes":
+        try:
+            answer = input("Type 'yes' to continue: ").strip().lower()
+        except EOFError:
+            answer = ""
+            print("\nNo keyboard input: run this in a normal terminal (not with `!` in Claude Code).")
+        if answer != "yes":
             print("Aborted, nothing was sent.")
             return
         try:
