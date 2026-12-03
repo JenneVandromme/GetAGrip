@@ -496,6 +496,17 @@ def release_left_then_right(gripper) -> None:
         gripper.open_left()
 
 
+def release_lid(gripper) -> None:
+    """Lid release: left then right fully open (``release_left_then_right``), then the last finger
+    that moved (user's right = ``HalberdFingers`` left) closes to 50 % and snaps back open at max speed."""
+    release_left_then_right(gripper)
+    if gripper is not None:
+        gripper.set_left(50)
+        gripper.set_speed(400)  # firmware max (MAX_SPEED_PCT_S)
+        gripper.open_left()
+        gripper.set_speed(100)
+
+
 def descend_to_table(robot, plan: ScrapeGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
     """Straight down (MoveL) from hover until both fingertips touch the table (``plan.T_touch``)."""
     _wait_move(

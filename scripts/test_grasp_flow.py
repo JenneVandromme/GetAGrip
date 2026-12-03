@@ -10,7 +10,7 @@ Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
     uv run python scripts/test_grasp_flow.py --flow scrape --object bord --xy 0.30 -0.40 --table-z 0.0 --hover-mm 20
     uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
     uv run python scripts/test_grasp_flow.py --flow scrape --no-arm   # no arm/camera: you move the gripper by hand
-    uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, close to 52 %, release left then right
+    uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, close to 52 %, release left, right, flick
 Without --flow the script asks which flow to run.
 """
 
@@ -38,7 +38,7 @@ from tasks.hard_code_per_object import (
     move_to_hover,
     open_fingers,
     LID_CLOSE_PCT,
-    release_left_then_right,
+    release_lid,
     print_plan,
 )
 
@@ -110,8 +110,8 @@ def run_cup(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
 
 
 def run_lid(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
-    """Lid: like the scrape flow, but closes to ``LID_CLOSE_PCT`` (cfg) and releases left fully, then right."""
-    return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_left_then_right)
+    """Lid: like the scrape flow, but closes to ``LID_CLOSE_PCT`` (cfg) and releases with ``release_lid``."""
+    return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_lid)
 
 
 FLOWS = {"scrape": run_scrape, "cup": run_cup, "lid": run_lid}
