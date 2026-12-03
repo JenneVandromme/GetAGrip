@@ -172,6 +172,15 @@ Each step ignores all other gestures (no false triggers while eating). Arm is si
 printed in the terminal. Keys: `m` mirror, `s` sound, `q` quit. Code: `vision/gestures.py` (poses),
 `tasks/gesture_flow.py` (dialogue). Needs `uv sync --extra hands` + `scripts/fetch_assets.py` (hand model).
 
+## Handshake (start of the demo)
+
+`make handshake-sim` (= `uv run python scripts/handshake.py --sim`): show an open palm, the arm offers its hand,
+**shake by moving your palm up and down in front of the webcam** (in sim that plays the person), hold still =
+let go, the arm returns and the gesture dialogue starts. Real arm: first find a light drag feel with
+`scripts/fairino_drag_feel.py --payload <kg> --cog x y z`, record the pose with
+`scripts/fairino_teach.py record handshake --drag`, then `scripts/handshake.py --payload .. --cog .. --friction ..`.
+Checklist: `docs/adr/*-arm-handshake.md`.
+
 ## Troubleshooting
 
 | Symptom | Fix |

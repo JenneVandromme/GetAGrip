@@ -415,6 +415,29 @@ class FakeFairinoRPC:
     def SetLoadCoord(self, *args, **kwargs):
         return 0
 
+    def FrictionCompensationOnOff(self, state):
+        return 0
+
+    def SetFrictionValue_level(self, coeff):
+        return 0
+
+    # ------------------------------------------------------------------ sim-only (not SDK)
+    def sim_drag_to(self, T_target) -> bool:
+        """Drag mode only: put the TCP at T_target as if a hand moved it there (IK). For scripts that
+        emulate a person hand-guiding the arm (e.g. handshake.py --sim with the webcam)."""
+        with self._lock:
+            if self.robot_state_pkg.robot_state != 4:
+                return False
+            q = self._ik(np.asarray(T_target, float), self._q_deg())
+            if q is None or not self._in_limits(q):
+                return False
+            self.data.qpos[self.qadr] = ctrl_to_model(q, self.cal)
+            self.data.qvel[self.dadr] = 0.0
+            self._q_cmd = self.data.qpos[self.qadr].copy()
+            mujoco.mj_kinematics(self.model, self.data)
+            self._update_pkg()
+            return True
+
     def __getattr__(self, name):  # anything else the sim doesn't model
         if name[:1].isupper():
             def unsupported(*args, **kwargs):
