@@ -75,6 +75,9 @@ SERVIETTE_WIDTH_M = 10.3 * CM
 
 LID_CLOSE_PCT = 52.0                # lid: both fingers close to this % (not fully closed)
 LID2_CLOSE_SPEED = 20.0             # lid v2: closing speed [%/s] (slow grab)
+LID2_UP_M = 10.0 * CM               # lid v2: arm up this far after the release
+LID2_TAP_M = 10.0 * CM              # lid v2: tap stroke (down, then back up)
+LID2_TAP_SPEED = 0.10               # lid v2: tap MoveL speed [m/s] (5x the default 0.02)
 
 # Fairino workspace default (covers touch2 at x=+0.093, y=-0.487 and real Fairino readings)
 DEFAULT_FAIRINO_WORKSPACE: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-1.0, 0.8))
@@ -880,6 +883,28 @@ def lift(robot, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), rotation: np.ndarr
         T[:3, :3] = rotation
     T[2, 3] += cfg.lift_height_m
     _wait_move(robot.move_linear_to_tcp_pose(T, linear_speed=cfg.linear_speed), "lift", cfg.move_timeout_s)
+
+
+def move_vertical(robot, dz_m: float, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), speed: float | None = None,
+                  step_name: str = "vertical") -> None:
+    """MoveL straight up (+dz) or down (-dz) from where the TCP is now, orientation unchanged."""
+    T = np.asarray(robot.get_tcp_pose(), dtype=float).copy()
+    T[2, 3] += dz_m
+    _wait_move(robot.move_linear_to_tcp_pose(T, linear_speed=speed or cfg.linear_speed), step_name, cfg.move_timeout_s)
+
+
+def close_fingers(gripper) -> None:
+    """Close both fingers fully (100 %) at 100 %/s and wait until they are there."""
+    if gripper is not None:
+        gripper.set_speed(100)
+        gripper.set_both(100.0, 100.0)
+
+
+def tap(robot, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), depth_m: float = LID2_TAP_M,
+        speed: float = LID2_TAP_SPEED) -> None:
+    """Quick tap: straight down ``depth_m`` and straight back up, at ``speed`` m/s."""
+    move_vertical(robot, -depth_m, cfg, speed, "tap_down")
+    move_vertical(robot, depth_m, cfg, speed, "tap_up")
 
 
 def release_left_then_right(gripper) -> None:

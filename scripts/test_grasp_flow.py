@@ -11,7 +11,7 @@ Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
     uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
     uv run python scripts/test_grasp_flow.py --flow scrape --no-arm   # no arm/camera: you move the gripper by hand
     uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, close to 52 %, release left, right, flick
-    uv run python scripts/test_grasp_flow.py --flow lid2 --no-arm     # lid v2: close to 52 % at 20 %/s, release both at max speed
+    uv run python scripts/test_grasp_flow.py --flow lid2 --no-arm     # lid v2: close to 52 % at 20 %/s, release both at max speed, up 10 cm, close, tap
 Without --flow the script asks which flow to run.
 """
 
@@ -41,6 +41,11 @@ from tasks.hard_code_per_object import (
     LID_CLOSE_PCT,
     release_lid,
     release_both_fast,
+    move_vertical,
+    close_fingers,
+    tap,
+    LID2_UP_M,
+    LID2_TAP_M,
     LID2_CLOSE_SPEED,
     print_plan,
 )
@@ -120,8 +125,14 @@ def run_lid(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
 
 def run_lid2(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
     """Lid v2: like the scrape flow, closes to ``LID_CLOSE_PCT`` at ``LID2_CLOSE_SPEED`` (cfg),
-    releases both fingers at once at max speed."""
-    return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_both_fast)
+    releases both fingers at once at max speed, then: arm up 10 cm, close both fingers fully,
+    tap (quickly down 10 cm and back up)."""
+    log = run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_both_fast)
+    print(f"  -> up {LID2_UP_M * 100:g} cm");        move_vertical(robot, LID2_UP_M, cfg, step_name="lid2_up")
+    print("  -> close both fingers fully");          close_fingers(gripper)
+    print(f"  -> tap: quickly down {LID2_TAP_M * 100:g} cm and back up")
+    tap(robot, cfg)
+    return log
 
 
 FLOWS = {"scrape": run_scrape, "cup": run_cup, "lid": run_lid, "lid2": run_lid2}
