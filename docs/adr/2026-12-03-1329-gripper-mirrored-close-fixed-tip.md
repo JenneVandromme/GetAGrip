@@ -67,3 +67,7 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   -56.2 is 4.3 mm ABOVE touch (-60.5); the 14:58 run reached exactly the taught pose (measured -56.2, tilt 0.6 deg,
   perpendicular snap changes nothing). touch2 was saved before the arm was lowered to the table (Enter saves
   the current pose). Re-teach; `fairino_teach.py record` now prints the TCP xyz of each saved pose.
+- 2026-12-03 15:15: `touch2` re-taught at table height (TCP [93.0, -487.0, -70.2] mm). Run 15:11 worked, but the arm
+  moved perpendicular to the fingers: it moved along TCP y as commanded, so after the hardware change the fingers
+  close along TCP **x** (gripper presumably remounted 90 deg on the flange). Default `--closing-axis x`; the SIGN
+  (x vs -x) is not verified yet: step 3 of test_finger_close.py decides it.

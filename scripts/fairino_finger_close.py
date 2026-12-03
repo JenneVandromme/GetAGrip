@@ -306,8 +306,9 @@ def add_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pose", default="touch2", help="pose file with the touch pose as pose 1 (default: touch2)")
     p.add_argument("--here", action="store_true", help="use the arm's current pose as the touch pose")
     p.add_argument("--fixed", choices=["right", "left"], default="right", help="fingertip that stays in place")
-    p.add_argument("--closing-axis", choices=list(AXES), default="y",
-                   help="TCP axis pointing from the left finger to the right finger (default y): VERIFY")
+    p.add_argument("--closing-axis", choices=list(AXES), default="x",
+                   help="TCP axis pointing from the left finger to the right finger (default x since the "
+                        "15:11 run; sign not verified yet: check with test_finger_close.py --from 3)")
     p.add_argument("--start", type=float, default=0.0, help="both fingers at the start, %% (default 0 = open)")
     p.add_argument("--end", type=float, default=100.0, help="both fingers at the end, %% (default 100 = closed)")
     p.add_argument("--hover", type=float, default=0.0,
