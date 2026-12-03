@@ -498,11 +498,11 @@ def release_left_then_right(gripper) -> None:
 
 def release_lid(gripper) -> None:
     """Lid release: left then right fully open (``release_left_then_right``), then the user's LEFT finger
-    (= ``HalberdFingers`` right, mirrored) closes to 50 % and snaps back open at max speed."""
+    (= ``HalberdFingers`` right, mirrored) closes to 50 % and opens again, both at max speed."""
     release_left_then_right(gripper)
     if gripper is not None:
+        gripper.set_speed(400)  # firmware max (MAX_SPEED_PCT_S) for both the close and the open
         gripper.set_right(50)
-        gripper.set_speed(400)  # firmware max (MAX_SPEED_PCT_S)
         gripper.open_right()
         gripper.set_speed(100)
 
