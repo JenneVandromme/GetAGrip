@@ -55,6 +55,9 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
   point, thumbs up/down) in `vision/gestures.py` (`classify_pose`, `PoseHold`); dialogue (wake -> robot proposes ->
   confirm) in `tasks/gesture_flow.py` (`GestureFlow`, returns arm actions; arm not wired yet). Clap/tap/wave were
   dropped as unreliable. ADR `docs/adr/*-vision-gesture-dialogue.md`.
+- Handshake: `scripts/handshake.py [--sim]` (open palm -> arm offers hand -> drag mode -> shake detected from TCP
+  height, `tasks/handshake.py` -> back to start -> gesture dialogue). In --sim the webcam palm drives the TCP
+  (`FakeFairinoRPC.sim_drag_to`). Drag feel: `scripts/fairino_drag_feel.py` (payload + friction). ADR `*-arm-handshake.md`.
 
 ## Vision -> arm (object positions)
 - One interface: `vision/api.py`. `ObjectLocator("zed:<host>").get_objects()` -> `list[SeenObject]`
