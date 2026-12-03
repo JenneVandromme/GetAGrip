@@ -422,35 +422,7 @@ class Sessions:
         s.finished(s.proc.wait())
 
     # ------------------------------------------------------------------ shells
-    def start_shell(self, cols: int = 100, rows: int = 24) -> tuple[Session | None, str | None]:
-        n = sum(1 for x in self.items.values() if x.kind == "shell") + 1
-        s = self._new("shell", f"Shell {n}", {"mode": "local"})
-        env = dict(self.env(), TERM="xterm-256color", COLORTERM="truecolor")
-        try:
-            if os.name == "nt":
-                try:
-                    from winpty import PtyProcess
-                except ImportError:
-                    return None, "real terminals on Windows need pywinpty: run launch.py again (uv sync)"
-                s.proc = PtyProcess.spawn("powershell.exe -NoLogo", cwd=str(REPO), env=env, dimensions=(rows, cols))
-                s.pty = True
-                threading.Thread(target=self._read_winpty, args=(s,), daemon=True).start()
-            else:
-                import pty
-
-                master, slave = pty.openpty()
-                self._winsize(master, cols, rows)
-                shell = os.environ.get("SHELL") or ("/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash")
-                s.proc = subprocess.Popen([shell, "-i"], cwd=REPO, env=env, stdin=slave, stdout=slave, stderr=slave,
-                                          start_new_session=True, close_fds=True)
-                os.close(slave)
-                s.master, s.pty = master, True
-                threading.Thread(target=self._read_pty, args=(s,), daemon=True).start()
-        except OSError as e:
-            self.items.pop(s.id, None)
-            return None, str(e)
-        hub.send("session", s.status())
-        return s, None
+    # shells: see ui/termd.py (they live outside this server so they survive restarts)
 
     @staticmethod
     def _winsize(fd, cols, rows):

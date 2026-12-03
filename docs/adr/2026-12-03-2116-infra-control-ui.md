@@ -77,3 +77,8 @@ typed-command mode (`fairino_fingers.py --lines`). Camera windows still open as 
   hidden (popped) copy follows that size, never resizes the PTY itself, and every viewer replays the log at the
   recorded size before fitting (xterm reflows like a real terminal; full-screen apps redraw on SIGWINCH). ⤢ kept the
   keyboard on the button: focus returns to the terminal immediately, then refit + scroll to bottom.
+- 2026-12-03 23:30: real cause of garbled TUIs after a resize: the shells had NO controlling terminal (ps: tty ??),
+  so the kernel never sent SIGWINCH; claude/vim/top kept drawing at their start size (stty size was right, the apps
+  never heard about it). termd now does setsid + TIOCSCTTY on the PTY in the child (preexec_fn). Verified: zsh trap
+  gets WINCH on every toggle; claude /help big -> small -> big ends identical to the start. Dead start_shell removed
+  from ui/server.py (shells live in termd).

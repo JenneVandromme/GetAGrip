@@ -39,6 +39,15 @@ SERVED = {"/term.html", "/term.js", "/style.css", "/vendor/xterm/xterm.js", "/ve
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 
 
+def _take_ctty():
+    """In the child, after setsid: make the PTY (fd 0) its controlling terminal, like a real terminal app does.
+    Without it the kernel never sends SIGWINCH on resize, so claude/vim/top keep drawing at the old size."""
+    import fcntl
+    import termios
+
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
 class Hub:
     def __init__(self):
         self.clients: list[tuple[queue.Queue, str | None]] = []
@@ -140,7 +149,7 @@ class Daemon:
             self._winsize(master, cols, rows)
             shell = os.environ.get("SHELL") or ("/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash")
             s.proc = subprocess.Popen([shell, "-i"], cwd=REPO, env=self.env(), stdin=slave, stdout=slave, stderr=slave,
-                                      start_new_session=True, close_fds=True)
+                                      start_new_session=True, close_fds=True, preexec_fn=_take_ctty)
             os.close(slave)
             s.master = master
             threading.Thread(target=self._read_pty, args=(s,), daemon=True).start()
