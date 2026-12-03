@@ -1,4 +1,4 @@
-"""Download the MuJoCo Menagerie models (FR3 + Franka Hand) into the local cache.
+"""Download the MuJoCo models into the local cache: Menagerie (Franka FR3 + Hand) and the Fairino FR3.
 
 Run once while you HAVE internet (the venue / team router may not):
     uv run python scripts/fetch_assets.py
@@ -16,3 +16,7 @@ if __name__ == "__main__":
     print(f"  Hand: {p.hand_xml}")
     m = build_model()
     print(f"OK: compiled scene with {m.nq} qpos, {m.nu} actuators.")
+    from sim.fairino.model import build_model as build_fairino, fetch as fetch_fairino
+
+    print(f"Fairino FR3: {fetch_fairino()}")
+    print(f"OK: Fairino FR3 model with {build_fairino().nq} joints.")

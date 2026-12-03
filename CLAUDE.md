@@ -34,6 +34,8 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - The Franka backend (`robot/real_backend.py`, `pylibfranka`) does not work with it. Use
   `airo_robots.manipulators.hardware.fairino.Fairino` / `scripts/fairino_*.py`.
 - Record & replay poses: `scripts/fairino_teach.py record|show|play <name>` (`poses/<name>.json`, committed).
+- Simulator: every `fairino_*.py` script takes `--sim [--viewer]` (`sim/fairino/`, FAIRINO URDF + fake controller).
+  Calibrate/validate it against the real arm with `fairino_capture.py` + `fairino_compare.py` (docs/FAIRINO.md §8).
 - Motion code must keep the checks in `scripts/fairino_check.py` (`problems_before_moving`, `set_manual`)
   and the typed `yes` before moving. Never command motion without the user's go.
 
