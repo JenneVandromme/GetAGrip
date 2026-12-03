@@ -74,3 +74,6 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
 torchvision = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[tool.hatch.metadata]
+allow-direct-references = true  # pyzed wheel from download.stereolabs.com

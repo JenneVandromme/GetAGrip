@@ -23,6 +23,9 @@ nvidia-smi
 wget -O ZED_SDK.zstd.run https://download.stereolabs.com/zedsdk/5.6/cu13/ubuntu24
 sudo apt install -y zstd
 bash ZED_SDK.zstd.run -- silent skip_cuda skip_python
+# Installer bug: with skip_cuda it leaves the bundled TensorRT libs root-only (rwx------), so depth fails with
+# "libnvinfer.so.10 missing". Make them readable:
+sudo chmod a+rx /usr/local/cuda/lib64/libnvinfer* /usr/local/cuda/lib64/libnvonnxparser*
 
 # 3. Python API into the project venv (pyzed 5.6 wheel, Python 3.12, pinned in uv.lock)
 uv sync --all-extras          # or at least: uv sync --extra zed

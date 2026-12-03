@@ -19,7 +19,11 @@ RTX 4070 Laptop GPU (Ubuntu 26.04, kernel 7.0.0-44), so the SDK can run locally.
   in silent mode; Qt5 tool deps resolve (libqt5opengl5 -> libqt5opengl5t64).
 - NVIDIA driver was not loaded: `linux-modules-nvidia-595-open` was only installed for kernel 7.0.0-34, not the
   running 7.0.0-44. Fixed by installing the module package for the running kernel.
-- Python: `pyzed` 5.6 wheel as optional extra `zed` (direct URL, marker linux x86_64 + Python 3.12) in
+- Installer bug with `skip_cuda`: it copies TensorRT into /usr/local/cuda/lib64 but skips its
+  `chmod a+rx`, leaving the libs root-only -> "libnvinfer.so.10 ... missing". Fix:
+  `sudo chmod a+rx /usr/local/cuda/lib64/libnvinfer* /usr/local/cuda/lib64/libnvonnxparser*`.
+  (/usr/local/cuda here comes from Ubuntu's cuda-libraries-13-1, installed on the way.)
+- Python: `pyzed` 5.6 wheel as optional extra `zed` (direct URL, marker linux x86_64 + Python 3.12; needs hatch `allow-direct-references`) in
   `pyproject.toml`/`uv.lock`, so `uv sync` doesn't remove it. Only depends on numpy.
 - `vision/camera.py`: `LocalZedCamera`, spec `"zed"` (vs `"zed:<host>"` for the Jetson node). Same surface
   (`read()` BGR, `read_depth()` metres NaN-invalid, `K`), so `locate_objects.py --camera zed` should work as is.
@@ -33,3 +37,5 @@ RTX 4070 Laptop GPU (Ubuntu 26.04, kernel 7.0.0-44), so the SDK can run locally.
 
 ## Log
 - 2026-12-03 13:24: driver fixed, installer downloaded to ~/Downloads/zed-sdk and inspected, code + docs written.
+- 2026-12-03 13:31: SDK installed; ZED 2i S/N 34670760 (FW 1523) opens over USB on wolf's laptop, HD720 left image
+  OK with depth NONE (factory calibration auto-downloaded to /usr/local/zed/settings). Depth waits on the chmod fix.
