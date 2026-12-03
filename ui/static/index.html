@@ -33,6 +33,14 @@
   <div id="active" class="active idle">
     <span class="dot"></span><span id="active-text">STANDBY</span>
   </div>
+  <div class="node-pills" id="node-pills">
+    <span class="npill" id="np-bus" title="IPC message bus (127.0.0.1:7667)">BUS</span>
+    <span class="npill" id="np-vis" title="Persistent perception_node">VISION</span>
+    <span class="npill" id="np-grp" title="Persistent gripper_node">GRIPPER</span>
+    <button class="mini accent" id="btn-stack" title="1-click launch perception_node + gripper_node for current SIM/REAL mode">⚡ STACK</button>
+    <button class="mini" id="btn-audio" title="Toggle offline WebAudio SFX + Jarvis butler voice">🔇 AUDIO</button>
+    <button class="mini" id="btn-present" title="Toggle full-screen judge presentation mode (F)">⛶ PRESENT</button>
+  </div>
   <button id="restart" class="restart" title="restart the UI server with new code; shells and programs keep running (macOS/Linux)">⟳ SERVER</button>
   <div class="chips" id="sys-chips"></div>
   <div class="clock"><div id="clock-time">--:--:--</div><div id="clock-date"></div></div>
@@ -53,13 +61,46 @@
     <div class="hud-line"><span>MOTION</span><b id="ctl-state">--</b></div>
     <div class="hud-line"><span>FAULT</span><b id="ctl-fault">--</b></div>
   </div>
+  <div class="hud tc-info" id="phase-hud">
+    <div class="phase-steps" id="phase-steps">
+      <span data-p="wait_start">WAIT</span>
+      <span data-p="scan_table">SCAN</span>
+      <span data-p="set_table">SET TABLE</span>
+      <span data-p="interactive">INTERACT</span>
+      <span data-p="cleanup">CLEANUP</span>
+      <span data-p="done">DONE</span>
+    </div>
+    <div class="phase-sub">
+      <span id="phase-prompt">STANDBY · IPC BUS IDLE</span>
+      <span id="phase-gesture" class="gbadge hidden"></span>
+    </div>
+  </div>
   <div class="hud tr-info">
     <div class="hud-label">TOOL CENTER POINT</div>
     <div class="tcp"><span>X</span><b id="tcp-x">---</b></div>
     <div class="tcp"><span>Y</span><b id="tcp-y">---</b></div>
     <div class="tcp"><span>Z</span><b id="tcp-z">---</b></div>
-    <div class="hud-label" style="margin-top:10px">GRIPPER</div>
+    <div class="hud-label" style="margin-top:10px;display:flex;justify-content:space-between;align-items:center">
+      <span>GRIPPER</span><span id="grasp-badge" class="grasp-badge">OPEN</span>
+    </div>
     <div class="fingers"><span>L</span><div class="fbar"><i id="f-left"></i></div><span>R</span><div class="fbar"><i id="f-right"></i></div></div>
+    <div class="grip-pad" id="grip-pad">
+      <div class="grip-sliders">
+        <label>L<input id="sl-left" type="range" min="0" max="100" value="0"></label>
+        <label>R<input id="sl-right" type="range" min="0" max="100" value="0"></label>
+      </div>
+      <div class="grip-btns">
+        <button class="mini" data-gop="open" title="Open fingers (0 %)">OPEN</button>
+        <button class="mini" data-gop="grab_cup" title="Cup squeeze (50 %)">CUP</button>
+        <button class="mini" data-gop="close" title="Close fingers (100 %)">CLOSE</button>
+        <button class="mini accent" data-gop="release_wiggle" title="Anti-stick release wiggle">WIGGLE</button>
+        <button class="mini" data-gop="identify" title="Blink Halberd wrist LED">BLINK</button>
+      </div>
+      <div class="sensor-readout" id="sensor-readout">
+        <span>ToF <b id="s-tof">--</b></span><span>P <b id="s-pres">--</b></span>
+      </div>
+      <canvas id="sensor-spark" width="186" height="34"></canvas>
+    </div>
   </div>
   <div class="hud bl-info">
     <button class="mini" id="view-reset" title="reset view">⟲ VIEW</button>

@@ -126,6 +126,8 @@ class Twin:
         self.arm = None  # last telemetry dict
         self.t_arm = 0.0
         self.fingers = {"left": 0.0, "right": 0.0}
+        self.gripper_sensors: dict[str, float] = {}
+        self.grasped: bool = False
         self.objects: dict[str, dict] = {}
         self._scene_mtime = -1.0
         self._last_scene_check = 0.0
@@ -256,10 +258,12 @@ class Twin:
                     "tcp": tcp, "mode": arm.get("mode"), "state": arm.get("state"),
                     "fault": arm.get("fault"), "estop": arm.get("estop"), "enabled": arm.get("enabled"),
                     "hz": round(self.rate if live else 0.0, 1), "bodies": bodies, "fingers": self.fingers,
+                    "gripper_sensors": dict(self.gripper_sensors), "grasped": bool(self.grasped),
                     "objects": dict(self.objects)}
 
 
 twin: Twin | None = None
+bus_bridge = None
 
 
 def telemetry_listener(sock: socket.socket):
@@ -273,6 +277,12 @@ def telemetry_listener(sock: socket.socket):
             twin.on_arm(msg["arm"])
         if "fingers" in msg and twin:
             twin.fingers.update(msg["fingers"])
+        if "gripper_sensors" in msg and twin and isinstance(msg["gripper_sensors"], dict):
+            with twin.lock:
+                twin.gripper_sensors = dict(msg["gripper_sensors"])
+        if "grasped" in msg and twin:
+            with twin.lock:
+                twin.grasped = bool(msg["grasped"])
         if "objects" in msg and twin:
             with twin.lock:
                 twin.objects = dict(msg["objects"])
@@ -878,6 +888,8 @@ class Handler(BaseHTTPRequestHandler):
 
             return self._json({"objects": to_ui_objects_dict(load_sim_objects()),
                                "targets": _table_targets_dict()})
+        if path == "/api/bus/status":
+            return self._json(bus_bridge.status() if bus_bridge else {"bus_online": False, "nodes": {}})
         f = (STATIC / ("index.html" if path == "/" else path.lstrip("/"))).resolve()
         if STATIC.resolve() not in f.parents or not f.is_file():
             return self._send(404, b"not found", "text/plain")
@@ -930,6 +942,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sim/objects":
             res, code = _handle_sim_objects_action(req)
             return self._json(res, code)
+        if path == "/api/gripper/cmd":
+            if bus_bridge is None:
+                return self._json({"error": "bus bridge unavailable"}, 503)
+            res, code = bus_bridge.send_gripper_cmd(req)
+            return self._json(res, code)
+        if path == "/api/stack/launch":
+            res, code = _launch_demo_stack(req)
+            return self._json(res, code)
         self._json({"error": "unknown"}, 404)
 
     def _events(self):
@@ -941,7 +961,8 @@ class Handler(BaseHTTPRequestHandler):
         q = hub.add()
         try:
             hello = {"sessions": [dict(x.status(), log=x.log) for x in sessions.items.values()] + termd.list(),
-                     "link": link.state}
+                     "link": link.state,
+                     "bus": bus_bridge.status() if bus_bridge else {"bus_online": False, "nodes": {}}}
             self.wfile.write(f"event: hello\ndata: {json.dumps(hello)}\n\n".encode())
             self.wfile.flush()
             while True:
@@ -957,8 +978,38 @@ class Handler(BaseHTTPRequestHandler):
             hub.remove(q)
 
 
+def _launch_demo_stack(req: dict) -> tuple[dict, int]:
+    """1-click launch of persistent perception_node + gripper_node (skips already-running nodes)."""
+    mode = str(req.get("mode") or "sim")
+    started: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    bus_st = bus_bridge.status() if bus_bridge else {"nodes": {}}
+    nodes = bus_st.get("nodes", {})
+
+    running_ids = {s.info.get("program") for s in sessions.items.values() if s.running}
+    # Variant indices match ui/programs.py:
+    #   perception_node: 0 = ZED (3D), 2 = Sim table
+    #   gripper_node:    0 = MEGAGRIPPER (BLE), 1 = Simulated (--sim)
+    targets = [
+        ("perception_node", "perception", 2 if mode == "sim" else 0),
+        ("gripper_node", "gripper", 1 if mode == "sim" else 0),
+    ]
+    for prog_id, node_key, variant_idx in targets:
+        if nodes.get(node_key) or prog_id in running_ids:
+            skipped.append(prog_id)
+            continue
+        sess, err = sessions.start_program({"program": prog_id, "variant": variant_idx, "mode": mode})
+        if err:
+            errors.append(f"{prog_id}: {err}")
+        elif sess is not None:
+            started.append(prog_id)
+    code = 200 if not errors else 409
+    return {"ok": not errors, "started": started, "skipped": skipped, "errors": errors}, code
+
+
 HANDOVER_ENV = "GETAGRIP_UI_HANDOVER"
-SERVER_FILES = [Path(__file__), Path(__file__).with_name("telemetry.py"),
+SERVER_FILES = [Path(__file__), Path(__file__).with_name("telemetry.py"), Path(__file__).with_name("bus_bridge.py"),
                 REPO / "sim" / "fairino" / "model.py", REPO / "sim" / "fairino" / "sim_objects.py"]
 # (ui/termd.py is NOT restarted with the server: that is the point. A new termd version is picked up when no
 # shell runs: the server replaces an outdated idle termd on the next shell.)
@@ -998,7 +1049,7 @@ def _interrupt(*_):
 
 
 def main() -> None:
-    global twin, sessions
+    global twin, sessions, bus_bridge
     signal.signal(signal.SIGINT, _interrupt)  # also when started with SIGINT ignored (background/IDE)
     signal.signal(signal.SIGTERM, _interrupt)
     ap = argparse.ArgumentParser(description="GetAGrip control UI")
@@ -1041,6 +1092,9 @@ def main() -> None:
     twin = Twin()
     if twin.error:
         print(f"  3D twin unavailable: {twin.error}\n  -> with internet: python scripts/fetch_assets.py", flush=True)
+    from ui.bus_bridge import BusBridge
+
+    bus_bridge = BusBridge(hub, twin).start()
     for target in (lambda: telemetry_listener(udp), pose_broadcaster, link.loop, dev_watcher, termd.relay):
         threading.Thread(target=target, daemon=True).start()
     if not args.no_browser and not handover:
@@ -1050,6 +1104,8 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nshutting down ...")
     finally:
+        if bus_bridge is not None:
+            bus_bridge.stop()
         sessions.shutdown()
         server.server_close()
 
