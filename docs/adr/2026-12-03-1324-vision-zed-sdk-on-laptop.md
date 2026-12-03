@@ -1,6 +1,6 @@
 # ZED SDK directly on the laptop (USB), next to the Jetson node
 
-Status: Accepted (SDK install pending on wolf's laptop; not yet tested with the camera plugged in)
+Status: Accepted (working on wolf's laptop: image, NEURAL depth, YOLOE on live frames)
 Area: vision
 Branch: vision/zed-sdk   Owner: zed-sdk session
 
@@ -31,11 +31,17 @@ RTX 4070 Laptop GPU (Ubuntu 26.04, kernel 7.0.0-44), so the SDK can run locally.
   multiverse (`cuda-toolkit-13-1`, not needed).
 
 ## Consequences / open questions
-- NEURAL depth optimises its model on first open (minutes) and downloads it once: do this on venue Wi-Fi.
-- Test with the camera plugged in: `ZED_Diagnostic`, then `open_camera('zed')`.
-- Merge `vision/zed-sdk` into `vision/localize` / main.
+- NEURAL depth downloads + optimises its model on the first open per machine: do it once with internet.
+- Not yet run: table calibration + `locate_objects.py --camera zed` with the camera mounted over the table.
+- `vision/zed-sdk` contains `vision/localize` (merged); merge it into main / localize when the vision owner agrees.
+- Torch stays CPU-only (from vision/localize) even on this GPU laptop: YOLOE ~1 s/frame on CPU here. CUDA torch
+  is an option if speed matters (needs its own index for this machine only).
+- ZED 2i minimum depth ~0.3 m: closer pixels are NaN.
 
 ## Log
 - 2026-12-03 13:24: driver fixed, installer downloaded to ~/Downloads/zed-sdk and inspected, code + docs written.
 - 2026-12-03 13:31: SDK installed; ZED 2i S/N 34670760 (FW 1523) opens over USB on wolf's laptop, HD720 left image
   OK with depth NONE (factory calibration auto-downloaded to /usr/local/zed/settings). Depth waits on the chmod fix.
+- 2026-12-03 13:45: chmod fix applied; NEURAL depth works (first open optimised the model in ~25 s on the
+  RTX 4070 although its ETA said 6 min; cached after; 31 fps HD720). Merged origin/vision/localize; YOLOE (`fetch_assets.py --yoloe`) segments live
+  ZED frames, depth read per mask. `uv sync --extra zed --extra detector --reinstall-package opencv-contrib-python`.

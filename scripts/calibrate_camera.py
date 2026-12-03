@@ -26,7 +26,7 @@ from vision.camera import open_camera
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--camera", default="0", help="camera index, 'realsense', 'zed:<host>', or an image file path")
+    ap.add_argument("--camera", default="0", help="camera index, 'realsense', 'zed' (USB), 'zed:<host>', or an image file path")
     ap.add_argument("--layout", default="vision/markers_A4.json", help="sheet layout from make_marker_sheet.py")
     ap.add_argument("--sheet-origin", type=float, nargs=2, metavar=("X", "Y"), help="sheet centre in robot frame [m]")
     ap.add_argument("--sheet-yaw", type=float, default=-90.0, help="sheet +X axis angle in robot frame [deg]")

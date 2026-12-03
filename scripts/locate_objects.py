@@ -1,6 +1,6 @@
 """Locate the challenge objects in 3D (robot base frame) from the ZED.
 
-Order on site (camera fixed, ZED node running on the Jetson):
+Order on site (camera fixed; ZED on this laptop: --camera zed, see docs/ZED.md; or on the Jetson: zed:<host>):
   1. calibrate:   uv run python scripts/calibrate_camera.py --camera zed:<host> --sheet-origin X Y --sheet-yaw -90
   2. background:  clear the table (sheet may stay), then
                   uv run python scripts/locate_objects.py --camera zed:<host> --background
@@ -35,7 +35,7 @@ from vision.locate import DEFAULT_BACKGROUND, DEFAULT_PROTOTYPES, Background, dr
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--camera", required=True, help="zed:<host>[:port] or realsense")
+    ap.add_argument("--camera", required=True, help="zed (USB on this laptop), zed:<host>[:port] (Jetson node) or realsense")
     ap.add_argument("--calib", default=str(DEFAULT_CALIB))
     ap.add_argument("--bg", default=str(DEFAULT_BACKGROUND))
     ap.add_argument("--seg", default="yoloe", choices=["yoloe", "background"])
