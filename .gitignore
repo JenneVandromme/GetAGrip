@@ -30,3 +30,6 @@ vision/.cache/
 # PlatformIO (firmware/halberd)
 firmware/*/.pio/
 firmware/*/.dwengo/
+
+# CAD source files (SolidWorks/STEP, ~190 MB) — shared outside git
+gripper designs/

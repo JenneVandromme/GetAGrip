@@ -28,6 +28,15 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - Factory firmware backup: `firmware/halberd/factory/` (restore: copy `factory_app_only.uf2` to HALBERD).
 - Check: `uv run python scripts/halberd_check.py --name MEGAGRIPPER` (no motion); `--move` moves the fingers.
 
+## Fairino arm (venue robot, 192.168.58.2)
+- Full guide: `docs/FAIRINO.md` (network, SDK install via `.pth`, scripts, speed, error codes).
+  ADR: `docs/adr/2026-12-03-1247-arm-fairino-fr3-control.md`.
+- The Franka backend (`robot/real_backend.py`, `pylibfranka`) does not work with it. Use
+  `airo_robots.manipulators.hardware.fairino.Fairino` / `scripts/fairino_*.py`.
+- Record & replay poses: `scripts/fairino_teach.py record|show|play <name>` (`poses/<name>.json`, committed).
+- Motion code must keep the checks in `scripts/fairino_check.py` (`problems_before_moving`, `set_manual`)
+  and the typed `yes` before moving. Never command motion without the user's go.
+
 ## Working with the hardware
 - Moving fingers, flashing and calibrating act on a physical gripper someone may be holding: ask the user
   before commanding motion or flashing, and move in small steps near the ends of travel.
@@ -54,7 +63,8 @@ outdated).
 
 ## Hardware we have
 
-* **Franka FR3** robot arm.
+* **Fairino FR3** robot arm (**not** a Franka; both are called "FR3"). Controlled from Python via
+  `airo-robots` + the Fairino SDK: see `docs/FAIRINO.md` and the section "Fairino arm" below.
 * **Wendy board** (NVIDIA Jetson Orin Nano, WendyOS) with a **ZED stereo camera**; runs `zed_node/`
   (`wendy run`), reachable over USB-Ethernet as `wendyos-hackathon-device-16.local`.
 * **Dwengo** board (Halberd wrist microcontroller, Bluetooth/Python control).

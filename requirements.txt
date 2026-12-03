@@ -28,6 +28,8 @@ cadquery-ocp-proxy==7.9.3.1.1
     # via cadquery-ocp
 casadi==3.8.2
     # via cadquery
+certifi==2026.11.20
+    # via python-mbedtls
 click==8.5.1
     # via airo-robots
 colorama==0.4.6 ; sys_platform == 'win32'
@@ -182,6 +184,8 @@ python-dateutil==4.0.0
     # via
     #   matplotlib
     #   pandas
+python-mbedtls==2.10.1
+    # via getagrip
 pyyaml==6.0.4
     # via trame
 qpsolvers==4.13.0
@@ -240,6 +244,7 @@ typing-extensions==4.16.0
     #   bleak
     #   ezdxf
     #   mink
+    #   python-mbedtls
     #   spatialmath-python
     #   winrt-runtime
 tzdata==2026.6

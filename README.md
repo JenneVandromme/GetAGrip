@@ -1,5 +1,10 @@
 # Get a Grip: FR3 gripper hackathon toolkit
 
+> ⚠ **The venue robot turned out to be a Fairino FR3, not a Franka FR3.** To drive the real arm
+> (network setup, SDK install, record & replay poses, speed, error codes) see
+> **[docs/FAIRINO.md](docs/FAIRINO.md)**. The Franka parts below (`pylibfranka`, `--backend real`)
+> don't apply to it.
+
 A general toolkit for the Dwengo "Get a Grip" challenge (Franka Research 3 + Franka Hand).
 Simulate the FR3 in MuJoCo, design parametric fingertips in CadQuery, test them in sim,
 and run the same demo scripts on the real robot via `pylibfranka`. No ROS, Docker or WSL.

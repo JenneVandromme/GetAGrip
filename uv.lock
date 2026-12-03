@@ -884,6 +884,7 @@ dependencies = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "opencv-contrib-python" },
     { name = "pandas" },
+    { name = "python-mbedtls" },
     { name = "robot-descriptions" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -923,6 +924,7 @@ requires-dist = [
     { name = "pandas", specifier = ">=3.1.2" },
     { name = "pylibfranka", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'robot'", specifier = ">=0.21.3" },
     { name = "pyrealsense2", marker = "sys_platform != 'darwin' and extra == 'realsense'", specifier = ">=2.59" },
+    { name = "python-mbedtls", specifier = ">=2.10.1" },
     { name = "robot-descriptions", specifier = ">=3.4.0" },
     { name = "scipy", specifier = ">=1.17.1" },
     { name = "trimesh", specifier = ">=5.2.2" },
@@ -2299,6 +2301,28 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/18/39/b3927f3616f6223832f9b760e4208e8a7c7e1dea2b4d9ad7d32a5d214c3a/python_dateutil-4.0.0.tar.gz", hash = "sha256:d7295ff14fdc0f92f662100bfb6c551d160ca090f2939f1ec5b9794265c03f06", size = 250419, upload-time = "2026-11-01T07:02:42.426Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl", hash = "sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c", size = 92853, upload-time = "2026-11-01T07:02:40.797Z" },
+]
+
+[[package]]
+name = "python-mbedtls"
+version = "2.10.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "certifi" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/13/93/6ab1d8abcf21d3f3041974130110b1af0c5803302c56131932ee8300a5ed/python-mbedtls-2.10.1.tar.gz", hash = "sha256:a1f8ac8a6e810f80d3e8d26561e787d04047c2d098e9ce21b9266174f124e00c", size = 107670, upload-time = "2024-04-27T15:30:36.352Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2f/70/52aebab46d45c81e22cada8f3a635fb0106c79f69ad00f162790aa8c7717/python_mbedtls-2.10.1-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:5175e620a415c4142e29f0041656425cddfcc1b551bf6309d01402de4ce3b6ff", size = 1514516, upload-time = "2024-04-27T15:29:53.065Z" },
+    { url = "https://files.pythonhosted.org/packages/92/c5/376f53fd37f2a3070c6192c8224bd13d1bd7ebde9648ff0e93c2d8a4188c/python_mbedtls-2.10.1-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:3f2316a1ba4909e35d378a2d7ab957bd67b98501f8f6c875160aeb76de306981", size = 8053345, upload-time = "2024-04-27T15:29:55.484Z" },
+    { url = "https://files.pythonhosted.org/packages/32/2b/af3d698e7da0d673cf73b454ef11f7735742ea39f83b600080328035542d/python_mbedtls-2.10.1-cp311-cp311-musllinux_1_1_i686.whl", hash = "sha256:1f70b096ce8b8110ecd92e64f721a4ea8782bd5eba3f132fb6907c5b3ad8e1e0", size = 7595898, upload-time = "2024-04-27T15:29:57.806Z" },
+    { url = "https://files.pythonhosted.org/packages/f7/1a/26e715649e60e8d1c93b80310e89b5c6410b98d969dafd8c2360bcd99f7e/python_mbedtls-2.10.1-cp311-cp311-musllinux_1_1_x86_64.whl", hash = "sha256:6d80fd3cb6437aa5500a1981fc69a8c26fffd3f2ba2cab00d2ca5c523e49dad9", size = 7998539, upload-time = "2024-04-27T15:30:00.171Z" },
+    { url = "https://files.pythonhosted.org/packages/67/e7/8de10ce1f62dfd94145e7dd083e9d455c77cbb753b4c156b94902df8c29f/python_mbedtls-2.10.1-cp311-cp311-win_amd64.whl", hash = "sha256:b8576cc3bc12291d2dcdf15f1ee37649cfd3590528a4b9a729aada5aed5a1635", size = 1757632, upload-time = "2024-04-27T15:30:02.965Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/cd/2a658d91cc4da70b043a69127a2411c6f23d0756a20d7d83e9786e4479b8/python_mbedtls-2.10.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:2dccf478a00762d60033bc11a202dfc5f3f1da4921cb793f6741a29c3ab34771", size = 1523855, upload-time = "2024-04-27T15:30:05.327Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/b9/1db234ec1fe656386171f9acd894662f08c3ad196df6d5c2440b6ad32a07/python_mbedtls-2.10.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:38fe76bcd959c4a3ae575df6d5957bbf2005b5a1119d1625bc0e3da889212b16", size = 7967136, upload-time = "2024-04-27T15:30:07.756Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/fd/888e9d0f90475ff14b03f0f5fc8ddf835078b83f1d33ba57507272ed1cc8/python_mbedtls-2.10.1-cp312-cp312-musllinux_1_1_i686.whl", hash = "sha256:c9ad78bee9e7460d8291b78451d309debd49cdf82faeee2d2a378c6947dd5477", size = 7481639, upload-time = "2024-04-27T15:30:10.201Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/50/823a19eed63dc0d7586c15c6ecdc531f8d182308668d8c38c639d4794955/python_mbedtls-2.10.1-cp312-cp312-musllinux_1_1_x86_64.whl", hash = "sha256:00af93c71fc408f4d886070b436449afa0e53ad5e5b98eb382ad91358c2c33ef", size = 7962809, upload-time = "2024-04-27T15:30:12.188Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/36/6860a73b2a85a3316f8f9728612381080386b72bf829134fe08a2ac01e71/python_mbedtls-2.10.1-cp312-cp312-win_amd64.whl", hash = "sha256:274dfe1e5712c6a8a07cf3a092a2b43967d83ff23e1534b46b0aa6b41a52ddd0", size = 1751911, upload-time = "2024-04-27T15:30:14.51Z" },
 ]
 
 [[package]]
