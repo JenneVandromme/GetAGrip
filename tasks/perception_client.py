@@ -3,7 +3,8 @@
 Supports three interchangeable modes behind one interface:
   1. `BusPerceptionClient`: attaches to a running `perception_node` over the IPC bus in < 2 ms
      (zero camera lock conflict, zero YOLOE / MediaPipe reload).
-  2. `VisionGestureSource`: in-process MediaPipe + camera stream (for standalone runs and unit tests).
+  2. `VisionGestureSource`: in-process MediaPipe + `GestureFlow` dialogue + camera stream
+     (for standalone runs, `--sim` webcam testing with `allow_uncalibrated`, and unit tests).
   3. `TerminalGesturePlaceholder`: keyboard prompts when running without a gesture camera.
 """
 
@@ -200,7 +201,7 @@ class BusPerceptionClient:
 
 
 class VisionGestureSource:
-    """In-process gesture source using MediaPipe hands, held static poses, and 3D/table-plane pointing."""
+    """In-process gesture source using MediaPipe hands, `GestureFlow` dialogue, and 3D/table-plane pointing."""
 
     def __init__(
         self,
@@ -214,11 +215,13 @@ class VisionGestureSource:
         hold_time: float = 0.8,
         show: bool = True,
         timeout: float = 15.0,
+        allow_uncalibrated: bool = False,
         cam=None,
         det=None,
         calib=None,
         find_closest_fn: Callable | None = None,
     ) -> None:
+        from tasks.gesture_flow import GestureFlow
         from vision.calibration import DEFAULT_CALIB as DEFAULT_TABLE_CALIB, TableCalibration
         from vision.camera import open_camera, supports_depth
         from vision.gestures import PoseHold
@@ -232,6 +235,7 @@ class VisionGestureSource:
         self.calib = calib
         self.table_calib = table_calib
         self.workspace = workspace
+        self._sim_table_bounds = ((-0.25, 0.25), (-0.55, -0.32))
         self._find_closest_fn = find_closest_fn
         try:
             if self.calib is None and self.table_calib is None:
@@ -245,6 +249,11 @@ class VisionGestureSource:
                         self.calib = HandPointCalibration.load(DEFAULT_FILE)
                     elif t_path.exists():
                         self.table_calib = TableCalibration.load(t_path)
+                    elif allow_uncalibrated:
+                        print(
+                            "  [Gesture] No table/hand calibration found — mapping webcam fingertip onto "
+                            "simulated table area x=[-0.25..+0.25], y=[-0.55..-0.32] m."
+                        )
                     else:
                         raise FileNotFoundError(
                             f"No calibration found at {t_path} or {DEFAULT_FILE}. "
@@ -261,6 +270,7 @@ class VisionGestureSource:
             raise
         self.det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=mirror) if det is None else det
         self.hold = PoseHold(hold_time=hold_time)
+        self.flow = GestureFlow()
         self.mirror = mirror
         self.show = show
         self._win = "table_demo gestures (q/Esc to quit)"
@@ -311,21 +321,40 @@ class VisionGestureSource:
                     print(f"  [Gesture] Pointed spot ({xyz[0]:+.3f}, {xyz[1]:+.3f}) m is outside workspace — ignored.")
                     return None
             return (float(xyz[0]), float(xyz[1]))
+        if self.calib is None:
+            # Uncalibrated webcam fallback (for SIM testing before table.json / hand_point.json exist)
+            h, w = float(img_shape[0]), float(img_shape[1])
+            nx = float(np.clip(float(tip_uv[0]) / max(w, 1.0), 0.0, 1.0))
+            ny = float(np.clip(float(tip_uv[1]) / max(h, 1.0), 0.0, 1.0))
+            (x0, x1), (y0, y1) = self._sim_table_bounds
+            return (x0 + nx * (x1 - x0), y0 + ny * (y1 - y0))
         xy = self.calib.pixel_to_robot((u, v))[:2]
         if not self.calib.inside(xy):
             print(f"  [Gesture] Pointed spot ({xy[0]:+.3f}, {xy[1]:+.3f}) m is outside calibrated area — ignored.")
             return None
         return (float(xy[0]), float(xy[1]))
 
-    def _wait_pose(self, allowed: set[str], prompt: str):
+    def _step_dialogue(self, want_actions: set[str]):
+        """Drive ``tasks.gesture_flow.GestureFlow`` (OPEN PALM wake -> THUMBS UP / POINT -> confirm)."""
         import cv2
 
         from vision.camera import supports_depth
         from vision.gestures import classify_pose
         from vision.hands import draw_hands
 
-        print(f"  [Gesture] {prompt}")
+        state_colors = {
+            "idle": (160, 160, 160),
+            "listening": (255, 200, 0),
+            "target": (255, 120, 0),
+            "confirm": (0, 200, 255),
+            "busy": (0, 220, 0),
+        }
+        last_prompt = None
         while True:
+            prompt = f"[{self.flow.state.upper()}] {self.flow.prompt}"
+            if prompt != last_prompt:
+                print(f"  [Gesture] {prompt}")
+                last_prompt = prompt
             try:
                 img = self.cam.read()
             except Exception as e:
@@ -340,6 +369,7 @@ class VisionGestureSource:
             t = time.perf_counter()
             hands = self.det(img, t)
             ev = self.hold.update(hands, t)
+            actions = self.flow.update(ev, t)
 
             if self.show:
                 vis = draw_hands(img, hands, boxes=False, depth=depth_disp, K=getattr(self.cam, "K", None))
@@ -385,17 +415,28 @@ class VisionGestureSource:
                     r = int(1.3 * max(abs(self.hold.hand.points[0] - self.hold.hand.points[9]).max(), 20))
                     col = (0, 255, 0) if self.hold.progress >= 1 else (255, 255, 255)
                     cv2.ellipse(vis, c, (r, r), -90, 0, 360 * self.hold.progress, col, 6, cv2.LINE_AA)
-                cv2.rectangle(vis, (0, 0), (vis.shape[1], 44), (0, 0, 0), -1)
-                cv2.putText(vis, prompt, (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+                bar_col = state_colors.get(self.flow.state, (255, 255, 255))
+                cv2.rectangle(vis, (0, 0), (vis.shape[1], 48), (0, 0, 0), -1)
+                cv2.putText(vis, f"[{self.flow.state.upper()}] {self.flow.prompt}", (12, 32),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, bar_col, 2, cv2.LINE_AA)
                 cv2.imshow(self._win, vis)
                 if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
                     raise KeyboardInterrupt("Aborted from gesture window.")
 
-            if ev is not None and ev.pose in allowed:
-                return ev, img.shape, depth_raw
+            for action in actions:
+                if action[0] == "nod":
+                    print("  [Gesture] Awake! Show THUMBS UP or POINT (THUMBS DOWN to cancel).")
+                elif action[0] == "hover":
+                    print(f"  [Gesture] Point locked ({self.flow.state} state).")
+                elif action[0] == "cancel":
+                    print("  [Gesture] Cancelled / timed out -> back to idle (show OPEN PALM to wake).")
+                if action[0] in want_actions:
+                    return action, img.shape, depth_raw
 
     def wait_for_open_palm(self) -> None:
-        self._wait_pose({"open_palm"}, "Show OPEN PALM for handshake")
+        self.flow._go("idle", time.perf_counter())
+        self._step_dialogue({"nod"})
+        self.flow._go("idle", time.perf_counter())
 
     def sample_hand_y(self) -> tuple[float, float] | None:
         """Read one frame and return ``(palm_y_px, hand_size_px)`` for simulated handshake tracking."""
@@ -417,25 +458,40 @@ class VisionGestureSource:
         return y, size
 
     def wait_for_thumbs_up(self) -> None:
-        self._wait_pose({"thumbs_up"}, "Show THUMBS UP to start demo")
+        """Robust wake + confirm: hold OPEN PALM to wake, then THUMBS UP to start setting the table."""
+        self.flow.table_set = False
+        self.flow._go("idle", time.perf_counter())
+        while True:
+            action, _, _ = self._step_dialogue({"set_table", "hover"})
+            if action[0] == "set_table":
+                self.flow.done(time.perf_counter())
+                return
+            self.flow._go("idle", time.perf_counter())
 
     def wait_for_gesture(self) -> GestureEvent:
+        """Robust wake + command: hold OPEN PALM to wake, then THUMBS UP (cleanup) or POINT (pick item)."""
+        self.flow.table_set = True
+        self.flow._go("idle", time.perf_counter())
         while True:
-            ev, shape, depth_raw = self._wait_pose({"thumbs_up", "point"}, "POINT at item to move, or THUMBS UP to clean up")
-            if ev.pose == "thumbs_up":
+            action, shape, depth_raw = self._step_dialogue({"clear_table", "hover"})
+            if action[0] == "clear_table":
+                self.flow.done(time.perf_counter())
                 return GestureEvent(kind="thumbs_up")
-            xy = self._map_tip_to_table_xy(ev.tip, shape, depth=depth_raw)
+            xy = self._map_tip_to_table_xy(action[1], shape, depth=depth_raw)
             if xy is not None:
                 return GestureEvent(kind="point", xy=xy)
+            self.flow._go("idle", time.perf_counter())
 
     def wait_for_drop_xy(self) -> tuple[float, float] | None:
+        """After grabbing: POINT destination -> THUMBS UP to confirm (THUMBS DOWN / OPEN PALM / timeout cancels)."""
+        self.flow._go("target", time.perf_counter())
         while True:
-            ev, shape, depth_raw = self._wait_pose({"point", "thumbs_down", "open_palm"}, "POINT where to drop (or THUMBS DOWN to cancel)")
-            if ev.pose in ("thumbs_down", "open_palm"):
+            action, shape, depth_raw = self._step_dialogue({"move", "cancel"})
+            if action[0] == "cancel":
                 return None
-            xy = self._map_tip_to_table_xy(ev.tip, shape, depth=depth_raw)
-            if xy is not None:
-                return xy
+            xy = self._map_tip_to_table_xy(action[2], shape, depth=depth_raw)
+            self.flow.done(time.perf_counter())
+            return xy
 
     def wait_for_triple_tap(self) -> tuple[float, float] | None:
         return self.wait_for_drop_xy()

@@ -10,11 +10,16 @@ PROGRAMS = [
         "id": "table_demo", "title": "Full table demo", "category": "Demo", "module": "tasks.table_demo",
         "robot": True, "camera": True, "input": True, "moves": True,
         "about": "Set table -> interactive gesture pointing to move items -> reverse-order cleanup (optional --handshake). "
-                 "Tip: start Perception Node + Gripper Node first and use 'Bus (fast)' for 0.1 s startup.",
+                 "GestureFlow dialogue: hold OPEN PALM to wake -> THUMBS UP (set/clean up) or POINT item -> POINT drop -> THUMBS UP.",
         "variants": [
             {"label": "Bus (fast, nodes running)", "args": ["--bus"]},
             {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
             {"label": "ZED + terminal", "args": ["--camera", "zed"]},
+            {"label": "SIM + webcam gestures",
+             "args": ["--fake-detections", "--gesture-camera", "0",
+                      "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
+            {"label": "SIM (terminal input)",
+             "args": ["--fake-detections", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
         ],
         "placeholder": "--handshake --hover-mm 20",
     },

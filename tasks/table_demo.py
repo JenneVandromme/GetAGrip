@@ -7,7 +7,7 @@ Architecture (3 layers):
   2. State Machine (`tasks/table_demo.py` -> `TableDemoPipeline` / `run_demo`):
      Explicit phases: `wait_start` -> `scan_table` -> `set_table` -> `interactive` -> `cleanup` -> `done`.
   3. Motion Executor (`tasks/motion_executor.py` / `tasks/hard_code_per_object.py`):
-     Fairino IK + soft-limit validation, compensated scrape grasp, horizontal cup grasp, and placement.
+     Fairino IK + soft-limit validation, compensated scrape grasp, horizontal cup grasp, and 3D UI tracking.
 
 Run with persistent background nodes (recommended — starts in 0.1 s, keeps camera & BLE warm):
     uv run python scripts/perception_node.py --camera zed          # terminal 1
@@ -35,8 +35,14 @@ from tasks.hard_code_per_object import (
     canonical_label,
 )
 from tasks.motion_executor import (
+    OBJECT_MESH_SPECS,
+    PLATE_ON_ONDERLEGGER_Z_M,
     ObjectPose,
+    SceneObjectTracker,
     _check_reachability_if_supported,
+    _is_plate_on_onderlegger,
+    _matrix_to_pos_quat,
+    _pose_to_matrix,
     drop_held_object,
     grab_object,
     move_object as _exec_move_object,
@@ -54,21 +60,19 @@ TOPIC_TASK_STATE = "task/state"
 # MAGIC NUMBERS: Set-table layout (robot base frame, metres & degrees)
 # Edit these coordinates on site after calibrating the table!
 # ===========================================================================
-PLATE_CENTER_XY = (0.05, -0.50)
+PLATE_CENTER_XY = (0.05, -0.45)
 
 TABLE_SETTING_TARGETS: dict[str, ObjectPose] = {
     "onderleggertje": ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_plate":    ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
-    "paper_napkin":   ObjectPose(x=-0.18, y=-0.50, yaw=float(np.radians(90.0))),  # long side along Y
-    "coffee_cup":     ObjectPose(x=0.22, y=-0.36),                                # horizontal side grasp
+    "paper_napkin":   ObjectPose(x=-0.16, y=-0.45, yaw=float(np.radians(90.0))),  # long side along Y
+    # Cup uses a horizontal wrist (310 mm flange+tool reaches forward), so r ~ 0.58-0.65 m is ideal.
+    "coffee_cup":     ObjectPose(x=0.18, y=-0.58),                                # horizontal side grasp
 }
 
 # Exact order for setting the table; cleanup runs in the reverse order.
 SET_ORDER: tuple[str, ...] = ("onderleggertje", "paper_plate", "paper_napkin", "coffee_cup")
 CLEANUP_ORDER: tuple[str, ...] = tuple(reversed(SET_ORDER))
-
-# Extra Z offset [m] when picking/placing the paper_plate while it sits on top of the onderleggertje.
-PLATE_ON_ONDERLEGGER_Z_M = 0.002
 
 
 # ===========================================================================
@@ -87,6 +91,7 @@ def move_object(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ) -> bool:
     """Grab ``label`` at ``from_pose`` and drop it at ``to_pose``. Returns True if moved, False if skipped."""
     return _exec_move_object(
@@ -101,6 +106,7 @@ def move_object(
         cfg=cfg,
         close_fn=close_fn,
         dry_run=dry_run,
+        scene_tracker=scene_tracker,
         grab_fn=grab_object,
         drop_fn=drop_held_object,
     )
@@ -128,14 +134,6 @@ def detect_and_save_initial_poses(
     table_z = float(objs[0].table_z)
     print(f"  table_z = {table_z:.4f} m")
     return saved, table_z
-
-
-def _is_plate_on_onderlegger(current_poses: dict[str, ObjectPose], tol_m: float = 0.04) -> bool:
-    """True when paper_plate is currently sitting on top of onderleggertje."""
-    if "paper_plate" not in current_poses or "onderleggertje" not in current_poses:
-        return False
-    dist = float(np.linalg.norm(current_poses["paper_plate"].xy - current_poses["onderleggertje"].xy))
-    return dist <= tol_m
 
 
 def _extract_footprints(objs: list) -> dict[str, np.ndarray]:
@@ -196,6 +194,7 @@ def set_the_table(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ) -> None:
     """Move all detected objects into their set-table positions in ``SET_ORDER``."""
     print("\n=== STEP 1: SETTING THE TABLE ===")
@@ -216,6 +215,7 @@ def set_the_table(
         moved = move_object(
             robot, gripper, label, from_pose, to_pose, table_z,
             place_stack_z_m=place_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+            scene_tracker=scene_tracker,
         )
         if moved:
             current_poses[label] = to_pose
@@ -235,6 +235,7 @@ def handle_interactive_taps(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ) -> None:
     """Wait for hand gestures: point moves the closest object to a second point; thumbs up ends."""
     print("\n=== STEP 2: INTERACTIVE MODE (point to move an object, thumbs up to clean up) ===")
@@ -261,6 +262,7 @@ def handle_interactive_taps(
                 grasp_plan = grab_object(
                     robot, gripper, label, from_pose, table_z,
                     stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+                    scene_tracker=scene_tracker,
                 )
             except RuntimeError as exc:
                 print(f"  [Error] Grab refused for '{label}': {exc}. Pick another spot.")
@@ -276,6 +278,7 @@ def handle_interactive_taps(
                         drop_held_object(
                             robot, gripper, grasp_plan, from_pose, table_z,
                             stack_z_m=pick_stack_z, cfg=cfg, dry_run=dry_run,
+                            scene_tracker=scene_tracker,
                         )
                     except RuntimeError as exc:
                         print(f"  [Error] Could not return '{label}': {exc}")
@@ -296,6 +299,7 @@ def handle_interactive_taps(
                     drop_held_object(
                         robot, gripper, grasp_plan, to_pose, table_z,
                         stack_z_m=place_stack_z, cfg=cfg, dry_run=dry_run,
+                        scene_tracker=scene_tracker,
                     )
                 except RuntimeError as exc:
                     print(f"  [Error] Drop spot unreachable ({exc}). Point elsewhere or thumbs down to cancel.")
@@ -321,6 +325,7 @@ def clean_the_table(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ) -> None:
     """Return every object to its saved start pose in ``CLEANUP_ORDER`` (opposite of setting order)."""
     print("\n=== STEP 3: CLEANING THE TABLE ===")
@@ -337,6 +342,7 @@ def clean_the_table(
         moved = move_object(
             robot, gripper, label, from_pose, to_pose, table_z,
             pick_stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+            scene_tracker=scene_tracker,
         )
         if moved:
             current_poses[label] = to_pose
@@ -400,27 +406,35 @@ class TableDemoPipeline:
         self.start_poses, self.table_z = detect_and_save_initial_poses(lambda: objs)
         self.current_poses = dict(self.start_poses)
 
-        self._transition("set_table")
-        set_the_table(
-            self.robot, self.gripper, self.current_poses, self.table_z, self.targets,
-            cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
-        )
-        if footprints:
-            for lbl, pose in self.current_poses.items():
-                if lbl in footprints and lbl in self.start_poses:
-                    footprints[lbl] = footprints[lbl] + (pose.xy - self.start_poses[lbl].xy)
+        tracker = SceneObjectTracker(self.robot, self.table_z) if not self.dry_run else None
+        try:
+            if tracker is not None:
+                tracker.set_all_resting(self.current_poses)
 
-        self._transition("interactive")
-        handle_interactive_taps(
-            self.robot, self.gripper, self.current_poses, self.table_z, self.gestures,
-            footprints=footprints, cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
-        )
+            self._transition("set_table")
+            set_the_table(
+                self.robot, self.gripper, self.current_poses, self.table_z, self.targets,
+                cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
+            )
+            if footprints:
+                for lbl, pose in self.current_poses.items():
+                    if lbl in footprints and lbl in self.start_poses:
+                        footprints[lbl] = footprints[lbl] + (pose.xy - self.start_poses[lbl].xy)
 
-        self._transition("cleanup")
-        clean_the_table(
-            self.robot, self.gripper, self.current_poses, self.start_poses, self.table_z,
-            cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
-        )
+            self._transition("interactive")
+            handle_interactive_taps(
+                self.robot, self.gripper, self.current_poses, self.table_z, self.gestures,
+                footprints=footprints, cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
+            )
+
+            self._transition("cleanup")
+            clean_the_table(
+                self.robot, self.gripper, self.current_poses, self.start_poses, self.table_z,
+                cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
+            )
+        finally:
+            if tracker is not None:
+                tracker.close()
 
         self._transition("done")
         return self.start_poses, self.current_poses
@@ -453,6 +467,25 @@ def run_demo(
     return pipeline.run()
 
 
+def make_fake_detections(table_z: float = -0.0702) -> list:
+    """Synthetic SeenObject detections in Fairino base frame for offline / UI simulation."""
+    from vision.api import SeenObject
+
+    def _mk(label: str, x: float, y: float, h: float, w: float, l: float, yaw: float | None = None):
+        T = np.eye(4, dtype=float)
+        a = 0.0 if yaw is None else yaw
+        T[:3, :3] = [[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]]
+        T[:3, 3] = [x, y, table_z + h]
+        return SeenObject(label, 0.95, T, (l, w, h), yaw, table_z, np.zeros((4, 2)), time.time())
+
+    return [
+        _mk("onderleggertje", 0.20, -0.45, 0.002, 0.188, 0.188),
+        _mk("paper_plate",   -0.20, -0.42, 0.020, 0.181, 0.181),
+        _mk("paper_napkin",   0.18, -0.34, 0.004, 0.103, 0.197, yaw=float(np.radians(11.5))),
+        _mk("coffee_cup",    -0.18, -0.58, 0.110, 0.070, 0.070),
+    ]
+
+
 # ===========================================================================
 # CLI ENTRY POINT
 # ===========================================================================
@@ -463,6 +496,8 @@ def main() -> None:
     p.add_argument("--bus-addr", default=None, help="IPC bus address host:port (default 127.0.0.1:7667)")
     p.add_argument("--camera", default=None, help="live camera spec (e.g. 'zed' or 'zed:wendyos-hackathon-device-16.local')")
     p.add_argument("--from-json", type=Path, default=None, help="load initial detections from logs/objects.json")
+    p.add_argument("--fake-detections", action="store_true",
+                   help="use built-in synthetic object detections (for testing the whole demo in SIM)")
     p.add_argument("--calib", default=None, help="camera calibration file (default: vision/calib/table.json)")
     p.add_argument("--seg", default="yoloe", choices=("yoloe", "background"), help="vision segmenter (default yoloe)")
     p.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold (default 0.25)")
@@ -499,7 +534,6 @@ def main() -> None:
     p.add_argument("--friction", type=float, nargs="+", default=None, help="drag friction compensation 0..1 (1 or 6 values)")
     args = p.parse_args()
 
-    # Check if a persistent perception_node is already running on the IPC bus
     from ipc.bus import connect_bus
     from vision.node import SERVICE_SCAN_OBJECTS
 
@@ -515,8 +549,8 @@ def main() -> None:
             raise
         bus = None
 
-    if not args.camera and not args.from_json and bus_perception is None:
-        raise SystemExit("Provide --bus, --camera <spec> (e.g. --camera zed), or --from-json <path>")
+    if not args.camera and not args.from_json and not args.fake_detections and bus_perception is None:
+        raise SystemExit("Provide --bus, --camera <spec>, --from-json <path>, or --fake-detections")
 
     cfg = ScrapeGraspConfig(
         surface_z_offset_m=args.hover_mm / 1000.0,
@@ -533,6 +567,8 @@ def main() -> None:
     locator_ref: list[Any] = [None]
 
     def get_objects() -> list:
+        if args.fake_detections:
+            return make_fake_detections()
         if args.from_json:
             from vision.api import load_json
 
@@ -542,7 +578,6 @@ def main() -> None:
         if bus_perception is not None and bus.has_service(SERVICE_SCAN_OBJECTS):
             return bus_perception.get_objects(frames=args.frames)
         if args.camera:
-            # Keep ObjectLocator warm across calls so YOLOE is only loaded once!
             if locator_ref[0] is None:
                 from vision.api import ObjectLocator
 
@@ -573,6 +608,7 @@ def main() -> None:
                 table_calib_path=args.calib,
                 workspace=((x0, x1), (y0, y1)),
                 mirror=mirror,
+                allow_uncalibrated=bool(args.fake_detections or args.sim),
             )
             gestures_ref[0] = g
             return g
@@ -639,22 +675,23 @@ def main() -> None:
         gestures = None
         try:
             gestures = _make_gestures()
-            if not args.no_gripper and not args.sim:
-                from robot.gripper_node import connect_gripper
+            if not args.no_gripper:
+                if args.sim:
+                    from sim.fairino.fake_gripper import FakeHalberdFingers
 
-                gripper = connect_gripper(args.gripper_name, bus=bus)
+                    gripper = FakeHalberdFingers.connect(args.gripper_name)
+                else:
+                    from robot.gripper_node import connect_gripper
 
-            close_fn = None
-            if args.sim:
-                from tasks.hard_code_per_object import _wait_move
+                    gripper = connect_gripper(args.gripper_name, bus=bus)
 
-                def _sim_close(r, g, pl):
-                    _wait_move(
-                        r.move_linear_to_tcp_pose(pl.comp.pose_at(pl.comp.duration), linear_speed=cfg.linear_speed),
-                        "sim_close",
-                        cfg.move_timeout_s,
-                    )
-                close_fn = _sim_close
+            if args.fake_detections:
+                preview_objs = make_fake_detections()
+                preview_poses = {
+                    canonical_label(o.label): ObjectPose(float(o.position[0]), float(o.position[1]), o.yaw)
+                    for o in preview_objs
+                }
+                SceneObjectTracker(None, float(preview_objs[0].table_z)).set_all_resting(preview_poses)
 
             with armed(sdk, args.speed, gripper):
                 if args.handshake:
@@ -671,7 +708,7 @@ def main() -> None:
                         cog=args.cog,
                         friction=args.friction,
                     )
-                run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, close_fn=close_fn, bus=bus)
+                run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus)
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
         finally:

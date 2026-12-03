@@ -821,6 +821,7 @@ def execute_scrape_grasp(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     q_hover: np.ndarray | None = None,
+    on_grasped: Callable | None = None,
 ) -> list[tuple]:
     """Execute a planned scrape grasp on a Fairino arm (+ optional HalberdFingers gripper)."""
     _move_to_pose_via_ik(robot, plan.T_hover, "hover", cfg, q_target=q_hover)
@@ -842,6 +843,9 @@ def execute_scrape_grasp(
     else:
         log = compensated_close(robot, gripper, plan, cfg)
 
+    if on_grasped is not None:
+        on_grasped()
+
     T_after_close = np.asarray(robot.get_tcp_pose(), dtype=float)
     T_lift = plan.T_touch.copy()
     T_lift[:2, 3] = T_after_close[:2, 3]
@@ -860,6 +864,7 @@ def execute_cup_grasp(
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     q_pregrasp: np.ndarray | None = None,
+    on_grasped: Callable | None = None,
 ) -> None:
     """Execute horizontal-wrist side grasp for ``coffee_cup``:
     open fingers -> pre-grasp next to cup (10 cm high) -> linear forward 5 cm past center
@@ -885,6 +890,9 @@ def execute_cup_grasp(
         gripper.set_speed(cfg.finger_speed)
         gripper.set_both(plan.squeeze_pct, plan.squeeze_pct)
 
+    if on_grasped is not None:
+        on_grasped()
+
     # 5. Lift straight up, keeping the wrist horizontal at all times.
     _wait_move(
         robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.linear_speed),
@@ -898,6 +906,7 @@ def execute_place_cup(
     place_plan: CupPlacePlan,
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    on_released: Callable | None = None,
 ) -> None:
     """Transport held cup with MoveL (wrist horizontal at ALL times!), lower, open, and back away."""
     # 1. Move linearly while lifted so the wrist NEVER tilts during transit (no spilling/tipping).
@@ -919,6 +928,9 @@ def execute_place_cup(
         gripper.set_speed(100)
         gripper.set_both(cfg.finger_start_pct, cfg.finger_start_pct)
 
+    if on_released is not None:
+        on_released()
+
     # 4. Back away horizontally so the open fingers clear the side of the cup cleanly.
     _wait_move(
         robot.move_linear_to_tcp_pose(place_plan.T_retreat, linear_speed=cfg.linear_speed),
@@ -933,10 +945,11 @@ def execute_place_object(
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     q_above: np.ndarray | None = None,
+    on_released: Callable | None = None,
 ) -> None:
     """Bring the currently held object to ``target_center_xy``, lower it, open to release, and retreat."""
     if isinstance(place_plan, CupPlacePlan):
-        execute_place_cup(robot, place_plan, gripper=gripper, cfg=cfg)
+        execute_place_cup(robot, place_plan, gripper=gripper, cfg=cfg, on_released=on_released)
         return
 
     _move_to_pose_via_ik(robot, place_plan.T_above, "place_above", cfg, q_target=q_above)
@@ -948,6 +961,8 @@ def execute_place_object(
     if gripper is not None:
         gripper.set_speed(100)
         gripper.set_both(cfg.finger_start_pct, cfg.finger_start_pct)
+    if on_released is not None:
+        on_released()
     _wait_move(
         robot.move_linear_to_tcp_pose(place_plan.T_retreat, linear_speed=cfg.linear_speed),
         "place_retreat",
@@ -962,12 +977,15 @@ def execute_grasp(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     q_first: np.ndarray | None = None,
+    on_grasped: Callable | None = None,
 ) -> list[tuple]:
     """Execute either a flat ``ScrapeGraspPlan`` or a horizontal ``CupGraspPlan``."""
     if isinstance(plan, CupGraspPlan):
-        execute_cup_grasp(robot, plan, gripper=gripper, cfg=cfg, q_pregrasp=q_first)
+        execute_cup_grasp(robot, plan, gripper=gripper, cfg=cfg, q_pregrasp=q_first, on_grasped=on_grasped)
         return []
-    return execute_scrape_grasp(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first)
+    return execute_scrape_grasp(
+        robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first, on_grasped=on_grasped
+    )
 
 
 def pick_object(

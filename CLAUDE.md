@@ -7,6 +7,7 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - UI: `python3 launch.py` (stdlib launcher -> uv sync when the lock changed -> `ui/server.py`, stdlib HTTP + SSE,
   three.js vendored). New runnable scripts: add them to `ui/programs.py`. Robot scripts stream telemetry to the
   UI via `fairino_check.connect()` (`ui/telemetry.py`, no-op outside the UI).
+  Shells (+ SHELL) live in `ui/termd.py` (port 8766), not in the server: they survive UI restarts.
 - Finger close (Wolf): `scripts/fairino_finger_close.py [--sim] [--run]`, `scripts/test_finger_close.py [--sim]`; math in
   `tasks/finger_compensation.py`. `--sim` = fake arm (ServoCart, 85 ms lag) + `sim/fairino/fake_gripper.py`.
 - Install: `uv sync --all-extras`. `uv sync` **removes** extras you don't list, so always pass the ones you need.
@@ -15,17 +16,25 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - After changing dependencies, regenerate the pip fallback:
   `uv export --no-hashes --no-dev --no-emit-project -o requirements.txt`.
 
-## Pipeline & IPC bus (`ipc/bus.py`, persistent nodes)
-- Lightweight LCM-style Pub/Sub + RPC broker on `127.0.0.1:7667` (`ipc/bus.py`, stdlib only, auto-spawned on demand).
-- **Persistent nodes** (keep hardware & heavy models warm across task restarts):
-  - `uv run python scripts/perception_node.py --camera zed` (`make perception-node`): opens ZED once, keeps YOLOE + MediaPipe Hands warm, renders one unified HUD window, publishes `vision/gestures` & `vision/hands`, and serves RPC `vision/scan_objects` -> `vision/objects`.
-  - `uv run python scripts/gripper_node.py --name MEGAGRIPPER` (`make gripper-node`): keeps the BLE gripper connected so task scripts attach in < 2 ms via `robot.gripper_node.connect_gripper()` / `BusGripperClient` (`gripper/cmd` RPC + `gripper/state` topic).
-  - `uv run python scripts/bus_monitor.py [--status]` (`make bus-monitor`): live topic + RPC inspector (`lcm-spy` equivalent).
-- **3-layer task pipeline**:
-  - `tasks/perception_client.py` (`BusPerceptionClient`, `VisionGestureSource`, `TerminalGesturePlaceholder`)
-  - `tasks/table_demo.py` (`TableDemoPipeline` state machine, publishes `task/state`; run with `--bus` or standalone)
-  - `tasks/motion_executor.py` (`ObjectPose`, IK reachability, `grab_object`, `drop_held_object`, `move_object`)
-- Legacy Franka-only scripts live in `scripts/legacy_franka/`. ADR: `docs/adr/2026-12-03-2318-infra-pipeline-bus-and-nodes.md`.
+## Architecture & Pipeline Design Rules (MANDATORY for all agents: Claude, Gemini, etc.)
+
+To keep the project structured and prevent monolithic scripts or hardware lock conflicts, **every agent must follow these rules**:
+
+1. **Strict 3-Layer Pipeline Separation**:
+   - **Layer 1 — Perception (`vision/node.py`, `tasks/perception_client.py`)**: Owns camera streams, YOLOE segmentation, MediaPipe hand tracking, `GestureFlow` dialogue, and OpenCV HUD windows. **Never** put `cv2.imshow`, camera loops, or model loading inside task state machines or motion code.
+   - **Layer 2 — State Machine (`tasks/table_demo.py` -> `TableDemoPipeline`)**: Pure task orchestration (`wait_start` -> `scan_table` -> `set_table` -> `interactive` -> `cleanup` -> `done`). Consumes `SeenObject` / `GestureEvent` from a perception client (`BusPerceptionClient`, `VisionGestureSource`, or `TerminalGesturePlaceholder`), publishes phase transitions to `task/state`, and delegates all physical motion to Layer 3.
+   - **Layer 3 — Motion Executor (`tasks/motion_executor.py`, `tasks/hard_code_per_object.py`)**: Owns `ObjectPose`, Fairino IK & soft-limit pre-checks (`_check_reachability_if_supported`), `grab_object`, `drop_held_object`, `move_object`, and `SceneObjectTracker` (3D UI object telemetry).
+2. **IPC Bus (`ipc/bus.py`) & Persistent Nodes (No Cold-Start / Exclusive-Lock Bugs)**:
+   - Broker runs on `127.0.0.1:7667` (`ipc/bus.py`, stdlib only, auto-spawned by `connect_bus()`). Supports Pub/Sub (`publish`, `subscribe`, `wait_for`), latched state (`get_latest`), and Request/Reply RPC (`register_service`, `call`).
+   - **Perception Node** (`uv run python scripts/perception_node.py --camera zed` / `make perception-node`): opens ZED once, keeps YOLOE + MediaPipe warm, renders one unified HUD window, publishes `vision/gestures` & `vision/hands`, and serves RPCs `vision/scan_objects` (-> `vision/objects`) and `vision/set_tracked_objects`.
+   - **Gripper BLE Node** (`uv run python scripts/gripper_node.py --name MEGAGRIPPER` / `make gripper-node`): holds the single BLE connection to `MEGAGRIPPER`, serving RPC `gripper/cmd` and publishing `gripper/state`. Task code must use `robot.gripper_node.connect_gripper()` (`BusGripperClient`, attaches in `< 2 ms` when the node is running, else falls back to direct BLE).
+   - **Bus Monitor** (`uv run python scripts/bus_monitor.py [--status]` / `make bus-monitor`): live `lcm-spy` / `ros2 topic echo` inspector for all topics and RPCs.
+   - **No per-call model reloads**: Even in standalone (`--camera zed`) mode, keep `ObjectLocator` and `HandDetector` instantiated once for the lifetime of the process—never inside a per-pick callback.
+3. **Repo Hygiene (`scripts/` vs `tasks/` vs `ui/programs.py`)**:
+   - Put reusable logic in `tasks/`, `vision/`, `robot/`, or `ipc/`; keep `scripts/*.py` as thin CLI entry points.
+   - Active scripts in `scripts/` target **Fairino FR3 + Halberd BLE + ZED**. Legacy Franka FR3 (`pylibfranka`) scripts are archived in `scripts/legacy_franka/`—do not add new Franka-Hand scripts.
+   - Expose new user-facing scripts or nodes in `ui/programs.py`.
+   - ADR: `docs/adr/2026-12-03-2318-infra-pipeline-bus-and-nodes.md`.
 
 ## Halberd gripper (Dwengo nRF52840 wrist board, BLE)
 - Python API for teammates: `robot/halberd_gripper.py` → `HalberdFingers`
