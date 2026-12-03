@@ -33,7 +33,9 @@ Opens **G.R.I.P.** in the browser: pick a protocol (handshake, gestures, pointin
 gripper, tests), choose **SIMULATION** or **LIVE ROBOT**, press **ENGAGE** (Ctrl+Enter); **STOP** = Esc.
 The 3D hologram is the MuJoCo twin, live from the sim or the real arm. Type answers (e.g. `yes`) in the
 terminal panel. Every run gets its own tab (one arm program at a time); **+ SHELL** opens a real terminal
-in the repo (venv active): run `claude`, `git`, `python scripts/...` there.
+in the repo (venv active): run `claude`, `git`, `python scripts/...` there. **⧉** on a shell tab pops it out into its own window;
+close that window (or **⇲**) to put it back. Shells live in a separate terminal service (`ui/termd.py`): they and
+their pop-outs survive stopping/restarting the UI server.
 Editing code while it runs: scripts and `ui/programs.py` need nothing, UI files reload the page by themselves,
 server code: click **⟳ SERVER** (turns amber when needed): it restarts in place and keeps your shells/programs. `--skip-sync` for a faster start, `--no-browser`, `--port`. Details: `docs/adr/*-infra-control-ui.md`.
 

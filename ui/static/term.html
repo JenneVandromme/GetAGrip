@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G.R.I.P. Terminal</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='6' y='10' width='52' height='44' rx='4' fill='none' stroke='%2300e5ff' stroke-width='5'/%3E%3Cpath d='M16 26l10 7-10 7M30 42h16' stroke='%2300e5ff' stroke-width='5' fill='none'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/vendor/xterm/xterm.css">
+<link rel="stylesheet" href="/style.css">
+<script src="/vendor/xterm/xterm.js"></script>
+<script src="/vendor/xterm/addon-fit.js"></script>
+<style>
+  body.popout { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
+  .pop-bar { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border: 1px solid var(--line);
+    background: var(--panel); font-family: var(--mono); font-size: 11px; letter-spacing: .12em; position: relative; z-index: 2; }
+  .pop-bar .t { color: var(--cyan-2); text-shadow: var(--glow); letter-spacing: .2em; }
+  .pop-bar .st { color: var(--muted); }
+  .pop-bar .st.live { color: var(--green); }
+  .pop-bar .grow { flex: 1; }
+  .pop-bar .stoparm { color: var(--red); border-color: rgba(255,59,78,.6); }
+  .pop-bar .stoparm:hover { background: var(--red); color: #fff; }
+  #pane { flex: 1; min-height: 0; position: relative; z-index: 2; border: 1px solid rgba(0,229,255,.15); background: #020b12; }
+  #pane .xterm { height: 100%; padding: 6px 4px 4px 10px; }
+  #pop-input { display: flex; gap: 8px; align-items: center; position: relative; z-index: 2; }
+  #pop-input input { flex: 1; }
+</style>
+</head>
+<body class="popout">
+<div id="fx-scan"></div>
+<div class="pop-bar">
+  <span class="t" id="title">TERMINAL</span>
+  <span class="st" id="state">connecting...</span>
+  <span class="grow"></span>
+  <button class="mini stoparm" id="stoparm" title="stop the program that drives the arm (same as STOP / Esc in the main UI)">■ STOP ARM</button>
+  <button class="mini" id="back" title="put this terminal back in its tab in the main UI">⇲ POP BACK IN</button>
+</div>
+<div id="pane"></div>
+<form id="pop-input" class="hidden"><span class="prompt" style="color:var(--cyan)">›</span><input id="line" autocomplete="off" spellcheck="false" placeholder="input for this program, Enter to send"></form>
+<div id="toast"></div>
+<script type="module" src="/term.js"></script>
+</body>
+</html>
