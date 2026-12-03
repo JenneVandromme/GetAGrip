@@ -13,11 +13,13 @@
 // Calibrated 2026-12-03 with scripts/halberd_calibrate.py (both servos: bigger angle = more closed).
 // LEFT:  open 0, closed 144 (mechanical limit ~148).
 // RIGHT: open 0, closed 145 (gear re-seated so 0 = fully open).
+// 2026-12-03 14:40: hardware changed, gripper no longer closed fully: team set BOTH closed to 150
+// (not re-measured with halberd_calibrate.py; if a servo buzzes/strains when closed, lower it).
 // =====================================================================================
 const float LEFT_OPEN_DEG    = 0.0f;
-const float LEFT_CLOSED_DEG  = 144.0f;
+const float LEFT_CLOSED_DEG  = 150.0f;
 const float RIGHT_OPEN_DEG   = 0.0f;
-const float RIGHT_CLOSED_DEG = 145.0f;
+const float RIGHT_CLOSED_DEG = 150.0f;
 
 const uint8_t LEFT_SERVO_PIN  = SERVO_1;
 const uint8_t RIGHT_SERVO_PIN = SERVO_2;

@@ -6,13 +6,15 @@ mode/enable/speed/fault logic. A background thread steps MuJoCo in real time; ``
 
 What is simulated (and fitted to the real arm via ``calibration.json``):
   * kinematics (FAIRINO URDF + calibrated flange/tool), joint soft limits
+  * joint jog (StartJOG ref=0 / StopJOG / ImmStopJOG) at vel% x global speed, with max_dis
   * MoveJ timing (synchronous trapezoid, vel% x global speed%), MoveL (straight line, same timing on
     path length), StopMotion
   * modes, enable, global speed, the state stream (``robot_state_pkg``), faults we observed on the real
     controller: target outside soft limits -> fault (1, 17); calls refused with 14 while a fault is
     active; Mode(0) refused with 123 in drag mode
-Not simulated: Lua programs, teach points, servo (ServoJ/ServoCart) streaming, force/torque, hand
-guiding (DragTeachSwitch only sets the state), collision detection of the real controller.
+Not simulated: Lua programs, teach points, servo (ServoJ/ServoCart) streaming, force/torque, collision
+detection of the real controller. Drag mode: the arm becomes free (gravity compensated, damped); push it
+in the viewer with Ctrl + right-drag.
 """
 
 from __future__ import annotations
@@ -66,6 +68,7 @@ class FakeFairinoRPC:
         self.robot_state_pkg = StatePkg()
         self._speed = 10.0
         self._plan = None  # (plan, t_start_sim, kind) ; kind "j" or "l"
+        self._jog = None  # dict(joint, dir, v_target, v, acc, left, stopping) while jogging
         self._lock = threading.RLock()
         q0 = np.asarray(start_joints_deg if start_joints_deg is not None
                         else self.cal.get("sim_start_joints_deg", [53.8, -69.0, 87.8, -160.6, -89.3, -44.9]), float)
@@ -73,6 +76,8 @@ class FakeFairinoRPC:
         self._q_cmd = ctrl_to_model(q0, self.cal)  # commanded joint angles (model rad): the arm is kinematic
         self._qd_cmd = np.zeros(6)
         self.data.qpos[self.qadr] = self._q_cmd
+        self.model.dof_damping[self.dadr] = 8.0  # only felt in drag mode (otherwise the arm is kinematic)
+        self.model.dof_armature[self.dadr] = 0.05
         mujoco.mj_forward(self.model, self.data)
         self._update_pkg()
         self.viewer = None
@@ -94,7 +99,7 @@ class FakeFairinoRPC:
         p.jt_cur_pos = q.tolist()
         p.tl_cur_pos = self.kin.fk_pose(q, "tcp")
         p.flange_cur_pos = self.kin.fk_pose(q, "flange")
-        moving = self._plan is not None
+        moving = self._plan is not None or self._jog is not None
         if p.robot_state != 4:
             p.robot_state = 2 if moving else 1
         p.motion_done = 0 if moving else 1
@@ -107,14 +112,23 @@ class FakeFairinoRPC:
             with self._lock, vlock:
                 target = sim0 + (time.perf_counter() - wall0)
                 n = 0
+                dragging = self.robot_state_pkg.robot_state == 4
                 while self.data.time < target and n < 50:
-                    self._apply_plan()
-                    # kinematic arm: joints follow the plan exactly (like the controller's own tracking);
-                    # objects in the scene still get pushed by the arm's geometry
-                    self.data.qpos[self.qadr] = self._q_cmd
-                    self.data.qvel[self.dadr] = self._qd_cmd
-                    mujoco.mj_step(self.model, self.data)
+                    if dragging:
+                        # drag mode: the arm is FREE (gravity compensated + damped, like hand-guiding);
+                        # push it in the viewer with Ctrl + right-drag on a link
+                        mujoco.mj_step(self.model, self.data)
+                    else:
+                        self._apply_plan()
+                        # kinematic arm: joints follow the plan exactly (like the controller's own
+                        # tracking); objects in the scene still get pushed by the arm's geometry
+                        self.data.qpos[self.qadr] = self._q_cmd
+                        self.data.qvel[self.dadr] = self._qd_cmd
+                        mujoco.mj_step(self.model, self.data)
                     n += 1
+                if dragging:
+                    self._q_cmd = self.data.qpos[self.qadr].copy()
+                    self._qd_cmd = np.zeros(6)
                 self.data.qpos[self.qadr] = self._q_cmd
                 mujoco.mj_kinematics(self.model, self.data)
                 self._update_pkg()
@@ -126,7 +140,27 @@ class FakeFairinoRPC:
                     last_sync = time.perf_counter()
             time.sleep(0.001)
 
+    def _apply_jog(self):
+        j = self._jog
+        dt = self.model.opt.timestep
+        v_goal = 0.0 if j["stopping"] else j["v_target"]
+        j["v"] = min(v_goal, j["v"] + j["acc"] * dt) if j["v"] < v_goal else max(v_goal, j["v"] - j["acc"] * dt)
+        step = min(j["v"] * dt, j["left"])
+        j["left"] -= step
+        q = model_to_ctrl(self._q_cmd, self.cal)
+        q[j["joint"]] += j["dir"] * step
+        self._q_cmd = ctrl_to_model(q, self.cal)
+        qd = np.zeros(6)
+        qd[j["joint"]] = j["dir"] * j["v"]
+        self._qd_cmd = np.radians(qd * np.asarray(self.cal["joint_sign"]))
+        if j["left"] <= 1e-9 or (j["stopping"] and j["v"] <= 0.0):
+            self._jog = None
+            self._qd_cmd = np.zeros(6)
+
     def _apply_plan(self):
+        if self._jog is not None:
+            self._apply_jog()
+            return
         if self._plan is None:
             return
         plan, t0, kind, extra = self._plan
@@ -194,6 +228,9 @@ class FakeFairinoRPC:
 
     def GetInverseKin(self, type, desc_pos, config=-1):  # noqa: A002
         return self.GetInverseKinRef(type, desc_pos, self._q_deg())
+
+    def GetRobotRealTimeState(self):
+        return 0, self.robot_state_pkg
 
     def GetRobotMotionDone(self):
         return 0, int(self.robot_state_pkg.motion_done)
@@ -264,7 +301,9 @@ class FakeFairinoRPC:
                 return ERR_INTERFACE_FAILED
             p.robot_state = 4
         elif p.robot_state == 4:
-            p.robot_state = 1
+            with self._lock:
+                p.robot_state = 1
+                self.data.qvel[self.dadr] = 0.0  # holds where the hand left it
         return 0
 
     def ResetAllError(self):
@@ -274,6 +313,38 @@ class FakeFairinoRPC:
     def StopMotion(self):
         with self._lock:
             self._plan = None
+            self._jog = None
+            self._qd_cmd = np.zeros(6)
+        return 0
+
+    def StartJOG(self, ref, nb, dir, max_dis, vel=20.0, acc=100.0):  # noqa: A002 (SDK names)
+        """Joint jog (ref 0) only: move joint nb at vel% (x global speed) until StopJOG or max_dis degrees."""
+        err = self._can_move()
+        if err:
+            return err
+        if int(ref) != 0:
+            raise NotImplementedError("sim: only joint jog (ref=0) is simulated")
+        mj = self.cal["movej"]
+        s = (float(vel) / 100.0) * (self._speed / 100.0)
+        with self._lock:
+            self._plan = None
+            self._jog = dict(joint=int(nb) - 1, dir=1.0 if int(dir) == 1 else -1.0,
+                             v_target=mj["max_joint_vel_deg_s"] * s,
+                             acc=mj["max_joint_acc_deg_s2"] * max(float(acc), 1.0) / 100.0,
+                             v=0.0, left=float(max_dis), stopping=False)
+            self.robot_state_pkg.robot_state = 2
+            self.robot_state_pkg.motion_done = 0
+        return 0
+
+    def StopJOG(self, ref):
+        with self._lock:
+            if self._jog is not None:
+                self._jog["stopping"] = True
+        return 0
+
+    def ImmStopJOG(self):
+        with self._lock:
+            self._jog = None
             self._qd_cmd = np.zeros(6)
         return 0
 

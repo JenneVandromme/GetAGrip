@@ -86,6 +86,36 @@ uv run python scripts/fairino_teach.py play demo --speed 30 --joint-speed 1.0 --
 * `play` refuses to move if any pose is within 2° of a joint soft limit, and it prints how big
   the first move is (from where the arm is *now* to pose 1).
 
+### `fairino_fingers.py`: put the gripper fingers horizontal / vertical (turns joint 6 only)
+```bash
+uv run python scripts/fairino_fingers.py                # interactive: UP/DOWN arrow, h, v, d, s, c, :, q (see below)
+uv run python scripts/fairino_fingers.py status         # READ ONLY: how much turn is needed for horizontal / vertical
+uv run python scripts/fairino_fingers.py horizontal     # or: vertical | rotate -15 | calibrate
+```
+* **Arrow keys:** tap UP / DOWN = turn +2 / -2 deg (taps add up); **hold** = continuous turn at 30 deg/s
+  until you let go (Fairino `StartJOG` on joint 6, with `max_dis` = distance to the J6 limit, so it can
+  never run past it). After each hold it prints the measured speed and corrects the next one.
+  `--step`, `--jog-speed`; hold detection uses your keyboard's key repeat (`--repeat-gap`, `--release`
+  if your repeat rate is very slow). `:` lets you type a command such as `+12.5`. macOS/Linux terminals;
+  on Windows (or with `--lines`) it falls back to typed commands + Enter.
+* **`d` = drag (hand-guiding) on/off.** In drag mode, `h` / `v` briefly leave drag, turn joint 6 and go
+  straight back into drag: drag the arm, let go, press `h`, drag on. Arrow keys leave drag mode (press
+  `d` again). A true "gyro" (J6 held while J1-J5 are free) isn't possible through the SDK: drag mode is
+  all joints or none. The first `d` warns about the payload: it is configured as 0 kg, so with a
+  gripper mounted the arm can sag or drift; set the real mass first (`robot.set_payload`).
+* Not yet tested on the real arm: whether the controller accepts `StartJOG` in automatic mode. If it
+  refuses, the script retries once in manual mode and switches back afterwards.
+* Only joint 6 turns, so the gripper tip stays where it is. Of the two solutions (180 deg apart) it
+  takes the smallest turn that stays inside J6's limits.
+* Meaning: gripper pointing **sideways** -> horizontal = finger line parallel to the table, vertical =
+  finger line upright. Gripper pointing **down/up** (within 45 deg of vertical) -> horizontal = fingers
+  side by side as seen from the robot, vertical = finger line pointing away from the base.
+* **Calibrate once per gripper mount:** turn the fingers until they look horizontal, then `calibrate`
+  (stores `finger_axis_deg` in `sim/fairino/calibration.json`). Until then it assumes the fingers lie
+  along the tool X axis.
+* Real robot: one `yes` at the start, and every turn over 30 deg asks again. Test it with `--sim --viewer`
+  (the sim shows two coloured fingers on the tool).
+
 ### `fairino_lua.py`: run a Lua program stored on the controller
 ```bash
 uv run python scripts/fairino_lua.py                         # READ ONLY: which program is loaded
@@ -202,7 +232,7 @@ uv run python scripts/fairino_teach.py play demo --sim --viewer --speed 30 --joi
 | part | what it is | how accurate (and how we know) |
 |---|---|---|
 | Model | FAIRINO's own `fairino3_v6.urdf` + meshes (github FAIR-INNOVATION/frcobot_ros2, pinned commit). Not committed (no license): cached in `~/.cache/getagrip/` | joint limits identical to the controller's; flange 100 mm + tool 210 mm |
-| Kinematics | `sim/fairino/model.py`, calibrated by `sim/fairino/calibration.json` | < 1 mm vs 3 TCP readings from the real controller (test `tests/test_fairino_sim.py`); fit + validate on 300 points with the capture below |
+| Kinematics | `sim/fairino/model.py`, calibrated by `sim/fairino/calibration.json` | **validated on the real arm: 304 controller FK samples, mean 0.31 mm / max 0.41 mm, orientation max 0.003 deg** (`reference/real_20261203-142348.json`) |
 | MoveJ timing | `sim/fairino/planner.py`: synchronous trapezoid, `vel% × SetSpeed%` | defaults are guesses until fitted from a real `--log` (below) |
 | Controller behaviour | `sim/fairino/fake_sdk.py`: modes, enable, speed, state stream, faults `(1,17)` / 14 / 123 as observed | no Lua, teach points, ServoJ, force sensing, hand guiding, collision detection |
 
