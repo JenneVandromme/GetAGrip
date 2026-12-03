@@ -72,3 +72,8 @@ typed-command mode (`fairino_fingers.py --lines`). Camera windows still open as 
   port fixed at 8767 so scripts started in a surviving shell still reach the new server's 3D view. Program tabs
   still live in the server (stopping the server stops arm programs: intended). An outdated idle termd is replaced
   on the next shell. Verified in Chromium: pop out, stop server, type in pop-out, relaunch, pop back in.
+- 2026-12-03 23:20: terminal look fixes. Popped-back-in shells were garbled: the hidden tab copy rendered output at its
+  own width while the PTY had the pop-out's width. termd now keeps each shell's cols/rows and broadcasts resizes; a
+  hidden (popped) copy follows that size, never resizes the PTY itself, and every viewer replays the log at the
+  recorded size before fitting (xterm reflows like a real terminal; full-screen apps redraw on SIGWINCH). ⤢ kept the
+  keyboard on the button: focus returns to the terminal immediately, then refit + scroll to bottom.

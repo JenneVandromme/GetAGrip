@@ -65,10 +65,12 @@ function start() {
     term.reset();
     if (!s) { $("state").textContent = "session no longer exists"; return; }
     show(s);
+    if (s.cols && s.rows) term.resize(s.cols, s.rows);  // replay at the size it was written at, then reflow to ours
     if (s.log) write(s.log);
     ready = true;
     fit.fit();
     if (s.pty) api("/api/resize", { id, cols: term.cols, rows: term.rows }).catch(() => {});
+    term.scrollToBottom();
     term.focus();
   });
   es.addEventListener("out", (e) => { const m = JSON.parse(e.data); if (m.id === id && ready) write(m.data); });

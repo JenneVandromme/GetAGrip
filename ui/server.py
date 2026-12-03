@@ -714,7 +714,9 @@ class Termd:
                 self.shells.pop(d["id"], None)
             elif event == "popped" and d["id"] in self.shells:
                 self.shells[d["id"]]["popped"] = d["on"]
-        if event in ("out", "session", "closed", "popped"):
+            elif event == "resize" and d["id"] in self.shells:
+                self.shells[d["id"]].update(cols=d["cols"], rows=d["rows"])
+        if event in ("out", "session", "closed", "popped", "resize"):
             hub.send(event, d)
 
     def list(self) -> list[dict]:

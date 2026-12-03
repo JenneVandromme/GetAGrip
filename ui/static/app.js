@@ -253,9 +253,11 @@ function ensureSession(st) {
       x.fit = new window.FitAddon.FitAddon();
       x.term.loadAddon(x.fit);
       x.term.open(x.pane);
+      if (st.cols && st.rows) x.term.resize(st.cols, st.rows);  // replay history at the size it was written at
       x.term.onData((d) => queueInput(st.id, d));
-      x.term.onResize(({ cols, rows }) => api("/api/resize", { id: st.id, cols, rows }).catch(() => {}));
-      new ResizeObserver(() => { if (x.pane.offsetParent) try { x.fit.fit(); } catch { /* hidden */ } }).observe(x.pane);
+      // while popped out the pop-out owns the size: never resize the PTY from here then
+      x.term.onResize(({ cols, rows }) => { if (!x.popped) api("/api/resize", { id: st.id, cols, rows }).catch(() => {}); });
+      new ResizeObserver(() => { if (x.pane.offsetParent && !x.popped) try { x.fit.fit(); } catch { /* hidden */ } }).observe(x.pane);
     } else {
       x.log = document.createElement("div");
       x.log.className = "log";
@@ -279,7 +281,7 @@ function activate(id) {
     const on = String(k) === String(id);
     x.tab.classList.toggle("on", on);
     x.pane.classList.toggle("on", on);
-    if (on && x.term && !x.popped) setTimeout(() => { try { x.fit.fit(); } catch { /* */ } x.term.focus(); }, 0);
+    if (on && x.term && !x.popped) refit(x, true);
   }
   const x = sessions[id];
   $("stdin-form").classList.toggle("hidden", !x || !!x.term);
@@ -299,14 +301,22 @@ function setPopped(id, on) {
   x.popped = !!on;
   x.pane.classList.toggle("popped", x.popped);
   x.tab.classList.toggle("popped", x.popped);
-  if (!x.popped && x.term) {  // back home: take the terminal size back and redraw at our size
-    setTimeout(() => {
-      try { x.fit.fit(); } catch { /* hidden tab */ }
-      api("/api/resize", { id, cols: x.term.cols, rows: x.term.rows }).catch(() => {});
-      if (String(activeId) === String(id)) x.term.focus();
-    }, 50);
-  }
+  if (!x.popped && x.term) refit(x, true);  // back home: reflow to our size, the app redraws (SIGWINCH)
 }
+// Fit a terminal to its pane, tell the PTY, keep the view at the bottom; again once the layout has settled.
+function refit(x, focus = false) {
+  if (!x?.term || x.popped) return;
+  const go = () => {
+    if (!x.pane.offsetParent) return;
+    try { x.fit.fit(); } catch { return; }
+    api("/api/resize", { id: x.st.id, cols: x.term.cols, rows: x.term.rows }).catch(() => {});
+    x.term.scrollToBottom();
+  };
+  go();
+  setTimeout(go, 120);
+  setTimeout(() => { go(); if (focus && String(activeId) === String(x.st.id)) x.term.focus(); }, 350);
+}
+
 function popOut(id) {
   const w = popWins[id] && !popWins[id].closed ? popWins[id]
     : window.open(`${termdUrl}/term.html?id=${encodeURIComponent(id)}`, `grip-term-${id}`, "popup=yes,width=980,height=640");
@@ -460,6 +470,10 @@ function connectEvents() {
   es.addEventListener("out", (e) => { const m = JSON.parse(e.data); output(m.id, m.data, m.kind); });
   es.addEventListener("closed", (e) => removeSession(JSON.parse(e.data).id));
   es.addEventListener("popped", (e) => { const d = JSON.parse(e.data); setPopped(d.id, d.on); });
+  es.addEventListener("resize", (e) => {  // a pop-out resized the PTY: our hidden copy takes the same size
+    const d = JSON.parse(e.data), x = sessions[d.id];
+    if (x?.term && x.popped && (x.term.cols !== d.cols || x.term.rows !== d.rows)) x.term.resize(d.cols, d.rows);
+  });
   es.addEventListener("shells", (e) => {  // terminal service (re)connected: sync the shell tabs
     const list = JSON.parse(e.data), ids = new Set(list.map((x) => x.id));
     Object.values(sessions).filter((x) => x.st.kind === "shell" && !ids.has(x.st.id)).forEach((x) => removeSession(x.st.id));
@@ -809,7 +823,12 @@ async function init() {
   $("max").addEventListener("click", () => {
     document.body.classList.toggle("console-max");
     $("max").classList.toggle("on", document.body.classList.contains("console-max"));
-    setTimeout(() => { scene3d.resize(); const x = sessions[activeId]; try { x?.fit?.fit(); } catch { /* */ } }, 60);
+    sessions[activeId]?.term?.focus();  // keep typing in the terminal, not on this button
+    setTimeout(() => {
+      scene3d.resize();
+      const x = sessions[activeId];
+      if (x?.term) refit(x, true); else x?.log?.scrollTo(0, x.log.scrollHeight);
+    }, 60);
   });
   document.querySelectorAll("[data-send]").forEach((b) => b.addEventListener("click", () => sendInput(b.dataset.send)));
   $("stdin-form").addEventListener("submit", (e) => { e.preventDefault(); sendInput($("stdin").value); $("stdin").value = ""; });
@@ -826,5 +845,5 @@ async function init() {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.target.closest?.(".xterm")) { e.preventDefault(); run(); }
   });
 }
-window.grip = { scene3d };
+window.grip = { scene3d, sessions, get activeId() { return activeId; } };  // for tests / the console
 init();

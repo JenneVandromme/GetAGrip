@@ -83,6 +83,7 @@ class Shell:
         self.log = ""
         self.code = None
         self.t0 = time.time()
+        self.cols, self.rows = 100, 24  # current PTY size: viewers replay the log at this size, then reflow
         self.lock = threading.Lock()
 
     @property
@@ -93,7 +94,8 @@ class Shell:
 
     def status(self, with_log: bool = False) -> dict:
         d = {"id": self.id, "kind": "shell", "title": self.title, "pty": True, "running": self.running,
-             "code": self.code, "t0": self.t0, "mode": "local", "popped": hub.popout_viewers(self.id) > 0}
+             "code": self.code, "t0": self.t0, "mode": "local", "popped": hub.popout_viewers(self.id) > 0,
+             "cols": self.cols, "rows": self.rows}
         if with_log:
             d["log"] = self.log
         return d
@@ -124,6 +126,7 @@ class Daemon:
         with self.lock:
             self.n += 1
             s = Shell(f"t{self.n}", f"Shell {self.n}")
+            s.cols, s.rows = cols, rows
             self.shells[s.id] = s
         if os.name == "nt":
             from winpty import PtyProcess
@@ -200,7 +203,10 @@ class Daemon:
         try:
             s.proc.setwinsize(rows, cols) if os.name == "nt" else self._winsize(s.master, cols, rows)
         except OSError:
-            pass
+            return
+        if (cols, rows) != (s.cols, s.rows):
+            s.cols, s.rows = cols, rows
+            hub.send("resize", {"id": sid, "cols": cols, "rows": rows})  # hidden copies follow the owner's size
 
     def close(self, sid):
         s = self.shells.pop(sid, None)
