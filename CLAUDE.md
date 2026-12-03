@@ -41,6 +41,12 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - Motion code must keep the checks in `scripts/fairino_check.py` (`problems_before_moving`, `set_manual`)
   and the typed `yes` before moving. Never command motion without the user's go.
 
+## Hand detection (camera, no CUDA)
+- `scripts/hand_live.py` (`make hands`): live MediaPipe Hand Landmarker (21 points/hand, same model as the
+  EatingDetection repo) on the ZED **as a USB webcam** (`open_camera("zed-uvc")`, left image of the
+  side-by-side stream; works on macOS, no ZED SDK, no depth). API: `vision/hands.py` (`HandDetector`, `Hand`,
+  `draw_hands`). Needs `uv sync --extra hands` + model via `scripts/fetch_assets.py`.
+
 ## Vision -> arm (object positions)
 - One interface: `vision/api.py`. `ObjectLocator("zed:<host>").get_objects()` -> `list[SeenObject]`
   (`"zed"` instead of `"zed:<host>"` = ZED on this laptop's USB, needs an NVIDIA GPU + ZED SDK: `docs/ZED.md`)
