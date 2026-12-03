@@ -105,7 +105,7 @@ class ZedCamera(Camera):
     Same surface as RealSenseCamera: ``read()`` (BGR), ``read_depth()`` (metres, NaN = invalid), ``K``.
     """
 
-    def __init__(self, host: str, port: int = 8554, timeout: float = 5.0):
+    def __init__(self, host: str, port: int = 8554, timeout: float = 10.0):
         self.url = f"http://{host}:{port}/frame.npz"
         self.timeout = timeout
         self._last_depth = None
@@ -287,6 +287,11 @@ class ReplayCamera(Camera):
 
     def read_depth(self) -> np.ndarray | None:
         return self._last_depth
+
+
+def supports_depth(cam) -> bool:
+    """True when ``cam`` provides aligned depth (metres) and intrinsics ``K``."""
+    return hasattr(cam, "read_depth") and getattr(cam, "K", None) is not None
 
 
 def open_camera(spec: str = "0", env=None, **kw) -> Camera:

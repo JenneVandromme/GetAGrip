@@ -143,3 +143,30 @@ class FingertipAverager:
         if S.std(axis=0).max() > self.max_std_px:
             return "unsteady", None
         return "done", S.mean(axis=0)
+
+
+def pixel_to_robot_3d(uv, depth: np.ndarray | None, K, table_calib, patch_radius: int = 4) -> tuple[np.ndarray, bool]:
+    """Map fingertip pixel ``uv`` to 3D robot base coordinates [m] using ZED depth + ``TableCalibration``.
+
+    Returns ``(xyz_base, used_depth)``. When depth at ``uv`` is valid and ``table_calib.T_base_cam`` is set,
+    projects the 3D fingertip directly (no table-plane parallax error). Otherwise intersects the pixel ray
+    with the calibrated table plane (``table_z``).
+    """
+    from vision.hands import pixel_to_camera_3d
+
+    T = None if getattr(table_calib, "T_base_cam", None) is None else np.asarray(table_calib.T_base_cam, float)
+    if T is not None and K is not None:
+        p_cam = pixel_to_camera_3d(uv, depth, K, radius=patch_radius)
+        if p_cam is not None:
+            return (T[:3, :3] @ p_cam + T[:3, 3]).astype(float), True
+        K_arr = np.asarray(K, float)
+        u, v = float(uv[0]), float(uv[1])
+        ray_cam = np.array([(u - K_arr[0, 2]) / K_arr[0, 0], (v - K_arr[1, 2]) / K_arr[1, 1], 1.0], float)
+        ray_base = T[:3, :3] @ ray_cam
+        if abs(ray_base[2]) > 1e-6:
+            s = (float(table_calib.table_z) - T[2, 3]) / ray_base[2]
+            if s > 0:
+                p_plane = ray_base * s + T[:3, 3]
+                return np.array([p_plane[0], p_plane[1], float(table_calib.table_z)], float), False
+    xy = table_calib.pixel_to_table(uv)[0]
+    return np.array([float(xy[0]), float(xy[1]), float(table_calib.table_z)], float), False

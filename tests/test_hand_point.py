@@ -110,3 +110,29 @@ def _far():
     T = np.zeros((4, 4))
     T[:3, 3] = [3.0, 0.0, 0.5]  # 3 m away: out of reach
     return T
+
+
+def test_pixel_to_robot_3d_uses_depth_and_falls_back_to_table_plane():
+    from vision.calibration import TableCalibration
+    from vision.hand_point import pixel_to_robot_3d
+
+    K = np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])
+    # Camera 1.0 m directly above (0.2, -0.4), looking straight down (-Z in robot frame = +Z in camera frame)
+    T = np.array([
+        [1.0, 0.0, 0.0, 0.2],
+        [0.0, -1.0, 0.0, -0.4],
+        [0.0, 0.0, -1.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    cal = TableCalibration(H=np.eye(3).tolist(), image_size=(640, 480), rms_error_mm=0.0, n_points=8,
+                           table_z=0.0, T_base_cam=T.tolist())
+    depth = np.full((480, 640), 0.85, dtype=np.float32)  # fingertip 15 cm above table
+    p_3d, used_d = pixel_to_robot_3d((370.0, 240.0), depth, K, cal)
+    assert used_d is True
+    assert np.allclose(p_3d, [0.2 + 0.1 * 0.85, -0.4, 0.15], atol=1e-5)
+
+    # NaN depth at fingertip -> intersects ray with table_z=0.0
+    depth[:, :] = np.nan
+    p_plane, used_d2 = pixel_to_robot_3d((370.0, 240.0), depth, K, cal)
+    assert used_d2 is False
+    assert np.allclose(p_plane, [0.2 + 0.1 * 1.0, -0.4, 0.0], atol=1e-5)

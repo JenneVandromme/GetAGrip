@@ -80,3 +80,45 @@ def test_pick_target_and_json_round_trip(seen, tmp_path):
     path.write_text(json.dumps(d))
     with pytest.raises(ValueError):
         load_json(path)
+
+
+def test_multiframe_stabilization_filters_false_positives_and_matches_point():
+    from vision.api import ObjectLocator, match_object_at
+    from vision.calibration import calibrate_board
+
+    rng = np.random.default_rng(1)
+    T_true = look_at((0.55, -0.55, 0.85), (0.55, 0.0, 0.0))
+    empty, _ = render(T_true, [], rng)
+    cal, _ = calibrate_board(empty, K, BOARD_ORIGIN, BOARD_YAW)
+    img, depth = render(T_true, objects(), rng)
+    idx_map = render.idx
+
+    # Construct a spurious blob mask on an empty spot on the table
+    bogus_mask = np.zeros(img.shape[:2], bool)
+    bogus_mask[350:390, 620:660] = True
+
+    class _SequenceSeg:
+        def __init__(self):
+            self.call = 0
+
+        def segment(self, bgr):
+            self.call += 1
+            out = [
+                ("paper_plate", 0.85, idx_map == 0),
+                ("coffee_cup", 0.90, idx_map == 1),
+                ("paper_napkin", 0.80, idx_map == 2),
+                ("paper_plate", 0.75, idx_map == 3),  # relabelled to onderleggertje by height
+            ]
+            if self.call == 1:
+                out.append(("coffee_cup", 0.60, bogus_mask))  # transient false positive (1 of 3 frames)
+            if self.call == 2:
+                out.append(("paper_napkin", 0.12, bogus_mask))  # below default min_confidence=0.25
+            return out
+
+    with ObjectLocator(FakeZed(img, depth, 2000.0), calib=cal, seg=_SequenceSeg(), frames=3) as v:
+        objs = v.get_objects()
+
+    assert sorted(o.label for o in objs) == ["coffee_cup", "onderleggertje", "paper_napkin", "paper_plate"]
+    cup = next(o for o in objs if o.label == "coffee_cup")
+    assert match_object_at(objs, cup.position) is cup
+    assert match_object_at(objs, (5.0, 5.0)) is None

@@ -140,38 +140,68 @@ class TerminalGesturePlaceholder:
 
 
 class VisionGestureSource:
-    """Live gesture source using MediaPipe hands, held static poses, and table-plane pointing.
+    """Live gesture source using MediaPipe hands, held static poses, and 3D/table-plane pointing.
 
-    Uses ``vision/hands.py`` (``HandDetector``), ``vision/gestures.py`` (``PoseHold``), and
-    ``vision/hand_point.py`` (``HandPointCalibration``, calibrated by ``scripts/hand_point.py``).
+    Uses ``vision/hands.py`` (``HandDetector``), ``vision/gestures.py`` (``PoseHold``), and either
+    3D ZED depth + ``TableCalibration`` (``vision/calib/table.json``) or ``HandPointCalibration``
+    (``vision/calib/hand_point.json``, calibrated by ``scripts/hand_point.py``).
     """
 
     def __init__(
         self,
-        camera_spec: str = "0",
+        camera_spec: str = "zed",
         hand_calib_path: str | Path | None = None,
         *,
+        table_calib_path: str | Path | None = None,
+        table_calib=None,
+        workspace: tuple[tuple[float, float], tuple[float, float]] | None = ((-0.8, 1.0), (-1.0, 0.8)),
         mirror: bool = True,
         hold_time: float = 0.8,
         show: bool = True,
+        timeout: float = 15.0,
         cam=None,
         det=None,
         calib=None,
     ) -> None:
-        from vision.camera import open_camera
+        from vision.calibration import DEFAULT_CALIB as DEFAULT_TABLE_CALIB, TableCalibration
+        from vision.camera import open_camera, supports_depth
         from vision.gestures import PoseHold
         from vision.hand_point import DEFAULT_FILE, HandPointCalibration
         from vision.hands import HandDetector
 
-        self.calib = calib if calib is not None else HandPointCalibration.load(hand_calib_path or DEFAULT_FILE)
-        if not self.calib.ready:
-            raise ValueError(
-                f"Hand-point calibration {hand_calib_path or DEFAULT_FILE} needs >= 4 points. "
-                "Run: uv run python scripts/hand_point.py calibrate"
-            )
         self._own_cam = cam is None
         self._own_det = det is None
-        self.cam = open_camera(camera_spec) if cam is None else cam
+        cam_kw = {"timeout": timeout} if isinstance(camera_spec, str) and camera_spec.startswith("zed:") else {}
+        self.cam = open_camera(camera_spec, **cam_kw) if cam is None else cam
+        self.calib = calib
+        self.table_calib = table_calib
+        self.workspace = workspace
+        try:
+            if self.calib is None and self.table_calib is None:
+                if hand_calib_path is not None:
+                    self.calib = HandPointCalibration.load(hand_calib_path)
+                else:
+                    t_path = Path(table_calib_path or DEFAULT_TABLE_CALIB)
+                    if t_path.exists() and (supports_depth(self.cam) or not DEFAULT_FILE.exists()):
+                        self.table_calib = TableCalibration.load(t_path)
+                    elif DEFAULT_FILE.exists():
+                        self.calib = HandPointCalibration.load(DEFAULT_FILE)
+                    elif t_path.exists():
+                        self.table_calib = TableCalibration.load(t_path)
+                    else:
+                        raise FileNotFoundError(
+                            f"No calibration found at {t_path} or {DEFAULT_FILE}. "
+                            "Run scripts/calibrate_touch.py or scripts/hand_point.py calibrate."
+                        )
+            if self.calib is not None and not self.calib.ready:
+                raise ValueError(
+                    f"Hand-point calibration {hand_calib_path or DEFAULT_FILE} needs >= 4 points. "
+                    "Run: uv run python scripts/hand_point.py calibrate"
+                )
+        except Exception:
+            if self._own_cam:
+                self.cam.close()
+            raise
         self.det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=mirror) if det is None else det
         self.hold = PoseHold(hold_time=hold_time)
         self.mirror = mirror
@@ -194,11 +224,21 @@ class VisionGestureSource:
 
             cv2.destroyAllWindows()
 
-    def _map_tip_to_table_xy(self, tip_uv, img_shape) -> tuple[float, float] | None:
+    def _map_tip_to_table_xy(self, tip_uv, img_shape, depth=None) -> tuple[float, float] | None:
         """Convert (potentially mirrored) fingertip pixel coordinates into calibrated table XY [m]."""
         u, v = float(tip_uv[0]), float(tip_uv[1])
         if self.mirror:
             u = float(img_shape[1] - 1) - u
+        if self.table_calib is not None:
+            from vision.hand_point import pixel_to_robot_3d
+
+            xyz, _ = pixel_to_robot_3d((u, v), depth, getattr(self.cam, "K", None), self.table_calib)
+            if self.workspace is not None:
+                (x0, x1), (y0, y1) = self.workspace
+                if not (x0 <= xyz[0] <= x1 and y0 <= xyz[1] <= y1):
+                    print(f"  [Gesture] Pointed spot ({xyz[0]:+.3f}, {xyz[1]:+.3f}) m is outside workspace — ignored.")
+                    return None
+            return (float(xyz[0]), float(xyz[1]))
         xy = self.calib.pixel_to_robot((u, v))[:2]
         if not self.calib.inside(xy):
             print(f"  [Gesture] Pointed spot ({xy[0]:+.3f}, {xy[1]:+.3f}) m is outside calibrated area — ignored.")
@@ -208,12 +248,20 @@ class VisionGestureSource:
     def _wait_pose(self, allowed: set[str], prompt: str):
         import cv2
 
+        from vision.camera import supports_depth
         from vision.gestures import classify_pose
         from vision.hands import draw_hands
 
         print(f"  [Gesture] {prompt}")
         while True:
-            img = self.cam.read()
+            try:
+                img = self.cam.read()
+            except Exception as e:
+                print(f"  [Gesture] camera read error: {e}")
+                time.sleep(0.2)
+                continue
+            depth_raw = self.cam.read_depth() if supports_depth(self.cam) else None
+            depth_disp = cv2.flip(depth_raw, 1) if (self.mirror and depth_raw is not None) else depth_raw
             if self.mirror:
                 img = cv2.flip(img, 1)
             self.det.mirrored = self.mirror
@@ -222,7 +270,7 @@ class VisionGestureSource:
             ev = self.hold.update(hands, t)
 
             if self.show:
-                vis = draw_hands(img, hands, boxes=False)
+                vis = draw_hands(img, hands, boxes=False, depth=depth_disp, K=getattr(self.cam, "K", None))
                 for h in hands:
                     p = classify_pose(h)
                     if p:
@@ -241,26 +289,26 @@ class VisionGestureSource:
                     raise KeyboardInterrupt("Aborted from gesture window.")
 
             if ev is not None and ev.pose in allowed:
-                return ev, img.shape
+                return ev, img.shape, depth_raw
 
     def wait_for_thumbs_up(self) -> None:
         self._wait_pose({"thumbs_up"}, "Show THUMBS UP to start demo")
 
     def wait_for_gesture(self) -> GestureEvent:
         while True:
-            ev, shape = self._wait_pose({"thumbs_up", "point"}, "POINT at item to move, or THUMBS UP to clean up")
+            ev, shape, depth_raw = self._wait_pose({"thumbs_up", "point"}, "POINT at item to move, or THUMBS UP to clean up")
             if ev.pose == "thumbs_up":
                 return GestureEvent(kind="thumbs_up")
-            xy = self._map_tip_to_table_xy(ev.tip, shape)
+            xy = self._map_tip_to_table_xy(ev.tip, shape, depth=depth_raw)
             if xy is not None:
                 return GestureEvent(kind="point", xy=xy)
 
     def wait_for_drop_xy(self) -> tuple[float, float] | None:
         while True:
-            ev, shape = self._wait_pose({"point", "thumbs_down", "open_palm"}, "POINT where to drop (or THUMBS DOWN to cancel)")
+            ev, shape, depth_raw = self._wait_pose({"point", "thumbs_down", "open_palm"}, "POINT where to drop (or THUMBS DOWN to cancel)")
             if ev.pose in ("thumbs_down", "open_palm"):
                 return None
-            xy = self._map_tip_to_table_xy(ev.tip, shape)
+            xy = self._map_tip_to_table_xy(ev.tip, shape, depth=depth_raw)
             if xy is not None:
                 return xy
 
@@ -611,7 +659,8 @@ def main() -> None:
     p.add_argument("--from-json", type=Path, default=None, help="load initial detections from logs/objects.json")
     p.add_argument("--calib", default=None, help="camera calibration file (default: vision/calib/table.json)")
     p.add_argument("--seg", default="yoloe", choices=("yoloe", "background"), help="vision segmenter (default yoloe)")
-    p.add_argument("--conf", type=float, default=0.15, help="YOLOE confidence threshold (default 0.15)")
+    p.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold (default 0.25)")
+    p.add_argument("--frames", type=int, default=3, help="frames to average/stabilize per object scan (default 3)")
     p.add_argument("--workspace", type=float, nargs=4, default=[-0.8, 0.8, -1.0, 0.8], metavar=("X0", "X1", "Y0", "Y1"),
                    help="table XY bounds in Fairino base frame [m] (default: -0.8 0.8 -1.0 0.8)")
     p.add_argument("--dry-run", action="store_true", help="print all planned pick/place moves without moving hardware")
@@ -631,7 +680,7 @@ def main() -> None:
     p.add_argument("--arm-lag", type=float, default=0.085, help="arm ServoCart lag [s] (default 0.085)")
     p.add_argument("--period", type=float, default=0.008, help="ServoCart period [s] (default 0.008)")
     p.add_argument("--gesture-camera", default=None,
-                   help="camera spec for live hand gestures + pointing (e.g. '0' or 'zed-uvc'); default: terminal input")
+                   help="camera spec for live hand gestures + pointing (e.g. 'zed', 'zed:wolf.local', '0'); default: terminal input")
     p.add_argument("--hand-calib", type=Path, default=None,
                    help="hand-point calibration JSON (default: vision/calib/hand_point.json)")
     p.add_argument("--no-mirror", action="store_true", help="disable selfie mirroring on --gesture-camera")
@@ -651,14 +700,23 @@ def main() -> None:
         period=args.period,
     )
 
+    gestures_ref = [None]
+
     def get_objects() -> list:
         if args.camera:
             from vision.api import ObjectLocator
 
             seg_kw = {"conf": args.conf} if args.seg == "yoloe" else None
             x0, x1, y0, y1 = args.workspace
+            cam_or_spec = args.camera
+            g = gestures_ref[0]
+            if g is not None and hasattr(g, "cam") and (
+                args.camera == args.gesture_camera or {args.camera, args.gesture_camera} == {"zed", "zed-uvc"}
+            ):
+                cam_or_spec = g.cam  # share the open ZED stream instead of opening USB twice
             with ObjectLocator(
-                args.camera, calib=args.calib, seg=args.seg, seg_kw=seg_kw, workspace=((x0, x1), (y0, y1))
+                cam_or_spec, calib=args.calib, seg=args.seg, seg_kw=seg_kw,
+                frames=args.frames, workspace=((x0, x1), (y0, y1)),
             ) as locator:
                 return locator.get_objects()
         from vision.api import load_json
@@ -669,11 +727,16 @@ def main() -> None:
         if args.gesture_camera:
             # Overhead ZED streams are non-selfie views; laptop webcams default to selfie-mirrored.
             mirror = (not args.no_mirror) and (not args.gesture_camera.startswith("zed"))
-            return VisionGestureSource(
+            x0, x1, y0, y1 = args.workspace
+            g = VisionGestureSource(
                 args.gesture_camera,
                 hand_calib_path=args.hand_calib,
+                table_calib_path=args.calib,
+                workspace=((x0, x1), (y0, y1)),
                 mirror=mirror,
             )
+            gestures_ref[0] = g
+            return g
         return TerminalGesturePlaceholder()
 
     if args.dry_run:

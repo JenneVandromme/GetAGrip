@@ -67,3 +67,17 @@ def test_thumbs_up_ignored_when_idle():
     f, h = GestureFlow(), PoseHold()
     acts = [f.update(h.update([make_hand(rot_deg=90)], i / 30), i / 30) for i in range(60)]
     assert not any(acts) and f.state == "idle"
+
+
+def test_pose_hold_smooths_pointing_tip():
+    h = PoseHold(hold_time=0.2)
+    dxs = [0.0, 4.0, -2.0, 1.0, 50.0, 2.0]  # 6 frames at 0.04 s -> fires at t=0.20
+    ev = None
+    base_tip = make_hand(ext=(5,), thumb="in", at=(100, 300)).points[8].copy()
+    for i, dx in enumerate(dxs):
+        hand = make_hand(ext=(5,), thumb="in", at=(100, 300))
+        hand.points[8, 0] = base_tip[0] + dx
+        ev = h.update([hand], i * 0.04) or ev
+    assert ev is not None
+    # Median of last 5 dx values [4, -2, 1, 50, 2] = 2.0, ignoring the 50 px outlier
+    assert np.allclose(ev.tip, [base_tip[0] + 2.0, base_tip[1]])

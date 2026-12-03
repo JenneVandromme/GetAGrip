@@ -66,9 +66,13 @@ def connect(ip: str, sim: bool = False, viewer: bool = False):
         robot = airo_fairino.Fairino(ip)
     if sim:
         print("[SIM] connected to the simulated Fairino FR3 (no real robot involved)")
+    from ui.telemetry import publish_fairino  # no-op unless started from the UI (launch.py)
+
+    stop_telemetry = publish_fairino(robot.robot, "sim" if sim else "real")
     try:
         yield robot
     finally:
+        stop_telemetry()
         if sim and viewer:
             try:
                 input("[SIM] done. Press Enter to close the viewer ... ")

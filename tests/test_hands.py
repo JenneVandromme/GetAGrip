@@ -14,6 +14,24 @@ def test_draw_hands_marks_the_image():
     assert len(CONNECTIONS) == 21
 
 
+def test_hand_3d_depth_helpers():
+    from vision.hands import hand_camera_xyz, pixel_to_camera_3d, sample_depth_m
+
+    K = np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])
+    depth = np.full((480, 640), np.nan, dtype=np.float32)
+    depth[238:243, 318:323] = 0.80
+    depth[240, 320] = np.nan  # single-pixel hole covered by median patch
+    assert abs(sample_depth_m(depth, (320, 240)) - 0.80) < 1e-6
+    xyz = pixel_to_camera_3d((420.0, 240.0), np.full((480, 640), 1.0, np.float32), K)
+    assert np.allclose(xyz, [0.2, 0.0, 1.0], atol=1e-6)
+    pts = np.full((21, 2), 320.0, dtype=np.float32)
+    pts[:, 1] = 240.0
+    hand = Hand(pts, np.zeros(21, np.float32), "Right", 0.9, None)
+    assert np.allclose(hand_camera_xyz(hand, depth, K), [0.0, 0.0, 0.8], atol=1e-5)
+    vis = draw_hands(np.zeros((480, 640, 3), np.uint8), [hand], depth=depth, K=K)
+    assert vis.any()
+
+
 def test_detector_on_empty_image_finds_no_hands():
     pytest.importorskip("mediapipe")
     if not MODEL_FILE.exists():

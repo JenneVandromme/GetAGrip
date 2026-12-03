@@ -1194,7 +1194,7 @@ def main() -> None:
     p.add_argument("--camera", default=None, help="live camera spec (e.g. 'zed' or 'zed:wendyos-hackathon-device-16.local')")
     p.add_argument("--calib", default=None, help="camera calibration file (default: vision/calib/table.json)")
     p.add_argument("--seg", default="yoloe", choices=("yoloe", "background"), help="vision segmenter (default yoloe)")
-    p.add_argument("--conf", type=float, default=0.15, help="YOLOE confidence threshold (default 0.15)")
+    p.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold (default 0.25)")
     p.add_argument("--workspace", type=float, nargs=4, default=[-0.8, 0.8, -1.0, 0.8], metavar=("X0", "X1", "Y0", "Y1"),
                    help="table XY bounds in Fairino base frame [m] (default: -0.8 0.8 -1.0 0.8)")
     p.add_argument("--dry-run", action="store_true", help="print the planned poses and exit without connecting")

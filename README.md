@@ -24,6 +24,19 @@ tests/        pytest (incl. a fake pylibfranka that checks motion continuity)
 docs/         WORKFLOW.md (network, robot laptop, backups), PRINTING.md (Cura), HALBERD.md (gripper wrist)
 ```
 
+## Control UI (start here)
+
+```bash
+python3 launch.py        # Windows: py launch.py   (any Python 3.8+; sets up uv + .venv by itself)
+```
+Opens **G.R.I.P.** in the browser: pick a protocol (handshake, gestures, pointing, arm recovery, teach,
+gripper, tests), choose **SIMULATION** or **LIVE ROBOT**, press **ENGAGE** (Ctrl+Enter); **STOP** = Esc.
+The 3D hologram is the MuJoCo twin, live from the sim or the real arm. Type answers (e.g. `yes`) in the
+terminal panel. Every run gets its own tab (one arm program at a time); **+ SHELL** opens a real terminal
+in the repo (venv active): run `claude`, `git`, `python scripts/...` there.
+Editing code while it runs: scripts and `ui/programs.py` need nothing, UI files reload the page by themselves,
+server code: click **⟳ SERVER** (turns amber when needed): it restarts in place and keeps your shells/programs. `--skip-sync` for a faster start, `--no-browser`, `--port`. Details: `docs/adr/*-infra-control-ui.md`.
+
 ## Install (< 2 min, once, WITH internet)
 
 | | macOS (Apple Silicon) | Windows 10/11 (PowerShell) | Ubuntu |
