@@ -4,11 +4,15 @@ Order on site (camera fixed, ZED node running on the Jetson):
   1. calibrate:   uv run python scripts/calibrate_camera.py --camera zed:<host> --sheet-origin X Y --sheet-yaw -90
   2. background:  clear the table (sheet may stay), then
                   uv run python scripts/locate_objects.py --camera zed:<host> --background
-  3. enrol (optional, better labels): one object alone on the table, per object:
-                  uv run python scripts/locate_objects.py --camera zed:<host> --enroll coffee_cup
-     labels: coffee_cup, paper_plate, paper_napkin, onderleggertje (any new name adds a class)
-  4. run:         uv run python scripts/locate_objects.py --camera zed:<host> --show
+  3. run:         uv run python scripts/locate_objects.py --camera zed:<host> --show
                   -> prints objects, writes logs/objects.json + logs/objects.png
+
+Segmentation (--seg):
+  yoloe       (default) Ultralytics YOLOE open-vocabulary instance segmentation with text prompts
+              (vision/learned.py PROMPTS). Splits touching objects. Needs `uv sync --extra detector`
+              and `uv run python scripts/fetch_assets.py --yoloe` once with internet. No background needed.
+  background  empty-table difference + depth, labels by nearest prototype. Needs step 2; improve labels with
+              --enroll <label> (one object alone on the table). Fallback when YOLOE misses objects.
 
 <host> = the Jetson (USB link: wendyos-hackathon-device-16.local or its 169.254.x.x address).
 """
@@ -33,6 +37,9 @@ def main() -> None:
     ap.add_argument("--camera", required=True, help="zed:<host>[:port] or realsense")
     ap.add_argument("--calib", default=str(DEFAULT_CALIB))
     ap.add_argument("--bg", default=str(DEFAULT_BACKGROUND))
+    ap.add_argument("--seg", default="yoloe", choices=["yoloe", "background"])
+    ap.add_argument("--weights", default="yoloe-26s-seg.pt")
+    ap.add_argument("--conf", type=float, default=0.15, help="YOLOE confidence threshold")
     ap.add_argument("--background", action="store_true", help="capture the EMPTY table as background, then exit")
     ap.add_argument("--enroll", metavar="LABEL", help="learn the prototype of the single object on the table")
     ap.add_argument("--frames", type=int, default=10, help="frames for --background / --enroll")
@@ -51,17 +58,24 @@ def main() -> None:
 
         calib = TableCalibration.load(args.calib)
         bg = Background.load(args.bg) if Path(args.bg).exists() else None
-        if bg is None:
+        seg = None
+        if args.seg == "yoloe":
+            from vision.learned import YoloeSegmenter
+
+            seg = YoloeSegmenter(args.weights, conf=args.conf)
+        elif bg is None:
             print("WARNING: no background: flat objects (napkin, onderleggertje) will be missed. Run --background.")
         (x0, x1, y0, y1) = args.workspace
         loc = Locator(calib, bg, workspace=((x0, x1), (y0, y1)), min_height=args.min_height,
-                      color_thresh=args.color_thresh)
+                      color_thresh=args.color_thresh, segmenter=seg)
 
         def grab():
             img = cam.read()
             return img, loc.locate(img, cam.read_depth(), cam.K)
 
         if args.enroll:
+            if seg is not None:
+                raise SystemExit("--enroll is for --seg background (YOLOE labels come from the text prompts)")
             runs = [grab()[1] for _ in range(args.frames)]
             p = enroll(args.enroll, runs, DEFAULT_PROTOTYPES)
             print(f"Enrolled {args.enroll}: {p} -> {DEFAULT_PROTOTYPES}")

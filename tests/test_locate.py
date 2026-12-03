@@ -90,6 +90,7 @@ def render(T, objs, layout, rng):
         img[hit & (idx == i)] = o[6]
     img = np.clip(img + rng.normal(0, 2, img.shape), 0, 255).astype(np.uint8)
     depth = depth + rng.normal(0, 0.002, depth.shape)  # ~2 mm ZED-like noise
+    render.idx = np.where(hit, idx, -1)  # object index per pixel (ground-truth masks)
     return img, depth
 
 
@@ -119,3 +120,37 @@ def test_locate_paper_objects(tmp_path):
         assert abs(d.height - ht) < 0.01, (label, d.height, ht)
     assert abs(found["coffee_cup"].width - 0.09) < 0.015
     assert abs(found["paper_napkin"].length - 0.33) < 0.02 and abs(found["paper_napkin"].width - 0.2) < 0.02
+
+
+class FakeSegmenter:
+    """Stands in for YoloeSegmenter: true masks, but YOLOE's mistakes seen on the real photo at 640 px."""
+
+    def __init__(self, idx, labels):
+        self.idx, self.labels = idx, labels
+
+    def segment(self, bgr):
+        return [(lbl, 0.8, self.idx == i) for i, lbl in enumerate(self.labels)]
+
+
+def test_locate_with_segmenter_fixes_labels_by_height(tmp_path):
+    from vision.aruco_markers import make_marker_sheet
+    from vision.calibration import calibrate, camera_pose_from_markers, markers_from_sheet
+    from vision.locate import Locator
+
+    rng = np.random.default_rng(0)
+    layout = json.loads(make_marker_sheet(tmp_path / "s.pdf").with_suffix(".json").read_text())
+    refs = markers_from_sheet(layout, SHEET_ORIGIN, SHEET_YAW)
+    T_true = look_at((0.55, -0.55, 0.85), (0.55, 0.0, 0.0))
+    empty, _ = render(T_true, [], layout, rng)
+    cal = calibrate(empty, refs)
+    cal.T_base_cam = camera_pose_from_markers(empty, refs, K)[0].tolist()
+
+    img, depth = render(T_true, objects(), layout, rng)
+    # model says: plate, cup, napkin correct; doily called "paper_plate" (as YOLOE at 640 px does)
+    seg = FakeSegmenter(render.idx, ["paper_plate", "coffee_cup", "paper_napkin", "paper_plate"])
+    dets = Locator(cal, segmenter=seg).locate(img, depth, K)  # no background needed
+    found = {d.label: d for d in dets}
+    assert sorted(found) == sorted(o[0] for o in objects()), [(d.label, d.model_label, d.height) for d in dets]
+    assert found["onderleggertje"].model_label == "paper_plate"
+    for label, _, c, *_ in objects():
+        assert np.linalg.norm(np.subtract(found[label].xy, c)) < 0.015, (label, found[label].xy, c)

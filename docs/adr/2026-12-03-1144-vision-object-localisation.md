@@ -1,6 +1,6 @@
 # 3D localisation of the test objects with the ZED
 
-Status: Accepted (verified on synthetic data only; not yet on the real camera)
+Status: Partly superseded by 2026-12-03-1259-vision-yoloe-segmentation.md (segmentation step; the 3D measurement stays)
 Area: vision
 Branch: vision/localize   Owner: vision session
 

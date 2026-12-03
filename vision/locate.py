@@ -39,6 +39,14 @@ PROTOTYPES = {
     "paper_napkin": {"area": 0.066, "aspect": 1.65, "circ": 0.74, "height": 0.004, "chroma": 12.0},  # cream, 20x33 cm
     "onderleggertje": {"area": 0.055, "aspect": 1.0, "circ": 0.9, "height": 0.002, "chroma": 2.0},  # white doily, Ø26 cm
 }
+# Physically plausible top height above the table [m] per label. A YOLOE label outside its range is replaced by the
+# nearest prototype among the labels that fit (YOLOE calls lace doilies "plate" at 640 px; depth settles it).
+HEIGHT_RANGE = {
+    "coffee_cup": (0.05, 0.25),
+    "paper_plate": (0.012, 0.06),
+    "paper_napkin": (0.0, 0.03),
+    "onderleggertje": (0.0, 0.012),
+}
 # Distance scales per feature (log area, aspect, circularity, height, chroma).
 FEATURE_SCALE = np.array([0.35, 0.25, 0.06, 0.012, 6.0])
 
@@ -97,7 +105,7 @@ class Background:
 class Locator:
     def __init__(self, calib, background: Background | None = None, prototypes: dict | None = None,
                  workspace=((0.15, 1.0), (-0.6, 0.6)), min_height: float = 0.008, max_height: float = 0.30,
-                 color_thresh: float = 18.0, min_area_m2: float = 0.0015):
+                 color_thresh: float = 18.0, min_area_m2: float = 0.0015, segmenter=None):
         if calib.T_base_cam is None:
             raise ValueError("Calibration has no camera pose: run scripts/calibrate_camera.py --camera zed:<host> ...")
         self.T = np.asarray(calib.T_base_cam, float)
@@ -106,6 +114,7 @@ class Locator:
         self.protos = prototypes if prototypes is not None else load_prototypes()
         self.workspace, self.min_height, self.max_height = workspace, min_height, max_height
         self.color_thresh, self.min_area_m2 = color_thresh, min_area_m2
+        self.segmenter = segmenter  # e.g. vision.learned.YoloeSegmenter: labels + instance masks (splits touching objects)
 
     def geometry(self, depth: np.ndarray, K) -> tuple[np.ndarray, np.ndarray]:
         """Per pixel: robot-frame xyz from depth (NaN if invalid), and xy where the ray hits the table plane."""
@@ -136,54 +145,88 @@ class Locator:
         m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
         return m, hgt
 
-    def locate(self, bgr: np.ndarray, depth: np.ndarray, K) -> list[Detection]:
-        P, plane_xy = self.geometry(depth, K)
-        lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
-        mask, hgt = self.foreground(lab, P, plane_xy)
+    def blobs(self, bgr, lab, P, plane_xy, hgt) -> list[tuple[str | None, float, np.ndarray]]:
+        """(label or None, score, bool mask) per object: from the segmentation model, else from the background diff."""
+        (x0, x1), (y0, y1) = self.workspace
+        x, y = plane_xy[..., 0], plane_xy[..., 1]
+        in_ws = (x > x0) & (x < x1) & (y > y0) & (y < y1)
+        if self.segmenter is not None:
+            return [(lbl, sc, m & in_ws) for lbl, sc, m in self.segmenter.segment(bgr)]
+        mask, _ = self.foreground(lab, P, plane_xy)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         out = []
         for c in contours:
-            if cv2.contourArea(c) < 50:
-                continue
-            blob = np.zeros(mask.shape, np.uint8)
-            cv2.drawContours(blob, [c], -1, 255, -1)
-            blob = cv2.erode(blob, np.ones((3, 3), np.uint8)) > 0  # drop flying pixels on the edge
-            h = hgt[blob]
-            valid = np.isfinite(h) & (h > -0.02) & (h < self.max_height)
-            h_top = float(np.clip(np.percentile(h[valid], 95), 0, None)) if valid.sum() > 20 else 0.0
-            # xy per pixel: measured 3D point where depth is good, else the table-plane hit (flat objects)
-            xy = plane_xy[blob].copy()
-            raised = valid & (h > self.min_height)
-            xy[raised] = P[blob][raised, :2]
-            if h_top > self.min_height:  # drop table-plane points that are really the object's side seen at an angle
-                keep = raised | ~np.isfinite(h)
-                xy = xy[keep] if keep.sum() > 20 else xy
-            hull = cv2.convexHull(xy.astype(np.float32))
-            area = float(cv2.contourArea(hull))
-            if area < self.min_area_m2:
-                continue
-            per = cv2.arcLength(hull, True)
-            # centre/axes: for tall objects use the top (cup rim), not the side wall
-            top = xy if h_top < 0.03 else P[blob][valid & (h > 0.5 * h_top), :2]
-            (cx, cy), (rw, rh), ang = cv2.minAreaRect((top if len(top) > 20 else xy).astype(np.float32))
-            (_, _), (fw, fh), fang = cv2.minAreaRect(hull)
-            long_, short = (fw, fh) if fw >= fh else (fh, fw)
-            long_axis = np.radians(fang) if fw >= fh else np.radians(fang + 90)
-            (pu, pv), (pw, ph), pang = cv2.minAreaRect(c)
-            d = Detection("object", (pu, pv), float(np.radians(pang)), (max(pw, ph), min(pw, ph)),
-                          float(cv2.contourArea(c)), c)
-            d.xy, d.length, d.width = (float(cx), float(cy)), float(long_), float(short)
-            d.closing_yaw = float(long_axis + np.pi / 2)
-            d.height, d.polygon = h_top, hull.reshape(-1, 2)
-            d.chroma = float(np.median(np.linalg.norm(lab[blob][:, 1:] - 128, axis=1)))
-            d.area_m2, d.circularity = area, float(4 * np.pi * area / per**2) if per > 0 else 0.0
-            self.classify(d)
-            out.append(d)
+            if cv2.contourArea(c) >= 50:
+                m = np.zeros(mask.shape, np.uint8)
+                cv2.drawContours(m, [c], -1, 255, -1)
+                out.append((None, 1.0, m > 0))
+        return out
+
+    def locate(self, bgr: np.ndarray, depth: np.ndarray, K) -> list[Detection]:
+        P, plane_xy = self.geometry(depth, K)
+        hgt = P[..., 2] - self.table_z
+        lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+        out = []
+        for label, score, m in self.blobs(bgr, lab, P, plane_xy, hgt):
+            d = self.measure(m, label, score, lab, P, plane_xy, hgt)
+            if d is not None:
+                out.append(d)
         return sorted(out, key=lambda d: -d.area_m2)
 
-    def classify(self, d: Detection) -> None:
+    def measure(self, m, label, score, lab, P, plane_xy, hgt) -> Detection | None:
+        """Robot-frame footprint, centre, axes, height of one object mask."""
+        m8 = m.astype(np.uint8) * 255
+        contours, _ = cv2.findContours(m8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return None
+        c = max(contours, key=cv2.contourArea)
+        blob = cv2.erode(m8, np.ones((3, 3), np.uint8)) > 0  # drop flying pixels on the edge
+        if blob.sum() < 30:
+            return None
+        h = hgt[blob]
+        with np.errstate(invalid="ignore"):
+            valid = np.isfinite(h) & (h > -0.02) & (h < self.max_height)
+        h_top = float(np.clip(np.percentile(h[valid], 95), 0, None)) if valid.sum() > 20 else 0.0
+        # xy per pixel: measured 3D point where depth is good, else the table-plane hit (flat objects)
+        xy = plane_xy[blob].copy()
+        raised = valid & (h > self.min_height)
+        xy[raised] = P[blob][raised, :2]
+        if h_top > self.min_height:  # drop table-plane points that are really the object's side seen at an angle
+            keep = raised | ~np.isfinite(h)
+            xy = xy[keep] if keep.sum() > 20 else xy
+        hull = cv2.convexHull(xy.astype(np.float32))
+        area = float(cv2.contourArea(hull))
+        if area < self.min_area_m2:
+            return None
+        per = cv2.arcLength(hull, True)
+        # centre: for tall objects use the top (cup rim), not the side wall
+        top = xy if h_top < 0.03 else P[blob][valid & (h > 0.5 * h_top), :2]
+        (cx, cy), _, _ = cv2.minAreaRect((top if len(top) > 20 else xy).astype(np.float32))
+        _, (fw, fh), fang = cv2.minAreaRect(hull)
+        long_, short = (fw, fh) if fw >= fh else (fh, fw)
+        long_axis = np.radians(fang) if fw >= fh else np.radians(fang + 90)
+        (pu, pv), (pw, ph), pang = cv2.minAreaRect(c)
+        d = Detection(label or "object", (pu, pv), float(np.radians(pang)), (max(pw, ph), min(pw, ph)),
+                      float(cv2.contourArea(c)), c, score)
+        d.xy, d.length, d.width = (float(cx), float(cy)), float(long_), float(short)
+        d.closing_yaw = float(long_axis + np.pi / 2)
+        d.height, d.polygon = h_top, hull.reshape(-1, 2)
+        d.chroma = float(np.median(np.linalg.norm(lab[blob][:, 1:] - 128, axis=1)))
+        d.area_m2, d.circularity = area, float(4 * np.pi * area / per**2) if per > 0 else 0.0
+        d.model_label = label
+        lo, hi = HEIGHT_RANGE.get(label, (-1, 1)) if label else (-1, 1)
+        depth_ok = valid.mean() > 0.5  # don't overrule the model on depth holes
+        if label is None or (depth_ok and not lo <= h_top <= hi):
+            ok = [k for k in self.protos if not (k in HEIGHT_RANGE and not HEIGHT_RANGE[k][0] <= h_top <= HEIGHT_RANGE[k][1])]
+            self.classify(d, ok or None)
+            if label is not None:
+                d.score = min(score, d.score)
+        return d
+
+    def classify(self, d: Detection, labels: list[str] | None = None) -> None:
         f = features(d)
-        dist = {k: float(np.linalg.norm((f - _vec(p)) / FEATURE_SCALE)) for k, p in self.protos.items()}
+        dist = {k: float(np.linalg.norm((f - _vec(p)) / FEATURE_SCALE)) for k, p in self.protos.items()
+                if labels is None or k in labels}
         d.label = min(dist, key=dist.get)
         d.score = float(np.exp(-0.5 * dist[d.label] ** 2))  # 1 = identical to the prototype
 
@@ -191,7 +234,7 @@ class Locator:
 def to_dict(d: Detection, table_z: float = 0.0) -> dict:
     """JSON-friendly result for the arm side. Robot base frame, metres, radians."""
     return {
-        "label": d.label, "score": round(d.score, 3),
+        "label": d.label, "score": round(d.score, 3), "model_label": getattr(d, "model_label", None),
         "x": round(d.xy[0], 4), "y": round(d.xy[1], 4), "z_top": round(table_z + d.height, 4),
         "height": round(d.height, 4), "length": round(d.length, 4), "width": round(d.width, 4),
         "closing_yaw": round(d.closing_yaw, 4), "area_m2": round(d.area_m2, 5), "circularity": round(d.circularity, 3), "chroma": round(d.chroma, 1),

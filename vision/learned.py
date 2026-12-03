@@ -11,6 +11,9 @@ models give axis-aligned boxes (orientation unknown -> angle 0).
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 import cv2
 import numpy as np
 
@@ -49,3 +52,69 @@ class YoloDetector:
 
 
 register_detector("yolo", YoloDetector)
+
+
+# ----------------------------------------------------------------------------- YOLOE: open-vocabulary segmentation
+MODELS = Path(__file__).resolve().parent / ".cache" / "models"  # gitignored; filled by scripts/fetch_assets.py
+# label -> text prompts (synonyms help; NMS is class-agnostic so they don't give duplicates)
+PROMPTS = {
+    "coffee_cup": ["paper coffee cup", "cup"],
+    "paper_plate": ["paper plate", "plate"],
+    "paper_napkin": ["paper napkin", "napkin"],
+    "onderleggertje": ["lace paper doily", "doily"],
+}
+
+
+class YoloeSegmenter:
+    """Ultralytics YOLOE with text prompts -> per object (label, score, full-resolution bool mask).
+
+    imgsz 640: clean masks (1280 clips masks to boxes on our photo) but lace doilies come out as "plate";
+    vision/locate.py fixes such labels with the measured height (HEIGHT_RANGE).
+    Weights and prompt embeddings are cached in vision/.cache/models: after one online run
+    (``scripts/fetch_assets.py --yoloe``) it works offline. Changing PROMPTS needs internet once
+    (downloads the 254 MB text encoder into a temp dir, then only the small embedding file is kept).
+    """
+
+    def __init__(self, weights: str = "yoloe-26s-seg.pt", prompts: dict[str, list[str]] | None = None,
+                 conf: float = 0.15, imgsz: int = 640, device: str | None = None):
+        try:
+            import torch
+            from ultralytics import YOLOE
+        except ImportError as e:
+            raise ImportError("YOLOE needs: uv sync --extra detector") from e
+        self.prompts = prompts or PROMPTS
+        self.names = [p for ps in self.prompts.values() for p in ps]
+        self.label_of = [lbl for lbl, ps in self.prompts.items() for _ in ps]
+        MODELS.mkdir(parents=True, exist_ok=True)
+        w = Path(weights) if Path(weights).exists() else MODELS / weights
+        self.model = YOLOE(str(w))
+        key = hashlib.md5("|".join(self.names).encode()).hexdigest()[:8]
+        pe_file = MODELS / f"{w.stem}-pe-{key}.pt"
+        if pe_file.exists():
+            pe = torch.load(pe_file)
+        else:
+            import os
+            import tempfile
+
+            cwd = os.getcwd()
+            with tempfile.TemporaryDirectory() as tmp:  # ultralytics drops the 254 MB text encoder in the cwd
+                os.chdir(tmp)
+                try:
+                    pe = self.model.get_text_pe(self.names)
+                finally:
+                    os.chdir(cwd)
+            torch.save(pe, pe_file)
+        self.model.set_classes(self.names, pe)
+        self.conf, self.imgsz, self.device = conf, imgsz, device
+
+    def segment(self, bgr: np.ndarray) -> list[tuple[str, float, np.ndarray]]:
+        r = self.model.predict(bgr, conf=self.conf, imgsz=self.imgsz, agnostic_nms=True, retina_masks=True,
+                               device=self.device, verbose=False)[0]
+        if r.masks is None:
+            return []
+        out = []
+        for m, cls, sc in zip(r.masks.data.cpu().numpy() > 0.5, r.boxes.cls.tolist(), r.boxes.conf.tolist()):
+            if m.shape != bgr.shape[:2]:
+                m = cv2.resize(m.astype(np.uint8), bgr.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+            out.append((self.label_of[int(cls)], float(sc), m))
+        return out
