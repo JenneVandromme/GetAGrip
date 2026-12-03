@@ -37,7 +37,10 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   the air, user says which way it went, wrong `--closing-axis` flipped for the session -> 4 full close
   `--test-hover` 20 mm above the table -> 5 on the table. `fairino_finger_close.py` split into reusable
   `plan/touch_pose/preflight/armed/go_above/execute`. Both scripts verified against fakes only.
-- 2026-12-03 13:45: Fairino SDK installed on Wolf's Linux laptop (`~/bin/fairino-python-sdk`, now V4.0.2 = the
-  controller's version; `.pth` in main + worktree `.venv`). Checked: `ServoCart(mode, desc_pos, exaxis, ...,
+- 2026-12-03 13:45: Fairino SDK installed on Wolf's Linux laptop (`~/bin/fairino-python-sdk`, repo tag V4.0.2, reports SDK:V2.3.2; the
+  controller is Robot:V4.0.2; `.pth` in main + worktree `.venv`). Checked: `ServoCart(mode, desc_pos, exaxis, ...,
   cmdT=0.008)`, mode 0 = absolute in base frame, cmdT suggested 0.001..0.016 s: matches our call.
   `robot_state_pkg.tl_cur_pos` exists. Laptop Ethernet (`enp108s0`) still needs the static 192.168.58.10.
+- 2026-12-03 13:46: laptop on 192.168.58.10 (nmcli profile `fairino`), ping 0.2 ms. Read-only check OK (manual,
+  fault (0,0)). Controller has **tool 1 active, TCP offset z = 210 mm** (FK vs measured TCP 0.006 mm, so taught
+  poses map fine). Arm was standing with the gripper horizontal: plan correctly refused (tilt 93 deg).
