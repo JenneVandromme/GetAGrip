@@ -119,6 +119,7 @@ class ZedCamera(Camera):
         d = f["depth"].astype(np.float32) / 1000.0
         d[d == 0] = np.nan
         self._last_depth, self.K = d, f["K"]
+        self.stamp = float(f["ts"])  # capture time on the Jetson (unix seconds)
         return f["color"]
 
     def read_depth(self) -> np.ndarray | None:

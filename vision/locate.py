@@ -213,14 +213,14 @@ class Locator:
         d.height, d.polygon = h_top, hull.reshape(-1, 2)
         d.chroma = float(np.median(np.linalg.norm(lab[blob][:, 1:] - 128, axis=1)))
         d.area_m2, d.circularity = area, float(4 * np.pi * area / per**2) if per > 0 else 0.0
-        d.model_label = label
+        d.model_label, d.depth_coverage = label, float(valid.mean())
         lo, hi = HEIGHT_RANGE.get(label, (-1, 1)) if label else (-1, 1)
-        depth_ok = valid.mean() > 0.5  # don't overrule the model on depth holes
+        depth_ok = d.depth_coverage > 0.5  # don't overrule the model on depth holes
         if label is None or (depth_ok and not lo <= h_top <= hi):
             ok = [k for k in self.protos if not (k in HEIGHT_RANGE and not HEIGHT_RANGE[k][0] <= h_top <= HEIGHT_RANGE[k][1])]
             self.classify(d, ok or None)
             if label is not None:
-                d.score = min(score, d.score)
+                d.score = score  # keep the model's detection score; SeenObject.relabelled flags the change
         return d
 
     def classify(self, d: Detection, labels: list[str] | None = None) -> None:
@@ -229,17 +229,6 @@ class Locator:
                 if labels is None or k in labels}
         d.label = min(dist, key=dist.get)
         d.score = float(np.exp(-0.5 * dist[d.label] ** 2))  # 1 = identical to the prototype
-
-
-def to_dict(d: Detection, table_z: float = 0.0) -> dict:
-    """JSON-friendly result for the arm side. Robot base frame, metres, radians."""
-    return {
-        "label": d.label, "score": round(d.score, 3), "model_label": getattr(d, "model_label", None),
-        "x": round(d.xy[0], 4), "y": round(d.xy[1], 4), "z_top": round(table_z + d.height, 4),
-        "height": round(d.height, 4), "length": round(d.length, 4), "width": round(d.width, 4),
-        "closing_yaw": round(d.closing_yaw, 4), "area_m2": round(d.area_m2, 5), "circularity": round(d.circularity, 3), "chroma": round(d.chroma, 1),
-        "footprint": np.round(d.polygon, 4).tolist(),
-    }
 
 
 def draw(bgr: np.ndarray, dets: list[Detection]) -> np.ndarray:

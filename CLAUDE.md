@@ -37,6 +37,18 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - Motion code must keep the checks in `scripts/fairino_check.py` (`problems_before_moving`, `set_manual`)
   and the typed `yes` before moving. Never command motion without the user's go.
 
+## Vision -> arm (object positions)
+- One interface: `vision/api.py`. `ObjectLocator("zed:<host>").get_objects()` -> `list[SeenObject]`
+  (label, confidence, `T_base_object` 4x4, size, yaw or None for round objects, table_z, footprint,
+  capture stamp, relabelled). Robot base frame, metres, radians; `T_base_object` origin = top-surface
+  centre, z up, x = long axis. Labels: `coffee_cup`, `paper_plate`, `paper_napkin`, `onderleggertje`.
+- Arm side: `T_base_grasp = obj.T_base_object @ GRASP[label]` (grasp offsets live in the arm code, not
+  in vision) -> airo `move_to_tcp_pose`; or `obj.to_pick_target()` for `tasks/pick_place.py`.
+- Other processes: `scripts/locate_objects.py` writes the same data to `logs/objects.json`
+  (`vision.api.load_json`, schema 1). Take the picture with the arm parked out of view.
+- Needs a camera calibration (`scripts/calibrate_camera.py --camera zed:<host> --sheet-origin X Y`);
+  ADRs `docs/adr/*-vision-*.md`.
+
 ## Working with the hardware
 - Moving fingers, flashing and calibrating act on a physical gripper someone may be holding: ask the user
   before commanding motion or flashing, and move in small steps near the ends of travel.
@@ -76,9 +88,8 @@ thin nodes (camera server, servo/gripper firmware). Keep code runnable without t
 ## Branches / who works where
 
 * `main`: shared base.
-* `vision/localize`: 3D localisation of the test objects (paper plate, napkin, coffee cup,
-  onderleggertje) from the ZED: YOLOE segmentation + depth, `vision/locate.py`,
-  `scripts/locate_objects.py`. Worktree `.claude/worktrees/vision-localize`.
+* Vision (object localisation, merged into main; current branch `vision/api`): worktree
+  `.claude/worktrees/vision-localize`. Interface: section "Vision -> arm" above.
 
 **Agents always work in a git worktree placed in `.claude/worktrees/`** (e.g.
 `git worktree add .claude/worktrees/<name> -b <branch>`), never directly in the main checkout. This

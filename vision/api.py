@@ -1,0 +1,205 @@
+"""Vision -> arm interface: what objects are on the table and where, in the robot base frame.
+
+Vision reports WHAT and WHERE; the arm module decides HOW to grasp (per-object grasp offsets belong there).
+
+    from vision.api import ObjectLocator
+
+    with ObjectLocator("zed:169.254.230.208") as vision:   # loads calibration + YOLOE once
+        objs = vision.get_objects()                          # one fresh frame; park the arm out of view first
+    cup = next(o for o in objs if o.label == "coffee_cup")
+    T_base_grasp = cup.T_base_object @ GRASP["coffee_cup"]   # 4x4 -> airo move_to_tcp_pose (Fairino)
+    target = cup.to_pick_target()                            # -> tasks.pick_place (Robot API / sim)
+
+Conventions (also written into every JSON file):
+  frame  robot base frame (from scripts/calibrate_camera.py), metres, radians
+  T_base_object  origin = centre of the object's TOP surface; z up (table normal);
+                 x = long axis of the footprint, or robot +x for round objects (yaw is None)
+  labels LABELS below
+
+JSON (``save_json`` / ``load_json``, written by scripts/locate_objects.py to logs/objects.json):
+  {"schema": 1, "frame": "robot_base", "units": {"length": "m", "angle": "rad"}, "stamp": <unix s>,
+   "objects": [SeenObject.to_dict(), ...]}
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from robot.transforms import wrap_half_turn
+
+SCHEMA = 1
+LABELS = ("coffee_cup", "paper_plate", "paper_napkin", "onderleggertje")
+ROUND_ASPECT = 1.15  # footprint long/short below this (and circular) -> no meaningful yaw
+
+
+@dataclass(frozen=True)
+class SeenObject:
+    label: str  # one of LABELS
+    confidence: float  # 0..1 segmentation-model score (background mode: prototype match)
+    T_base_object: np.ndarray = field(repr=False)  # 4x4, see module docstring
+    size: tuple[float, float, float]  # length, width, height [m]; length >= width, height = top above table
+    yaw: float | None  # long axis [rad] in [-pi/2, pi/2); None for round objects
+    table_z: float  # table surface z [m]
+    footprint: np.ndarray = field(repr=False)  # Nx2 convex outline on the table [m]
+    stamp: float  # camera capture time (unix seconds, Jetson clock: `age` assumes synced clocks)
+    relabelled: bool = False  # the depth check overrode the model's label (model_label)
+    model_label: str | None = None
+    depth_coverage: float = 1.0  # fraction of the object with valid depth (low -> height/position less sure)
+
+    @property
+    def position(self) -> np.ndarray:
+        """Top-surface centre (x, y, z) [m]."""
+        return self.T_base_object[:3, 3].copy()
+
+    @property
+    def length(self) -> float:
+        return self.size[0]
+
+    @property
+    def width(self) -> float:
+        return self.size[1]
+
+    @property
+    def height(self) -> float:
+        return self.size[2]
+
+    @property
+    def is_round(self) -> bool:
+        return self.yaw is None
+
+    @property
+    def age(self) -> float:
+        """Seconds since the frame was captured."""
+        return time.time() - self.stamp
+
+    def to_pick_target(self):
+        """tasks.pick_place.PickTarget: top-down grasp across the short side (round: across the diameter)."""
+        from tasks.pick_place import PickTarget
+
+        x, y, _ = self.position
+        closing = 0.0 if self.yaw is None else self.yaw + np.pi / 2
+        return PickTarget(x=float(x), y=float(y), z_center=self.table_z + self.height / 2, height=self.height,
+                          width=self.width, yaw=float(closing), name=self.label)
+
+    def to_dict(self) -> dict:
+        x, y, z = self.position
+        return {
+            "label": self.label, "confidence": round(self.confidence, 3),
+            "position": [round(float(x), 4), round(float(y), 4), round(float(z), 4)],
+            "yaw": None if self.yaw is None else round(self.yaw, 4),
+            "size": [round(v, 4) for v in self.size],
+            "table_z": round(self.table_z, 4),
+            "T_base_object": np.round(self.T_base_object, 5).tolist(),
+            "footprint": np.round(self.footprint, 4).tolist(),
+            "stamp": self.stamp, "relabelled": self.relabelled, "model_label": self.model_label,
+            "depth_coverage": round(self.depth_coverage, 3),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SeenObject":
+        return cls(label=d["label"], confidence=d["confidence"], T_base_object=np.asarray(d["T_base_object"], float),
+                   size=tuple(d["size"]), yaw=d["yaw"], table_z=d["table_z"],
+                   footprint=np.asarray(d["footprint"], float).reshape(-1, 2), stamp=d["stamp"],
+                   relabelled=d.get("relabelled", False), model_label=d.get("model_label"),
+                   depth_coverage=d.get("depth_coverage", 1.0))
+
+    @classmethod
+    def from_detection(cls, det, table_z: float, stamp: float) -> "SeenObject":
+        """From a vision.locate measurement (Detection with xy/height/length/width/closing_yaw/polygon)."""
+        round_ = det.length / max(det.width, 1e-6) < ROUND_ASPECT and (det.circularity or 0) > 0.85
+        yaw = None if round_ else float(wrap_half_turn(det.closing_yaw - np.pi / 2))  # long axis
+        a = 0.0 if yaw is None else yaw
+        T = np.eye(4)
+        T[:3, :3] = [[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]]
+        T[:3, 3] = [det.xy[0], det.xy[1], table_z + det.height]
+        relabelled = det.model_label is not None and det.model_label != det.label
+        return cls(label=det.label, confidence=float(det.score), T_base_object=T,
+                   size=(float(det.length), float(det.width), float(det.height)), yaw=yaw, table_z=float(table_z),
+                   footprint=np.asarray(det.polygon, float).reshape(-1, 2), stamp=float(stamp),
+                   relabelled=relabelled, model_label=det.model_label,
+                   depth_coverage=float(det.depth_coverage if det.depth_coverage is not None else 1.0))
+
+
+def save_json(objs: list[SeenObject], path: str | Path = "logs/objects.json") -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = max((o.stamp for o in objs), default=time.time())
+    path.write_text(json.dumps({"schema": SCHEMA, "frame": "robot_base", "units": {"length": "m", "angle": "rad"},
+                                "stamp": stamp, "objects": [o.to_dict() for o in objs]}, indent=2))
+    return path
+
+
+def load_json(path: str | Path = "logs/objects.json") -> list[SeenObject]:
+    d = json.loads(Path(path).read_text())
+    if d.get("schema") != SCHEMA or d.get("frame") != "robot_base":
+        raise ValueError(f"{path}: expected schema {SCHEMA} in robot_base, got {d.get('schema')} / {d.get('frame')}")
+    return [SeenObject.from_dict(o) for o in d["objects"]]
+
+
+class ObjectLocator:
+    """Camera + calibration + segmenter, loaded once. ``get_objects()`` per pick.
+
+    camera: a spec ("zed:<host>[:port]", "realsense") or an open camera object with read(), read_depth(), K
+    seg:    "yoloe" (default; ``seg_kw`` -> YoloeSegmenter, e.g. conf), "background" (empty-table capture
+            from scripts/locate_objects.py --background), or a segmenter object
+    locator_kw -> vision.locate.Locator (workspace, min_height, color_thresh, ...)
+    """
+
+    def __init__(self, camera="zed:wendyos-hackathon-device-16.local", calib=None, seg: str = "yoloe",
+                 seg_kw: dict | None = None, background=None, min_confidence: float = 0.0, **locator_kw):
+        from vision.calibration import DEFAULT_CALIB, TableCalibration
+        from vision.camera import open_camera
+        from vision.locate import DEFAULT_BACKGROUND, Background, Locator
+
+        self.calib = calib if calib is not None and not isinstance(calib, (str, Path)) \
+            else TableCalibration.load(calib or DEFAULT_CALIB)
+        segmenter, bg = None, None
+        if seg == "yoloe":
+            from vision.learned import YoloeSegmenter
+
+            segmenter = YoloeSegmenter(**(seg_kw or {}))
+        elif seg == "background":
+            path = Path(background or DEFAULT_BACKGROUND)
+            if not path.exists():
+                raise FileNotFoundError(f"{path}: capture the empty table first (locate_objects.py --background)")
+            bg = Background.load(path)
+        elif isinstance(seg, str):
+            raise ValueError(f"seg must be 'yoloe', 'background' or a segmenter object, got {seg!r}")
+        else:
+            segmenter = seg  # anything with segment(bgr) -> [(label, score, mask)], e.g. a fine-tuned model
+        self.locator = Locator(self.calib, bg, segmenter=segmenter, **locator_kw)
+        self.min_confidence = min_confidence
+        self._own_cam = isinstance(camera, str)
+        self.cam = open_camera(camera) if self._own_cam else camera
+        self.last_image, self.last_detections = None, []
+
+    def get_objects(self, labels: tuple[str, ...] | None = None) -> list[SeenObject]:
+        """Grab one fresh frame and return the objects on the table, most confident first."""
+        img = self.cam.read()
+        stamp = getattr(self.cam, "stamp", None) or time.time()
+        dets = self.locator.locate(img, self.cam.read_depth(), self.cam.K)
+        self.last_image, self.last_detections = img, dets
+        objs = [SeenObject.from_detection(d, self.calib.table_z, stamp) for d in dets]
+        objs = [o for o in objs if o.confidence >= self.min_confidence and (labels is None or o.label in labels)]
+        return sorted(objs, key=lambda o: -o.confidence)
+
+    def close(self) -> None:
+        if self._own_cam:
+            self.cam.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def get_objects(camera="zed:wendyos-hackathon-device-16.local", **kw) -> list[SeenObject]:
+    """One-shot convenience (loads the model every call: use ObjectLocator in a loop)."""
+    with ObjectLocator(camera, **kw) as v:
+        return v.get_objects()

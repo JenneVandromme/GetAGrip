@@ -5,7 +5,8 @@ Order on site (camera fixed, ZED node running on the Jetson):
   2. background:  clear the table (sheet may stay), then
                   uv run python scripts/locate_objects.py --camera zed:<host> --background
   3. run:         uv run python scripts/locate_objects.py --camera zed:<host> --show
-                  -> prints objects, writes logs/objects.json + logs/objects.png
+                  -> prints objects, writes logs/objects.json (schema: vision/api.py) + logs/objects.png
+  From Python (arm code): vision.api.ObjectLocator(...).get_objects() -> list[SeenObject]
 
 Segmentation (--seg):
   yoloe       (default) Ultralytics YOLOE open-vocabulary instance segmentation with text prompts
@@ -20,16 +21,16 @@ Segmentation (--seg):
 import _common  # noqa: F401
 
 import argparse
-import json
 import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from vision.calibration import DEFAULT_CALIB, TableCalibration
+from vision.api import ObjectLocator, save_json
+from vision.calibration import DEFAULT_CALIB
 from vision.camera import open_camera
-from vision.locate import DEFAULT_BACKGROUND, DEFAULT_PROTOTYPES, Background, Locator, draw, enroll, to_dict
+from vision.locate import DEFAULT_BACKGROUND, DEFAULT_PROTOTYPES, Background, draw, enroll
 
 
 def main() -> None:
@@ -56,44 +57,35 @@ def main() -> None:
             print(f"Saved background {Background.capture(frames).save(args.bg)}")
             return
 
-        calib = TableCalibration.load(args.calib)
-        bg = Background.load(args.bg) if Path(args.bg).exists() else None
-        seg = None
-        if args.seg == "yoloe":
-            from vision.learned import YoloeSegmenter
-
-            seg = YoloeSegmenter(args.weights, conf=args.conf)
-        elif bg is None:
-            print("WARNING: no background: flat objects (napkin, onderleggertje) will be missed. Run --background.")
         (x0, x1, y0, y1) = args.workspace
-        loc = Locator(calib, bg, workspace=((x0, x1), (y0, y1)), min_height=args.min_height,
-                      color_thresh=args.color_thresh, segmenter=seg)
-
-        def grab():
-            img = cam.read()
-            return img, loc.locate(img, cam.read_depth(), cam.K)
+        vision = ObjectLocator(cam, calib=args.calib, seg=args.seg,
+                               seg_kw={"weights": args.weights, "conf": args.conf}, background=args.bg,
+                               workspace=((x0, x1), (y0, y1)), min_height=args.min_height,
+                               color_thresh=args.color_thresh)
 
         if args.enroll:
-            if seg is not None:
+            if args.seg != "background":
                 raise SystemExit("--enroll is for --seg background (YOLOE labels come from the text prompts)")
-            runs = [grab()[1] for _ in range(args.frames)]
-            p = enroll(args.enroll, runs, DEFAULT_PROTOTYPES)
-            print(f"Enrolled {args.enroll}: {p} -> {DEFAULT_PROTOTYPES}")
+            runs = []
+            for _ in range(args.frames):
+                vision.get_objects()
+                runs.append(vision.last_detections)
+            print(f"Enrolled {args.enroll}: {enroll(args.enroll, runs, DEFAULT_PROTOTYPES)} -> {DEFAULT_PROTOTYPES}")
             return
 
         while True:
             t0 = time.time()
-            img, dets = grab()
-            res = [to_dict(d, calib.table_z) for d in dets]
-            for i, r in enumerate(res):
-                print(f"[{i}] {r['label']:15s} score {r['score']:.2f}  xy=({r['x']:.3f}, {r['y']:.3f}) "
-                      f"h={r['height'] * 1000:.0f}mm  {r['length'] * 1000:.0f}x{r['width'] * 1000:.0f}mm  "
-                      f"closing_yaw={np.degrees(r['closing_yaw']):.0f}deg")
-            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.out).write_text(json.dumps({"t": time.time(), "objects": res}, indent=2))
-            vis = draw(img, dets)
+            objs = vision.get_objects()
+            for i, o in enumerate(objs):
+                x, y, z = o.position
+                yaw = "round" if o.yaw is None else f"yaw={np.degrees(o.yaw):.0f}deg"
+                flag = f"  (model said {o.model_label})" if o.relabelled else ""
+                print(f"[{i}] {o.label:15s} conf {o.confidence:.2f}  top=({x:.3f}, {y:.3f}, {z:.3f})  "
+                      f"{o.length * 1000:.0f}x{o.width * 1000:.0f}x{o.height * 1000:.0f}mm  {yaw}{flag}")
+            save_json(objs, args.out)
+            vis = draw(vision.last_image, vision.last_detections)
             cv2.imwrite(str(Path(args.out).with_suffix(".png")), vis)
-            print(f"-- {len(res)} objects, {time.time() - t0:.2f}s -> {args.out}")
+            print(f"-- {len(objs)} objects, {time.time() - t0:.2f}s -> {args.out}")
             if not args.show:
                 return
             cv2.imshow("objects (q quits)", vis)
