@@ -10,7 +10,7 @@ Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
     uv run python scripts/test_grasp_flow.py --flow scrape --object bord --xy 0.30 -0.40 --table-z 0.0 --hover-mm 20
     uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
     uv run python scripts/test_grasp_flow.py --flow scrape --no-arm   # no arm/camera: you move the gripper by hand
-    uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, release left then right
+    uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, close to 52 %, release left then right
 Without --flow the script asks which flow to run.
 """
 
@@ -37,6 +37,7 @@ from tasks.hard_code_per_object import (
     lift,
     move_to_hover,
     open_fingers,
+    LID_CLOSE_PCT,
     release_left_then_right,
     print_plan,
 )
@@ -109,7 +110,7 @@ def run_cup(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
 
 
 def run_lid(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
-    """Lid: same as the scrape flow, but the release opens the left finger fully, then the right."""
+    """Lid: like the scrape flow, but closes to ``LID_CLOSE_PCT`` (cfg) and releases left fully, then right."""
     return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_left_then_right)
 
 
@@ -150,7 +151,8 @@ def main() -> None:
             raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)")
         args.xy = (0.40, -0.20)  # dummy position: only the order of the steps matters by hand
 
-    cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0)
+    cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0,
+                            finger_end_pct=LID_CLOSE_PCT if args.flow == "lid" else 100.0)
     target_args = SimpleNamespace(camera=None, from_json=args.from_json, object=label, xy=args.xy,
                                   table_z=args.table_z, yaw_deg=args.yaw_deg)
 

@@ -281,6 +281,7 @@ def plan_scrape_grasp(
 # ---------------------------------------------------------------------------
 CUP_GRASP_HEIGHT_M = 7.0 * CM       # fingertips this far above table_z (hard-coded, not from vision)
 CUP_STANDOFF_M = 10.0 * CM          # hover this far back from the cup, at grasp height
+LID_CLOSE_PCT = 52.0                # lid: both fingers close to this % (not fully closed)
 
 
 @dataclass(frozen=True)
