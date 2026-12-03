@@ -47,6 +47,10 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
   side-by-side stream; works on macOS, no ZED SDK, no depth). API: `vision/hands.py` (`HandDetector`, `Hand`,
   `draw_hands`). Needs `uv sync --extra hands` + model via `scripts/fetch_assets.py`.
 
+- Point with a finger, the arm goes there: `scripts/hand_point.py calibrate|test [--sim]` (fingertip touches on the
+  TABLE; pixel -> robot via a homography, `vision/hand_point.py`, file `vision/calib/hand_point.json`, gitignored).
+  Camera must stay put after calibrating. ADR `docs/adr/2026-12-03-1532-vision-hand-point.md`.
+
 ## Vision -> arm (object positions)
 - One interface: `vision/api.py`. `ObjectLocator("zed:<host>").get_objects()` -> `list[SeenObject]`
   (`"zed"` instead of `"zed:<host>"` = ZED on this laptop's USB, needs an NVIDIA GPU + ZED SDK: `docs/ZED.md`)
