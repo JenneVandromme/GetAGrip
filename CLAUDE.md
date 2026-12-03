@@ -4,6 +4,11 @@ Hackathon toolkit for Dwengo's "Get a Grip" challenge. Start with `README.md` (r
 sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: `docs/WORKFLOW.md`.
 
 ## Commands
+- UI: `python3 launch.py` (stdlib launcher -> uv sync when the lock changed -> `ui/server.py`, stdlib HTTP + SSE,
+  three.js vendored). New runnable scripts: add them to `ui/programs.py`. Robot scripts stream telemetry to the
+  UI via `fairino_check.connect()` (`ui/telemetry.py`, no-op outside the UI).
+- Finger close (Wolf): `scripts/fairino_finger_close.py [--sim] [--run]`, `scripts/test_finger_close.py [--sim]`; math in
+  `tasks/finger_compensation.py`. `--sim` = fake arm (ServoCart, 85 ms lag) + `sim/fairino/fake_gripper.py`.
 - Install: `uv sync --all-extras`. `uv sync` **removes** extras you don't list, so always pass the ones you need.
 - Tests: `uv run pytest` (no hardware needed; `tests/test_halberd.py` uses a fake BLE gripper).
 - Run scripts with `uv run python scripts/<name>.py`, firmware with `uv run pio ...` (PlatformIO is a dev dependency).

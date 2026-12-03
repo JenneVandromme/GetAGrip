@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G.R.I.P. Control</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='26' fill='none' stroke='%2300e5ff' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='10' fill='%2300e5ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/vendor/xterm/xterm.css">
+<link rel="stylesheet" href="/style.css">
+<script src="/vendor/xterm/xterm.js"></script>
+<script src="/vendor/xterm/addon-fit.js"></script>
+</head>
+<body>
+<div id="fx-scan"></div>
+<div id="fx-vignette"></div>
+
+<!-- boot sequence -->
+<div id="boot">
+  <div class="boot-reactor">
+    <svg viewBox="0 0 200 200"><circle class="r1" cx="100" cy="100" r="90"/><circle class="r2" cx="100" cy="100" r="70"/><circle class="r3" cx="100" cy="100" r="50"/><circle class="core" cx="100" cy="100" r="22"/></svg>
+  </div>
+  <pre id="boot-log"></pre>
+</div>
+
+<header id="top">
+  <div class="brand">
+    <svg class="reactor" viewBox="0 0 100 100"><circle class="ring a" cx="50" cy="50" r="44"/><circle class="ring b" cx="50" cy="50" r="34"/><circle class="ring c" cx="50" cy="50" r="24"/><circle class="core" cx="50" cy="50" r="11"/></svg>
+    <div>
+      <div class="title">G.R.I.P.</div>
+      <div class="subtitle">GetAGrip Robotic Interface Panel</div>
+    </div>
+  </div>
+  <div id="active" class="active idle">
+    <span class="dot"></span><span id="active-text">STANDBY</span>
+  </div>
+  <button id="restart" class="restart" title="restart the UI server with new code; shells and programs keep running (macOS/Linux)">⟳ SERVER</button>
+  <div class="chips" id="sys-chips"></div>
+  <div class="clock"><div id="clock-time">--:--:--</div><div id="clock-date"></div></div>
+</header>
+
+<aside id="programs" class="panel">
+  <div class="panel-title"><span>PROTOCOLS</span><span class="count" id="prog-count"></span></div>
+  <div id="prog-list"></div>
+</aside>
+
+<section id="viewport" class="panel bare">
+  <canvas id="three"></canvas>
+  <div class="hud-corner tl"></div><div class="hud-corner tr"></div><div class="hud-corner bl"></div><div class="hud-corner br"></div>
+  <div class="hud tl-info">
+    <div id="src-badge" class="src idle">IDLE · NO TELEMETRY</div>
+    <div class="hud-line"><span>STREAM</span><b id="hz">0.0 Hz</b></div>
+    <div class="hud-line"><span>CTRL MODE</span><b id="ctl-mode">--</b></div>
+    <div class="hud-line"><span>MOTION</span><b id="ctl-state">--</b></div>
+    <div class="hud-line"><span>FAULT</span><b id="ctl-fault">--</b></div>
+  </div>
+  <div class="hud tr-info">
+    <div class="hud-label">TOOL CENTER POINT</div>
+    <div class="tcp"><span>X</span><b id="tcp-x">---</b></div>
+    <div class="tcp"><span>Y</span><b id="tcp-y">---</b></div>
+    <div class="tcp"><span>Z</span><b id="tcp-z">---</b></div>
+    <div class="hud-label" style="margin-top:10px">GRIPPER</div>
+    <div class="fingers"><span>L</span><div class="fbar"><i id="f-left"></i></div><span>R</span><div class="fbar"><i id="f-right"></i></div></div>
+  </div>
+  <div class="hud bl-info">
+    <button class="mini" id="view-reset" title="reset view">⟲ VIEW</button>
+    <button class="mini" id="view-trail" title="TCP trail">TRAIL</button>
+    <button class="mini" id="view-solid" title="hologram / solid">HOLO</button>
+  </div>
+  <div id="model-error" class="model-error hidden"></div>
+  <div class="reticle"></div>
+</section>
+
+<aside id="control" class="panel">
+  <div class="panel-title"><span>MISSION CONTROL</span></div>
+
+  <div class="block">
+    <div class="label">TARGET</div>
+    <div class="mode-switch" id="mode-switch">
+      <button data-mode="sim" class="on"><span class="m-title">SIMULATION</span><span class="m-sub">MuJoCo twin</span></button>
+      <button data-mode="real"><span class="m-title">LIVE ROBOT</span><span class="m-sub">Fairino FR3</span></button>
+    </div>
+    <div class="ip-row" id="ip-row">
+      <label>ROBOT IP</label><input id="ip" spellcheck="false" value="192.168.58.2">
+      <span id="link" class="link down" title="controller port 20003">○ OFFLINE</span>
+    </div>
+  </div>
+
+  <div class="block grow" id="prog-detail">
+    <div class="label">PROTOCOL</div>
+    <div class="pd-title" id="pd-title">Select a protocol</div>
+    <div class="pd-tags" id="pd-tags"></div>
+    <div class="pd-about" id="pd-about"></div>
+    <div class="variants" id="pd-variants"></div>
+    <div class="field hidden" id="pd-pose-row"><label>POSE FILE</label><input id="pd-pose" list="pose-list" spellcheck="false" value="demo"><datalist id="pose-list"></datalist></div>
+    <div class="field"><label>EXTRA ARGS</label><input id="pd-extra" spellcheck="false" placeholder=""></div>
+    <div class="pd-cmd" id="pd-cmd"></div>
+  </div>
+
+  <div class="actions">
+    <button id="run" class="run"><span>ENGAGE</span><small>Ctrl+Enter</small></button>
+    <button id="stop" class="stop" disabled><span>STOP</span><small>Esc</small></button>
+  </div>
+
+  <div class="block">
+    <div class="label">JOINTS <span class="muted">deg · soft limits</span></div>
+    <div id="joints"></div>
+  </div>
+</aside>
+
+<section id="console" class="panel">
+  <div class="panel-title tabs-bar">
+    <span class="tlabel">TERMINAL</span>
+    <div id="tabs"></div>
+    <button class="mini" id="new-shell" title="new terminal (zsh / bash / PowerShell) in the repo, venv active: run claude, git, python ...">+ SHELL</button>
+    <span class="console-tools">
+      <button class="mini" data-send="yes">yes</button>
+      <button class="mini" data-send="">⏎</button>
+      <button class="mini" data-send="q">q</button>
+      <button class="mini" id="clear">CLEAR</button>
+      <button class="mini" id="max" title="bigger terminal">⤢</button>
+    </span>
+  </div>
+  <div id="panes"><div class="pane-empty">No sessions. ENGAGE a protocol, or open a <b>+ SHELL</b> (run <code>claude</code> there).</div></div>
+  <form id="stdin-form"><span class="prompt">›</span><input id="stdin" autocomplete="off" spellcheck="false" placeholder="type input for the program in this tab (e.g. yes) and press Enter"></form>
+</section>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-title">⚠ LIVE HARDWARE ENGAGEMENT</div>
+    <p id="modal-text"></p>
+    <label class="check"><input type="checkbox" id="chk-estop"> E-stop is in my hand</label>
+    <label class="check"><input type="checkbox" id="chk-area"> Area around the arm is clear</label>
+    <p class="muted small">The script still asks for its own typed <b>yes</b> in the terminal before the first motion.</p>
+    <div class="modal-actions"><button id="modal-cancel" class="ghost">ABORT</button><button id="modal-ok" class="danger" disabled>ENGAGE ROBOT</button></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

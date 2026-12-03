@@ -186,6 +186,8 @@ python-dateutil==4.0.0
     #   pandas
 python-mbedtls==2.10.1
     # via getagrip
+pywinpty==3.1.2 ; sys_platform == 'win32'
+    # via getagrip
 pyyaml==6.0.4
     # via trame
 qpsolvers==4.13.0

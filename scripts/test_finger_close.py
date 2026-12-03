@@ -32,7 +32,7 @@ import time
 
 import numpy as np
 from fairino_check import connect, print_status, read_status
-from fairino_finger_close import (add_args, armed, check_args, describe, execute, go_above, plan, preflight,
+from fairino_finger_close import (add_args, fingers_class, armed, check_args, describe, execute, go_above, plan, preflight,
                                   print_plan, touch_pose, wait_ok)
 
 from robot.halberd_gripper import HalberdFingers
@@ -170,7 +170,7 @@ def main() -> None:
         raise SystemExit("--test-hover must be >= 5 mm")
 
     try:
-        with connect(args.ip) as robot:
+        with connect(args.ip, args.sim) as robot:
             sdk = robot.robot
             time.sleep(0.5)
             header(1, "connect (read only)")
@@ -181,7 +181,7 @@ def main() -> None:
             if issues:
                 print("\nThe arm steps (3-5) would NOT move, because:\n  - " + "\n  - ".join(issues))
             print("\nConnecting to the gripper (BLE scan ~5 s)...")
-            with HalberdFingers.connect(args.gripper) as g:
+            with fingers_class(args).connect(args.gripper) as g:
                 print(f"gripper {args.gripper}: left {g.left:.0f} %, right {g.right:.0f} % (LED blinks)")
                 g.identify()
                 run_steps(robot, sdk, g, args)
