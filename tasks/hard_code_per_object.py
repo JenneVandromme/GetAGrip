@@ -483,6 +483,14 @@ def open_fingers(gripper, percent: float = 0.0) -> None:
         gripper.set_both(percent, percent)
 
 
+def release_left_then_right(gripper) -> None:
+    """Release: left finger fully open first, then the right finger (each waits until it is there)."""
+    if gripper is not None:
+        gripper.set_speed(100)
+        gripper.open_left()
+        gripper.open_right()
+
+
 def descend_to_table(robot, plan: ScrapeGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
     """Straight down (MoveL) from hover until both fingertips touch the table (``plan.T_touch``)."""
     _wait_move(

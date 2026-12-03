@@ -10,6 +10,7 @@ Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
     uv run python scripts/test_grasp_flow.py --flow scrape --object bord --xy 0.30 -0.40 --table-z 0.0 --hover-mm 20
     uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
     uv run python scripts/test_grasp_flow.py --flow scrape --no-arm   # no arm/camera: you move the gripper by hand
+    uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, release left then right
 Without --flow the script asks which flow to run.
 """
 
@@ -36,6 +37,7 @@ from tasks.hard_code_per_object import (
     lift,
     move_to_hover,
     open_fingers,
+    release_left_then_right,
     print_plan,
 )
 
@@ -71,7 +73,7 @@ class HandArm:
         return self.T
 
 
-def run_scrape(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
+def run_scrape(robot, plan, gripper, cfg, args, q_hover, release=open_fingers) -> list[tuple]:
     print("  -> hover");                 move_to_hover(robot, plan, cfg, q_hover)
     print("  -> open fingers");          open_fingers(gripper, plan.comp.start)
     print("  -> descend to table");      descend_to_table(robot, plan, cfg)
@@ -88,8 +90,8 @@ def run_scrape(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
         log = compensated_close(robot, gripper, plan, cfg)
     if not args.no_lift:
         print("  -> lift");              lift(robot, cfg, rotation=plan.T_touch[:3, :3])
-    wait_for_y("RELEASE (open fingers)")
-    open_fingers(gripper)
+    wait_for_y("RELEASE (open fingers)" if release is open_fingers else "RELEASE (left first, then right)")
+    release(gripper)
     return log
 
 
@@ -106,9 +108,17 @@ def run_cup(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
     return []
 
 
+def run_lid(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
+    """Lid: same as the scrape flow, but the release opens the left finger fully, then the right."""
+    return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_left_then_right)
+
+
+FLOWS = {"scrape": run_scrape, "cup": run_cup, "lid": run_lid}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--flow", choices=("scrape", "cup"), help="which flow to test (asked if omitted)")
+    p.add_argument("--flow", choices=tuple(FLOWS), help="which flow to test (asked if omitted)")
     p.add_argument("--object", default=None, help="scrape: bord / onderlegger / serviette (default bord)")
     p.add_argument("--xy", type=float, nargs=2, metavar=("X", "Y"), help="object centre in robot base frame [m]")
     p.add_argument("--table-z", type=float, default=0.0, help="table surface z [m] (default 0.0)")
@@ -126,11 +136,15 @@ def main() -> None:
     args = p.parse_args()
 
     while args.flow is None:
-        ans = input("Which flow? [s]crape (flat object) / [c]up: ").strip().lower()
-        args.flow = {"s": "scrape", "scrape": "scrape", "c": "cup", "cup": "cup"}.get(ans)
+        ans = input("Which flow? [s]crape (flat object) / [c]up / [l]id: ").strip().lower()
+        args.flow = {"s": "scrape", "c": "cup", "l": "lid"}.get(ans, ans if ans in FLOWS else None)
     label = "cup" if args.flow == "cup" else (args.object or "bord")
     if args.flow == "cup" and args.object and args.object not in ("cup", "coffee_cup"):
         raise SystemExit("--flow cup only grabs a cup: drop --object")
+    if args.flow == "lid":
+        if not args.no_arm:
+            raise SystemExit("--flow lid: arm planning for the lid isn't there yet, use --no-arm")
+        label = "bord"  # by hand only the finger steps matter; reuse a flat-object plan
     if args.xy is None and args.from_json is None:
         if not args.no_arm:
             raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)")
@@ -179,7 +193,7 @@ def main() -> None:
 
                 print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
                 gripper = HalberdFingers.connect(args.gripper_name)
-            run = run_cup if args.flow == "cup" else run_scrape
+            run = FLOWS[args.flow]
             with armed(sdk, args.speed, gripper):
                 log = run(robot, plan, gripper, cfg, args, q_hover)
             print("Done.")
@@ -203,7 +217,7 @@ def run_by_hand(args, cfg, target_args) -> None:
         gripper = HalberdFingers.connect(args.gripper_name)
     print(f"\n{args.flow} flow by hand (fingers will move; keep your fingers clear of the jaws).")
     try:
-        (run_cup if args.flow == "cup" else run_scrape)(HandArm(), plan, gripper, cfg, args, None)
+        FLOWS[args.flow](HandArm(), plan, gripper, cfg, args, None)
         print("Done.")
     except KeyboardInterrupt:
         if gripper is not None:
