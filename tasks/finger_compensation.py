@@ -33,9 +33,29 @@ open tips should be ~14 mm higher than closed ones and ~2.7 mm lower at mid-trav
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
+
+CALIBRATION_H = Path(__file__).resolve().parents[1] / "firmware/halberd/include/fingers_calibration.h"
+# Link degrees per servo degree: Dwengo's 88.8 deg link travel (154.2 -> 65.4) over our first calibration's
+# 0 -> 144/145 deg servo travel (2026-12-03). Used to turn the firmware's servo range into link angles.
+LINK_PER_SERVO_DEG = 88.8 / 144.5
+PHI_CLOSED_DEG = 65.4  # fully closed = tips touching (Dwengo geometry, 0 mm opening)
+
+
+def firmware_servo_span_deg(path: Path = CALIBRATION_H) -> float:
+    """Servo travel open -> closed (deg) in the firmware calibration, mean of both fingers."""
+    text = path.read_text()
+    v = {k: float(x) for k, x in re.findall(r"const float (\w+_DEG)\s*=\s*([-\d.]+)f?;", text)}
+    return (abs(v["LEFT_CLOSED_DEG"] - v["LEFT_OPEN_DEG"]) + abs(v["RIGHT_CLOSED_DEG"] - v["RIGHT_OPEN_DEG"])) / 2
+
+
+def phi_open_from_firmware(path: Path = CALIBRATION_H) -> float:
+    """Link angle at 0 %: 100 % = tips touching (65.4 deg), 0 % lies the firmware's servo span further open."""
+    return PHI_CLOSED_DEG + LINK_PER_SERVO_DEG * firmware_servo_span_deg(path)
 
 
 @dataclass(frozen=True)
@@ -43,8 +63,8 @@ class ParallelogramFinger:
     """Kinematics of one finger. % is the firmware's position: 0 = fully open, 100 = fully closed."""
 
     link_length: float = 0.030  # m
-    phi_open_deg: float = 154.2  # top link angle at 0 %
-    phi_closed_deg: float = 65.4  # top link angle at 100 %
+    phi_open_deg: float = field(default_factory=phi_open_from_firmware)  # top link angle at 0 % (154.2 at 144.5 deg span)
+    phi_closed_deg: float = PHI_CLOSED_DEG  # top link angle at 100 %
 
     def phi(self, pct) -> np.ndarray:
         """Link angle (rad). Servo angle is linear in % (firmware) and the link is geared to the servo."""

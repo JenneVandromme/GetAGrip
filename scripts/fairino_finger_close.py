@@ -40,7 +40,8 @@ from fairino_check import DEFAULT_IP, check, connect, print_status, problems_bef
 from fairino_teach import limit_problems, pose_file, soft_limits
 
 from robot.halberd_gripper import DEFAULT_NAME, HalberdFingers
-from tasks.finger_compensation import FingerCompensation, ParallelogramFinger, perpendicular
+from tasks.finger_compensation import (FingerCompensation, ParallelogramFinger, firmware_servo_span_deg,
+                                       perpendicular, phi_open_from_firmware)
 
 LOGS = _common.REPO_ROOT / "logs"
 AXES = {"y": (0, 1, 0), "-y": (0, -1, 0), "x": (1, 0, 0), "-x": (-1, 0, 0)}
@@ -76,7 +77,8 @@ def plan(robot, args, touch=None):
     if tilt > MAX_TILT_DEG:
         problems.append(f"touch pose is tilted {tilt:.1f} deg from perpendicular (max {MAX_TILT_DEG:g}): re-teach it")
     T_touch = above(perpendicular(T_touch), args.hover)
-    finger = ParallelogramFinger(args.link_mm / 1000, args.phi_open, args.phi_closed)
+    phi_open = args.phi_open if args.phi_open is not None else phi_open_from_firmware()
+    finger = ParallelogramFinger(args.link_mm / 1000, phi_open, args.phi_closed)
     comp = FingerCompensation(T_touch, start=args.start, end=args.end, speed=args.finger_speed, finger=finger,
                               fixed=args.fixed, closing_axis=AXES[args.closing_axis])
     T_above = above(T_touch, args.approach)
@@ -110,7 +112,10 @@ def print_plan(comp: FingerCompensation, T_above, args) -> None:
     print(f"\ntouch pose TCP xyz [mm]: {np.round(comp.T_start[:3, 3] * 1000, 1)}"
           f"{f'  (incl. --hover {args.hover:g} mm)' if args.hover else ''}, snapped perpendicular")
     print(f"approach from:           {np.round(T_above[:3, 3] * 1000, 1)}")
-    print(f"both fingers {comp.start:g} -> {comp.end:g} % in {comp.duration:.2f} s, {comp.fixed} tip fixed")
+    f = comp.finger
+    print(f"both fingers {comp.start:g} -> {comp.end:g} % in {comp.duration:.2f} s, {comp.fixed} tip fixed; "
+          f"geometry: link {f.link_length * 1000:g} mm, {f.phi_open_deg:.1f} -> {f.phi_closed_deg:.1f} deg "
+          f"(firmware servo span {firmware_servo_span_deg():g} deg)")
     print(f"arm moves {np.linalg.norm(off[-1, :2]):.1f} mm sideways along base "
           f"[{side[0]:+.2f} {side[1]:+.2f} {side[2]:+.2f}] (= toward the {comp.fixed} finger's side, "
           f"--closing-axis {args.closing_axis}),")
@@ -315,7 +320,9 @@ def add_args(p: argparse.ArgumentParser) -> None:
                    help="s the arm follows its streamed poses late (measured 84-88 ms on 2026-12-03; default 0.085)")
     g = p.add_argument_group("finger geometry (calibrate if the scraping tip lifts off or presses in)")
     g.add_argument("--link-mm", type=float, default=30.0, help="parallelogram link length (default 30)")
-    g.add_argument("--phi-open", type=float, default=154.2, help="link angle at 0 %% (fully open), deg (default 154.2)")
+    g.add_argument("--phi-open", type=float, default=None,
+                   help="link angle at 0 %% (fully open), deg (default: from the firmware calibration, "
+                        f"{phi_open_from_firmware():.1f} for its {firmware_servo_span_deg():g} deg servo span)")
     g.add_argument("--phi-closed", type=float, default=65.4, help="link angle at 100 %% (fully closed), deg (default 65.4)")
     p.add_argument("--period", type=float, default=0.008, help="ServoCart period s (0.001..0.016, default 0.008)")
     p.add_argument("--speed", type=int, default=10, help="global speed override %% (default 10)")

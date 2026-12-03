@@ -1,13 +1,15 @@
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
-from tasks.finger_compensation import FingerCompensation, ParallelogramFinger, perpendicular
+from tasks.finger_compensation import FingerCompensation, ParallelogramFinger, firmware_servo_span_deg, perpendicular
+
+DWENGO = ParallelogramFinger(phi_open_deg=154.2)  # Dwengo example geometry (= our first 144.5 deg calibration)
 
 DOWN = np.diag([1.0, -1.0, -1.0])  # TCP z pointing down
 
 
 def test_parallelogram_tip_matches_dwengo_geometry():
-    out, down = ParallelogramFinger().tip(np.array([0.0, 100.0]))
+    out, down = DWENGO.tip(np.array([0.0, 100.0]))
     assert abs(2 * out[0] - 0.079) < 1e-3  # Dwengo example: 79 mm max opening
     assert abs(down[0] + 0.0142) < 2e-4 and abs(out[1]) < 1e-9 and abs(down[1]) < 1e-9
 
@@ -21,7 +23,7 @@ def tips_world(comp, t):
 
 
 def test_fixed_tip_stays_and_other_scrapes_at_same_height():
-    comp = FingerCompensation(np.block([[DOWN, np.c_[[0.4, 0, 0.1]]], [0, 0, 0, 1]]), speed=50, fixed="right")
+    comp = FingerCompensation(np.block([[DOWN, np.c_[[0.4, 0, 0.1]]], [0, 0, 0, 1]]), speed=50, fixed="right", finger=DWENGO)
     left0, right0 = tips_world(comp, 0)
     for t in np.linspace(0, comp.duration, 50):
         left, right = tips_world(comp, t)
@@ -39,3 +41,10 @@ def test_perpendicular_keeps_yaw_and_points_down():
     T[:3, :3] = (R.from_euler("x", 4, degrees=True) * R.from_matrix(DOWN)).as_matrix()
     P = perpendicular(T)
     assert np.allclose(P[:3, 2], [0, 0, -1]) and abs(P[:3, 0] @ [1, 0, 0] - 1) < 1e-9
+
+
+def test_default_geometry_follows_firmware_calibration():
+    span = firmware_servo_span_deg()
+    assert span == 150.0  # fingers_calibration.h: both fingers 0 -> 150 deg
+    f = ParallelogramFinger()
+    assert f.phi_closed_deg == 65.4 and abs(f.phi_open_deg - (65.4 + 88.8 / 144.5 * span)) < 1e-9

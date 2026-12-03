@@ -53,3 +53,7 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   command. Fix: `--arm-lag 0.085` (default): finger command sent arm_lag - finger_delay s into the stream, so
   the arm's actual motion lines up with the fingers. Each run prints measured lags + suggested flags.
   New flags for table calibration: `--hover` down to -3 mm, `--link-mm/--phi-open/--phi-closed` (geometry).
+- 2026-12-03 14:45: hardware changed, gripper no longer closed fully: team set BOTH closed angles to 150 deg
+  (`fingers_calibration.h`, was 144/145; not re-measured). Finger geometry now follows the firmware:
+  `ParallelogramFinger` default phi_open = 65.4 + (88.8/144.5) * servo span (157.6 deg at 150), 100 % stays
+  tips touching (65.4). Full close now: 40.2 mm sideways, up to +18.6 mm, ends +15.8 mm. `--phi-open` overrides.
