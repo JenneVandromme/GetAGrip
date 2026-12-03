@@ -214,6 +214,17 @@ def test_interactive_point_and_cancel_returns_object():
         pts = np.zeros((21, 2), dtype=float)
         pts[0] = [300.0, 400.0]
         pts[9] = [300.0, 300.0]  # upright palm size = 100 px
+        pts[12] = [300.0, 200.0]  # middle finger pointing up (for open_palm)
+        if pose == "open_palm":
+            w = np.zeros((21, 3), dtype=float)
+            for mcp, pip, tip_i in [(5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)]:
+                w[mcp] = [0.0, 0.08, 0.0]
+                w[pip] = [0.0, 0.12, 0.0]
+                w[tip_i] = [0.0, 0.16, 0.0]
+            w[3] = [0.05, 0.02, 0.0]
+            w[4] = [0.09, 0.05, 0.0]
+            w[17] = [-0.04, 0.08, 0.0]
+            return Hand(pts, np.zeros(21), "Right", 0.99, w)
         if pose == "thumbs_up":
             pts[2] = [300.0, 320.0]
             pts[4] = [300.0, 220.0]  # thumb pointing up
@@ -247,12 +258,19 @@ def test_interactive_point_and_cancel_returns_object():
         w[3], w[4], w[17] = [0.02, 0.02, 0.0], [0.03, 0.02, 0.0], [-0.04, 0.04, 0.0]
         return Hand(pts, np.zeros(21), "Right", 0.99, w)
 
-    # Scripted sequence of hands across frames (hold_time=0.001 so 2 ms sleep fires on second frame)
+    # Scripted GestureFlow dialogue:
+    # 1. stray thumbs_up (must be IGNORED while idle!) -> open_palm (wake) -> thumbs_up (start!)
+    # 2. open_palm (wake) -> point near (0.2, -0.2) -> thumbs_down (cancel drop -> return object)
+    # 3. open_palm (wake) -> thumbs_up (finish interactive mode -> cleanup!)
     seq = [
-        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],               # start
-        [_make_hand("point", (200.0, 200.0))], [_make_hand("point", (200.0, 200.0))],  # pick near (0.2, -0.2)
-        [_make_hand("thumbs_down")], [_make_hand("thumbs_down")],           # cancel drop -> return object to start
-        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],               # finish interactive mode
+        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],
+        [_make_hand("open_palm")], [_make_hand("open_palm")],
+        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],
+        [_make_hand("open_palm")], [_make_hand("open_palm")],
+        [_make_hand("point", (200.0, 200.0))], [_make_hand("point", (200.0, 200.0))],
+        [_make_hand("thumbs_down")], [_make_hand("thumbs_down")],
+        [_make_hand("open_palm")], [_make_hand("open_palm")],
+        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],
     ]
 
     class _FakeDet:
@@ -343,6 +361,15 @@ def test_vision_gesture_source_3d_table_calib():
         def close(self):
             pass
 
+    # Open palm to wake, then point
+    w_palm = np.zeros((21, 3), dtype=float)
+    for mcp, pip, tip_i in [(5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)]:
+        w_palm[mcp], w_palm[pip], w_palm[tip_i] = [0.0, 0.08, 0.0], [0.0, 0.12, 0.0], [0.0, 0.16, 0.0]
+    w_palm[3], w_palm[4], w_palm[17] = [0.05, 0.02, 0.0], [0.09, 0.05, 0.0], [-0.04, 0.08, 0.0]
+    pts_palm = np.zeros((21, 2), dtype=float)
+    pts_palm[0], pts_palm[9], pts_palm[12] = [320.0, 400.0], [320.0, 300.0], [320.0, 200.0]
+    h_palm = Hand(pts_palm, np.zeros(21), "Right", 0.99, w_palm)
+
     w = np.zeros((21, 3), dtype=float)
     w[5], w[6], w[8] = [0.0, 0.08, 0.0], [0.0, 0.12, 0.0], [0.0, 0.16, 0.0]
     for mcp, pip, tip_i in [(9, 10, 12), (13, 14, 16), (17, 18, 20)]:
@@ -352,13 +379,15 @@ def test_vision_gesture_source_3d_table_calib():
     pts[0], pts[9], pts[8] = [320.0, 400.0], [320.0, 300.0], [370.0, 240.0]
     h = Hand(pts, np.zeros(21), "Right", 0.99, w)
 
+    seq_3d = [[h_palm], [h_palm], [h], [h]]
+
     class _FakeDet:
         mirrored = False
 
         def __call__(self, img, t=None):
             import time
             time.sleep(0.002)
-            return [h]
+            return seq_3d.pop(0) if seq_3d else [h]
 
         def close(self):
             pass
@@ -367,3 +396,55 @@ def test_vision_gesture_source_3d_table_calib():
     ev = src.wait_for_gesture()
     assert ev.kind == "point"
     assert np.allclose(ev.xy, [0.1 + 0.1 * 0.90, -0.5], atol=1e-4)
+
+
+def test_find_closest_object_uses_footprints_and_max_dist():
+    poses = {
+        "paper_napkin": ObjectPose(0.0, -0.50, yaw=0.0),
+        "coffee_cup": ObjectPose(0.14, -0.50),
+    }
+    footprints = {
+        "paper_napkin": np.array([[-0.10, -0.55], [0.10, -0.55], [0.10, -0.45], [-0.10, -0.45]]),
+        "coffee_cup": np.array([[0.11, -0.53], [0.17, -0.53], [0.17, -0.47], [0.11, -0.47]]),
+    }
+    # Point at (0.09, -0.50): inside napkin footprint even though coffee_cup center (0.14) is closer than napkin center (0.0)!
+    assert find_closest_object((0.09, -0.50), poses, footprints=footprints, max_dist_m=0.20) == "paper_napkin"
+    # Far outside max_dist_m -> None
+    assert find_closest_object((0.60, -0.50), poses, footprints=footprints, max_dist_m=0.20) is None
+
+
+def test_interactive_survives_unreachable_drop_and_grab(monkeypatch):
+    import tasks.table_demo as demo_mod
+    from tasks.table_demo import handle_interactive_gestures
+
+    poses = {"paper_plate": ObjectPose(0.05, -0.50)}
+    cfg = ScrapeGraspConfig(finger_speed=1000.0, arm_lag=0.0, finger_delay=0.0, period=0.008)
+    orig_drop = demo_mod.drop_held_object
+    calls = {"drop": 0}
+
+    def flaky_drop(robot, gripper, grasp_plan, to_pose, table_z, **kw):
+        calls["drop"] += 1
+        if calls["drop"] == 1:
+            raise RuntimeError("Plan failed IK/joint-limit check: place_above: no IK solution")
+        return orig_drop(robot, gripper, grasp_plan, to_pose, table_z, **kw)
+
+    monkeypatch.setattr(demo_mod, "drop_held_object", flaky_drop)
+
+    class _Gestures:
+        def __init__(self):
+            self._ev = [
+                GestureEvent(kind="point", xy=(0.50, -0.50)),  # too far (> 0.20 m) -> ignored
+                GestureEvent(kind="point", xy=(0.05, -0.50)),  # valid grab
+                GestureEvent(kind="thumbs_up"),
+            ]
+            self._drops = [(9.0, 9.0), (0.10, -0.45)]  # first drop fails IK, second succeeds
+
+        def wait_for_gesture(self):
+            return self._ev.pop(0)
+
+        def wait_for_drop_xy(self):
+            return self._drops.pop(0)
+
+    handle_interactive_gestures(_FakeRobot(), _FakeGripper(), poses, -0.07, _Gestures(), cfg=cfg)
+    assert calls["drop"] == 2
+    assert poses["paper_plate"] == ObjectPose(0.10, -0.45)

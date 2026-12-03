@@ -31,13 +31,14 @@ CALIB_DIR = Path(__file__).resolve().parent / "calib"
 DEFAULT_BACKGROUND = CALIB_DIR / "background.npz"
 DEFAULT_PROTOTYPES = CALIB_DIR / "objects.json"
 
-# Feature guesses from the photo of the real objects (footprint area m², aspect long/short, circularity of the
-# hull, top height m, chroma = colourfulness in OpenCV Lab: kraft plate high, white cup/doily low). Enrol to replace.
+# Measured real object dimensions (tasks/hard_code_per_object.py, ADR 2026-12-03-1511):
+# cup top Ø 7.0 cm (area 0.0038 m²), kraft plate Ø 18.1 cm (0.0257 m²), napkin 19.7x10.3 cm (0.0203 m²),
+# white doily Ø 18.8 cm (0.0278 m²). Enrol (`--enroll`) to override.
 PROTOTYPES = {
-    "coffee_cup": {"area": 0.0065, "aspect": 1.05, "circ": 0.88, "height": 0.11, "chroma": 4.0},  # white, lid, Ø9 cm
-    "paper_plate": {"area": 0.042, "aspect": 1.0, "circ": 0.9, "height": 0.02, "chroma": 25.0},  # kraft, Ø23 cm
-    "paper_napkin": {"area": 0.066, "aspect": 1.65, "circ": 0.74, "height": 0.004, "chroma": 12.0},  # cream, 20x33 cm
-    "onderleggertje": {"area": 0.055, "aspect": 1.0, "circ": 0.9, "height": 0.002, "chroma": 2.0},  # white doily, Ø26 cm
+    "coffee_cup": {"area": 0.0038, "aspect": 1.05, "circ": 0.88, "height": 0.11, "chroma": 4.0},
+    "paper_plate": {"area": 0.0257, "aspect": 1.0, "circ": 0.90, "height": 0.02, "chroma": 25.0},
+    "paper_napkin": {"area": 0.0203, "aspect": 1.91, "circ": 0.71, "height": 0.004, "chroma": 12.0},
+    "onderleggertje": {"area": 0.0278, "aspect": 1.0, "circ": 0.90, "height": 0.002, "chroma": 2.0},
 }
 # Physically plausible top height above the table [m] per label. A YOLOE label outside its range is replaced by the
 # nearest prototype among the labels that fit (YOLOE calls lace doilies "plate" at 640 px; depth settles it).

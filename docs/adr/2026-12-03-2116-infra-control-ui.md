@@ -59,3 +59,26 @@ typed-command mode (`fairino_fingers.py --lines`). Camera windows still open as 
   implementation: main's API/error behaviour + our 85 ms command queue (main's robot/fairino_arm.py and
   tasks/hard_code_per_object.py assume that lag too). sim_drag_to kept. Checked: 128 tests, finger close plan 5/5 +
   run, handshake sim, fairino_goto --sim (scrape close), UI server.
+- 2026-12-03 22:45: terminal pop-out. ⧉ on a tab opens that session in its own window (ui/static/term.html: same
+  server session, second view, plus a STOP ARM button because Esc can't reach the main UI from there). The tab shows
+  a placeholder meanwhile (one PTY size: the pop-out owns it). ⇲ or closing the window = back in the tab (takes the
+  terminal size back). Windows sync over BroadcastChannel, also after a main-UI reload. Verified in Chromium.
+- 2026-12-03 23:05: shells moved out of the UI server into a terminal service, ui/termd.py (stdlib, 127.0.0.1:8766,
+  own process group, ignores Ctrl+C, exits after 10 min with no shells and no viewers). The server starts it on the
+  first + SHELL, proxies the page's shell traffic and relays its events (shell ids t1.., program ids p1..). Pop-outs
+  load term.html FROM termd and talk to it directly, so they keep working while the UI server is down; after a
+  relaunch the server reconnects and the tabs come back marked popped-out; ⇲ closes the window (the main page finds
+  it again by window name after a reload; a pop-out closing itself was refused by headless Chromium). Telemetry UDP
+  port fixed at 8767 so scripts started in a surviving shell still reach the new server's 3D view. Program tabs
+  still live in the server (stopping the server stops arm programs: intended). An outdated idle termd is replaced
+  on the next shell. Verified in Chromium: pop out, stop server, type in pop-out, relaunch, pop back in.
+- 2026-12-03 23:20: terminal look fixes. Popped-back-in shells were garbled: the hidden tab copy rendered output at its
+  own width while the PTY had the pop-out's width. termd now keeps each shell's cols/rows and broadcasts resizes; a
+  hidden (popped) copy follows that size, never resizes the PTY itself, and every viewer replays the log at the
+  recorded size before fitting (xterm reflows like a real terminal; full-screen apps redraw on SIGWINCH). ⤢ kept the
+  keyboard on the button: focus returns to the terminal immediately, then refit + scroll to bottom.
+- 2026-12-03 23:30: real cause of garbled TUIs after a resize: the shells had NO controlling terminal (ps: tty ??),
+  so the kernel never sent SIGWINCH; claude/vim/top kept drawing at their start size (stty size was right, the apps
+  never heard about it). termd now does setsid + TIOCSCTTY on the PTY in the child (preexec_fn). Verified: zsh trap
+  gets WINCH on every toggle; claude /help big -> small -> big ends identical to the start. Dead start_shell removed
+  from ui/server.py (shells live in termd).

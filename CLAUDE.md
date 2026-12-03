@@ -7,6 +7,7 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - UI: `python3 launch.py` (stdlib launcher -> uv sync when the lock changed -> `ui/server.py`, stdlib HTTP + SSE,
   three.js vendored). New runnable scripts: add them to `ui/programs.py`. Robot scripts stream telemetry to the
   UI via `fairino_check.connect()` (`ui/telemetry.py`, no-op outside the UI).
+  Shells (+ SHELL) live in `ui/termd.py` (port 8766), not in the server: they survive UI restarts.
 - Finger close (Wolf): `scripts/fairino_finger_close.py [--sim] [--run]`, `scripts/test_finger_close.py [--sim]`; math in
   `tasks/finger_compensation.py`. `--sim` = fake arm (ServoCart, 85 ms lag) + `sim/fairino/fake_gripper.py`.
 - Install: `uv sync --all-extras`. `uv sync` **removes** extras you don't list, so always pass the ones you need.

@@ -1071,6 +1071,7 @@ def execute_scrape_grasp(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     q_hover: np.ndarray | None = None,
+    on_grasped: Callable | None = None,
 ) -> list[tuple]:
     """Flat objects: hover -> open fingers -> descend to table -> compensated close -> lift.
 
@@ -1084,6 +1085,8 @@ def execute_scrape_grasp(
         close_fn(robot, gripper, plan)
     else:
         log = compensated_close(robot, gripper, plan, cfg)  # arm compensates while both fingers close
+    if on_grasped is not None:
+        on_grasped()
     lift(robot, cfg, rotation=plan.T_touch[:3, :3])
     return log
 
@@ -1094,6 +1097,7 @@ def execute_cup_grasp(
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     q_pregrasp: np.ndarray | None = None,
+    on_grasped: Callable | None = None,
 ) -> None:
     """Cup (wrist horizontal throughout): hover (pre-grasp) -> open fingers -> move towards cup
     -> grab cup (squeeze to ``plan.squeeze_pct``) -> lift straight up."""
@@ -1101,6 +1105,8 @@ def execute_cup_grasp(
     open_fingers(gripper, cfg.finger_start_pct)
     approach_cup(robot, plan, cfg)
     grab_cup(gripper, plan.squeeze_pct, speed=cfg.finger_speed)
+    if on_grasped is not None:
+        on_grasped()
     _wait_move(robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.linear_speed), "cup_lift", cfg.move_timeout_s)
 
 
@@ -1124,6 +1130,7 @@ def execute_lid_on_cup(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     q_hover: np.ndarray | None = None,
+    on_grasped: Callable | None = None,
 ) -> list[tuple]:
     """Lid: hover -> open fingers -> down (open tips 6 mm above table) -> close to 52 % (arm rises, no scrape)
     -> lift -> over the cup -> down to 1 cm above the rim -> release both at max speed
@@ -1136,6 +1143,8 @@ def execute_lid_on_cup(
         close_fn(robot, gripper, plan)
     else:
         log = close_on_lid(robot, gripper, plan, cfg)
+    if on_grasped is not None:
+        on_grasped()
     carry_lid_over_cup(robot, plan, cfg)
     release_both_fast(gripper)
     move_vertical(robot, LID2_UP_M, cfg, step_name="lid_up")
@@ -1149,6 +1158,7 @@ def execute_place_cup(
     place_plan: CupPlacePlan,
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    on_released: Callable | None = None,
 ) -> None:
     """Transport held cup with MoveL (wrist horizontal at ALL times!), lower, open, and back away."""
     # 1. Move linearly while lifted so the wrist NEVER tilts during transit (no spilling/tipping).
@@ -1170,6 +1180,9 @@ def execute_place_cup(
         gripper.set_speed(100)
         gripper.set_both(cfg.finger_start_pct, cfg.finger_start_pct)
 
+    if on_released is not None:
+        on_released()
+
     # 4. Back away horizontally so the open fingers clear the side of the cup cleanly.
     _wait_move(
         robot.move_linear_to_tcp_pose(place_plan.T_retreat, linear_speed=cfg.linear_speed),
@@ -1184,10 +1197,11 @@ def execute_place_object(
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     q_above: np.ndarray | None = None,
+    on_released: Callable | None = None,
 ) -> None:
     """Bring the currently held object to ``target_center_xy``, lower it, open to release, and retreat."""
     if isinstance(place_plan, CupPlacePlan):
-        execute_place_cup(robot, place_plan, gripper=gripper, cfg=cfg)
+        execute_place_cup(robot, place_plan, gripper=gripper, cfg=cfg, on_released=on_released)
         return
 
     _move_to_pose_via_ik(robot, place_plan.T_above, "place_above", cfg, q_target=q_above)
@@ -1199,6 +1213,8 @@ def execute_place_object(
     if gripper is not None:
         gripper.set_speed(100)
         gripper.set_both(cfg.finger_start_pct, cfg.finger_start_pct)
+    if on_released is not None:
+        on_released()
     _wait_move(
         robot.move_linear_to_tcp_pose(place_plan.T_retreat, linear_speed=cfg.linear_speed),
         "place_retreat",
@@ -1213,14 +1229,18 @@ def execute_grasp(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     q_first: np.ndarray | None = None,
+    on_grasped: Callable | None = None,
 ) -> list[tuple]:
     """Execute either a flat ``ScrapeGraspPlan`` or a horizontal ``CupGraspPlan``."""
     if isinstance(plan, CupGraspPlan):
-        execute_cup_grasp(robot, plan, gripper=gripper, cfg=cfg, q_pregrasp=q_first)
+        execute_cup_grasp(robot, plan, gripper=gripper, cfg=cfg, q_pregrasp=q_first, on_grasped=on_grasped)
         return []
     if isinstance(plan, LidOnCupPlan):
-        return execute_lid_on_cup(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first)
-    return execute_scrape_grasp(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first)
+        return execute_lid_on_cup(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first,
+                                  on_grasped=on_grasped)
+    return execute_scrape_grasp(
+        robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first, on_grasped=on_grasped
+    )
 
 
 def pick_object(

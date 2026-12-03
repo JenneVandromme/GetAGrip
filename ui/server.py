@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import hashlib
 import json
 import os
 import queue
@@ -125,6 +126,7 @@ class Twin:
         self.arm = None  # last telemetry dict
         self.t_arm = 0.0
         self.fingers = {"left": 0.0, "right": 0.0}
+        self.objects: dict[str, dict] = {}
         self.rate = 0.0
         try:
             import mujoco
@@ -231,7 +233,8 @@ class Twin:
             return {"src": arm.get("source", "idle") if live else "idle", "q": [round(v, 2) for v in q],
                     "tcp": tcp, "mode": arm.get("mode"), "state": arm.get("state"),
                     "fault": arm.get("fault"), "estop": arm.get("estop"), "enabled": arm.get("enabled"),
-                    "hz": round(self.rate if live else 0.0, 1), "bodies": bodies, "fingers": self.fingers}
+                    "hz": round(self.rate if live else 0.0, 1), "bodies": bodies, "fingers": self.fingers,
+                    "objects": dict(self.objects)}
 
 
 twin: Twin | None = None
@@ -248,6 +251,9 @@ def telemetry_listener(sock: socket.socket):
             twin.on_arm(msg["arm"])
         if "fingers" in msg and twin:
             twin.fingers.update(msg["fingers"])
+        if "objects" in msg and twin:
+            with twin.lock:
+                twin.objects = dict(msg["objects"])
 
 
 def pose_broadcaster():
@@ -258,7 +264,9 @@ def pose_broadcaster():
         if twin is None:
             continue
         f = twin.frame()
-        key = (f["src"], tuple(f["q"]), f["fault"] and tuple(f["fault"]), f["state"], tuple(f["fingers"].values()))
+        obj_key = json.dumps(f["objects"], sort_keys=True) if f["objects"] else ""
+        key = (f["src"], tuple(f["q"]), f["fault"] and tuple(f["fault"]), f["state"], tuple(f["fingers"].values()),
+               obj_key)
         if key != last or time.time() - t_last > 1.0:
             hub.send("pose", f)
             last, t_last = key, time.time()
@@ -350,7 +358,7 @@ class Sessions:
 
     def _new(self, kind, title, info) -> Session:
         with self.lock:
-            s = Session(self.next_id, kind, title, info)
+            s = Session(f"p{self.next_id}", kind, title, info)
             self.items[s.id] = s
             self.next_id += 1
         return s
@@ -369,10 +377,7 @@ class Sessions:
         return [s.status() for s in self.items.values()]
 
     def get(self, sid) -> Session | None:
-        try:
-            return self.items.get(int(sid))
-        except (TypeError, ValueError):
-            return None
+        return self.items.get(str(sid))
 
     # ------------------------------------------------------------------ programs
     def start_program(self, req: dict) -> tuple[Session | None, str | None]:
@@ -424,35 +429,7 @@ class Sessions:
         s.finished(s.proc.wait())
 
     # ------------------------------------------------------------------ shells
-    def start_shell(self, cols: int = 100, rows: int = 24) -> tuple[Session | None, str | None]:
-        n = sum(1 for x in self.items.values() if x.kind == "shell") + 1
-        s = self._new("shell", f"Shell {n}", {"mode": "local"})
-        env = dict(self.env(), TERM="xterm-256color", COLORTERM="truecolor")
-        try:
-            if os.name == "nt":
-                try:
-                    from winpty import PtyProcess
-                except ImportError:
-                    return None, "real terminals on Windows need pywinpty: run launch.py again (uv sync)"
-                s.proc = PtyProcess.spawn("powershell.exe -NoLogo", cwd=str(REPO), env=env, dimensions=(rows, cols))
-                s.pty = True
-                threading.Thread(target=self._read_winpty, args=(s,), daemon=True).start()
-            else:
-                import pty
-
-                master, slave = pty.openpty()
-                self._winsize(master, cols, rows)
-                shell = os.environ.get("SHELL") or ("/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash")
-                s.proc = subprocess.Popen([shell, "-i"], cwd=REPO, env=env, stdin=slave, stdout=slave, stderr=slave,
-                                          start_new_session=True, close_fds=True)
-                os.close(slave)
-                s.master, s.pty = master, True
-                threading.Thread(target=self._read_pty, args=(s,), daemon=True).start()
-        except OSError as e:
-            self.items.pop(s.id, None)
-            return None, str(e)
-        hub.send("session", s.status())
-        return s, None
+    # shells: see ui/termd.py (they live outside this server so they survive restarts)
 
     @staticmethod
     def _winsize(fd, cols, rows):
@@ -600,7 +577,7 @@ class Sessions:
                     x.proc = Adopted(d["pid"], fds["stdin"], fds["stdout"])
                     threading.Thread(target=self._read_pipe, args=(x,), daemon=True).start()
                 n += 1
-        self.next_id = max(state.get("next_id", 1), max(self.items, default=0) + 1)
+        self.next_id = max([state.get("next_id", 1)] + [int(k[1:]) + 1 for k in self.items if k[1:].isdigit()])
         return n
 
     def shutdown(self):
@@ -616,6 +593,117 @@ class Sessions:
 
 
 sessions: Sessions | None = None
+
+
+# ------------------------------------------------------------------------------- terminal daemon client
+class Termd:
+    """Client of ui/termd.py, which owns the shells so they outlive this server. We start it (detached) when the
+    first shell is needed, mirror its sessions for the page and relay its events into our hub."""
+
+    def __init__(self, port: int = 8766):
+        self.port = port
+        self.url = f"http://127.0.0.1:{port}"
+        self.shells: dict[str, dict] = {}  # id -> status (+log)
+        self.lock = threading.Lock()
+        self.version = hashlib.sha256((REPO / "ui" / "termd.py").read_bytes()).hexdigest()[:12]
+
+    def req(self, path: str, body: dict | None = None, timeout: float = 3.0) -> dict:
+        import urllib.error
+        import urllib.request
+
+        data = None if body is None else json.dumps(body).encode()
+        r = urllib.request.Request(self.url + path, data=data, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=timeout) as resp:
+                return json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            try:
+                return json.loads(e.read())
+            except ValueError:
+                return {"error": str(e)}
+        except OSError as e:
+            return {"error": f"terminal service not reachable: {e}"}
+
+    def ping(self) -> dict | None:
+        p = self.req("/api/ping", timeout=0.5)
+        return None if "error" in p else p
+
+    def ensure(self) -> str | None:
+        p = self.ping()
+        if p and p.get("version") != self.version and not p.get("running"):
+            self.req("/api/quit", {})  # old code and nothing running: replace it
+            time.sleep(0.6)
+            p = None
+        if p is None:
+            log = open(REPO / "logs" / "termd.log", "ab")
+            kw = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                  if os.name == "nt" else {"start_new_session": True})
+            subprocess.Popen([sys.executable, "-m", "ui.termd", "--port", str(self.port)], cwd=REPO,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True, **kw)
+            t_end = time.time() + 8
+            while time.time() < t_end and (p := self.ping()) is None:
+                time.sleep(0.1)
+            if p is None:
+                return "could not start the terminal service (see logs/termd.log)"
+        self.req("/api/register", {"port": _ports.get("http")})
+        return None
+
+    def relay(self):
+        """Follow termd's event stream (reconnects; termd may start later or restart)."""
+        import http.client
+
+        while True:
+            if self.ping() is None:
+                time.sleep(1.5)
+                continue
+            self.req("/api/register", {"port": _ports.get("http")})
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=40)
+                conn.request("GET", "/api/events")
+                resp = conn.getresponse()
+                event, data = None, []
+                while True:
+                    line = resp.fp.readline()
+                    if not line:
+                        break
+                    line = line.decode("utf-8", "replace").rstrip("\r\n")
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data.append(line[5:].lstrip())
+                    elif not line and event:
+                        self._dispatch(event, json.loads("\n".join(data)))
+                        event, data = None, []
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            time.sleep(0.5)
+
+    def _dispatch(self, event: str, d):
+        with self.lock:
+            if event == "hello":
+                self.shells = {x["id"]: x for x in d["sessions"]}
+                hub.send("shells", d["sessions"])
+                return
+            if event == "out" and d["id"] in self.shells:
+                x = self.shells[d["id"]]
+                x["log"] = (x.get("log", "") + d["data"])[-LOG_KEEP:]
+            elif event == "session":
+                self.shells[d["id"]] = {**self.shells.get(d["id"], {}), **d}
+            elif event == "closed":
+                self.shells.pop(d["id"], None)
+            elif event == "popped" and d["id"] in self.shells:
+                self.shells[d["id"]]["popped"] = d["on"]
+            elif event == "resize" and d["id"] in self.shells:
+                self.shells[d["id"]].update(cols=d["cols"], rows=d["rows"])
+        if event in ("out", "session", "closed", "popped", "resize"):
+            hub.send(event, d)
+
+    def list(self) -> list[dict]:
+        with self.lock:
+            return [dict(x) for x in self.shells.values()]
+
+
+termd = Termd(int(os.environ.get("GETAGRIP_TERMD_PORT", "8766")))
 
 
 # ------------------------------------------------------------------------------------------ robot link
@@ -653,7 +741,7 @@ def system_info() -> dict:
     return {"python": platform.python_version(), "os": f"{platform.system()} {platform.machine()}",
             "branch": git("rev-parse", "--abbrev-ref", "HEAD"), "commit": git("rev-parse", "--short", "HEAD"),
             "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
-            "model": twin.error if twin and twin.error else "ok"}
+            "model": twin.error if twin and twin.error else "ok", "termd_url": termd.url}
 
 
 # ------------------------------------------------------------------------------------------------ http
@@ -711,12 +799,19 @@ class Handler(BaseHTTPRequestHandler):
                 link.ip = req["ip"].strip()
             sess, err = sessions.start_program(req)
             return self._json({"error": err} if err else {"ok": True, "id": sess.id}, 409 if err else 200)
+        shell = str(req.get("id", "")).startswith("t")  # shells live in ui/termd.py
         if path == "/api/shell":
-            sess, err = sessions.start_shell(int(req.get("cols") or 100), int(req.get("rows") or 24))
-            return self._json({"error": err} if err else {"ok": True, "id": sess.id}, 409 if err else 200)
+            err = termd.ensure()
+            r = {"error": err} if err else termd.req("/api/shell", req)
+            return self._json(r, 409 if "error" in r else 200)
         if path == "/api/stop":  # Esc / STOP button: the arm program
+            if shell:
+                return self._json({"ok": True})
             sessions.stop_robot() if req.get("id") is None else sessions.stop(req["id"])
             return self._json({"ok": True})
+        if path in ("/api/input", "/api/resize", "/api/close", "/api/recall") and shell:
+            r = termd.req(path, req)
+            return self._json(r, 409 if "error" in r else 200)
         if path == "/api/input":
             err = sessions.write(req.get("id"), data=req.get("data"), text=req.get("text"))
             return self._json({"error": err} if err else {"ok": True}, 409 if err else 200)
@@ -746,7 +841,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         q = hub.add()
         try:
-            hello = {"sessions": [dict(x.status(), log=x.log) for x in sessions.items.values()],
+            hello = {"sessions": [dict(x.status(), log=x.log) for x in sessions.items.values()] + termd.list(),
                      "link": link.state}
             self.wfile.write(f"event: hello\ndata: {json.dumps(hello)}\n\n".encode())
             self.wfile.flush()
@@ -765,13 +860,15 @@ class Handler(BaseHTTPRequestHandler):
 
 HANDOVER_ENV = "GETAGRIP_UI_HANDOVER"
 SERVER_FILES = [Path(__file__), Path(__file__).with_name("telemetry.py"), REPO / "sim" / "fairino" / "model.py"]
+# (ui/termd.py is NOT restarted with the server: that is the point. A new termd version is picked up when no
+# shell runs: the server replaces an outdated idle termd on the next shell.)
 _ports: dict = {}
 
 
 def hot_restart_check() -> str | None:
     if os.name == "nt":
         return "hot restart needs macOS/Linux: on Windows restart launch.py (Ctrl+C, then py launch.py)"
-    r = subprocess.run([sys.executable, "-c", "import ui.server, ui.telemetry, ui.programs, sim.fairino.model"],
+    r = subprocess.run([sys.executable, "-c", "import ui.server, ui.telemetry, ui.programs, ui.termd, sim.fairino.model"],
                        cwd=REPO, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:  # never exec into a broken server: the sessions would be orphaned
         return "server code does not import, NOT restarting:\n" + (r.stderr.strip().splitlines() or ["?"])[-1]
@@ -817,7 +914,10 @@ def main() -> None:
         finally:
             path.unlink(missing_ok=True)
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp.bind(("127.0.0.1", handover["udp_port"] if handover else 0))  # running scripts keep sending here
+    try:  # fixed port: shells in ui/termd.py (and their scripts) outlive this server and keep sending here
+        udp.bind(("127.0.0.1", handover["udp_port"] if handover else 8767))
+    except OSError:
+        udp.bind(("127.0.0.1", 0))
     sessions = Sessions(udp.getsockname()[1])
     if handover:
         link.ip = handover.get("link_ip", link.ip)
@@ -841,7 +941,7 @@ def main() -> None:
     twin = Twin()
     if twin.error:
         print(f"  3D twin unavailable: {twin.error}\n  -> with internet: python scripts/fetch_assets.py", flush=True)
-    for target in (lambda: telemetry_listener(udp), pose_broadcaster, link.loop, dev_watcher):
+    for target in (lambda: telemetry_listener(udp), pose_broadcaster, link.loop, dev_watcher, termd.relay):
         threading.Thread(target=target, daemon=True).start()
     if not args.no_browser and not handover:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
