@@ -314,7 +314,7 @@ def describe(comp, args, first_jump: float) -> str:
 
 def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
     print("\nConnecting to the gripper (BLE scan ~5 s)...")
-    with HalberdFingers.connect(args.gripper) as g:
+    with fingers_class(args).connect(args.gripper) as g:
         print(f"gripper {args.gripper}: left {g.left:.0f} %, right {g.right:.0f} %")
         first_jump = np.degrees(np.abs(q_above - robot.get_joint_configuration())).max()
         print("\nAbout to: " + describe(comp, args, first_jump))
@@ -333,8 +333,18 @@ def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
             print("Stopped by Ctrl+C.")
 
 
+def fingers_class(args):
+    """Real BLE gripper, or the simulated one with --sim."""
+    if args.sim:
+        from sim.fairino.fake_gripper import FakeHalberdFingers
+
+        return FakeHalberdFingers
+    return HalberdFingers
+
+
 def add_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ip", default=DEFAULT_IP)
+    p.add_argument("--sim", action="store_true", help="simulated arm + simulated gripper (no hardware)")
     p.add_argument("--gripper", default=DEFAULT_NAME, help=f"BLE name (default {DEFAULT_NAME})")
     p.add_argument("--pose", default="touch2", help="pose file with the touch pose as pose 1 (default: touch2)")
     p.add_argument("--here", action="store_true", help="use the arm's current pose as the touch pose")
@@ -402,7 +412,7 @@ def main() -> None:
     args = p.parse_args()
     check_args(args)
 
-    with connect(args.ip) as robot:
+    with connect(args.ip, args.sim) as robot:
         sdk = robot.robot
         time.sleep(0.5)
         st = read_status(sdk)

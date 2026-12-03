@@ -12,7 +12,8 @@ What is simulated (and fitted to the real arm via ``calibration.json``):
   * modes, enable, global speed, the state stream (``robot_state_pkg``), faults we observed on the real
     controller: target outside soft limits -> fault (1, 17); calls refused with 14 while a fault is
     active; Mode(0) refused with 123 in drag mode
-Not simulated: Lua programs, teach points, servo (ServoJ/ServoCart) streaming, force/torque, collision
+  * ServoMoveStart / ServoCart (mode 0) / ServoMoveEnd with the real arm's measured 85 ms lag
+Not simulated: Lua programs, teach points, ServoJ streaming, force/torque, collision
 detection of the real controller. Drag mode: the arm becomes free (gravity compensated, damped); push it
 in the viewer with Ctrl + right-drag.
 """
@@ -70,6 +71,8 @@ class FakeFairinoRPC:
         self._plan = None  # (plan, t_start_sim, kind) ; kind "j" or "l"
         self._jog = None  # dict(joint, dir, v_target, v, acc, left, stopping) while jogging
         self._servo_active = False
+        self._servo = None  # deque of (sim time to apply, q model rad): ServoCart commands, applied _servo_lag later
+        self._servo_lag = 0.085  # s: measured on the real FR3 (ADR gripper-mirrored-close, 2026-12-03 14:10)
         self._lock = threading.RLock()
         q0 = np.asarray(start_joints_deg if start_joints_deg is not None
                         else self.cal.get("sim_start_joints_deg", [53.8, -69.0, 87.8, -160.6, -89.3, -44.9]), float)
@@ -100,7 +103,7 @@ class FakeFairinoRPC:
         p.jt_cur_pos = q.tolist()
         p.tl_cur_pos = self.kin.fk_pose(q, "tcp")
         p.flange_cur_pos = self.kin.fk_pose(q, "flange")
-        moving = self._plan is not None or self._jog is not None
+        moving = self._plan is not None or self._jog is not None or self._servo_active or bool(self._servo)
         if p.robot_state != 4:
             p.robot_state = 2 if moving else 1
         p.motion_done = 0 if moving else 1
@@ -159,6 +162,13 @@ class FakeFairinoRPC:
             self._qd_cmd = np.zeros(6)
 
     def _apply_plan(self):
+        if self._servo is not None:  # ServoCart stream: each command takes effect _servo_lag s later (like the FR3)
+            while self._servo and self._servo[0][0] <= self.data.time:
+                self._q_cmd = self._servo.popleft()[1]
+            self._qd_cmd = np.zeros(6)
+            if not self._servo_active and not self._servo:
+                self._servo = None
+            return
         if self._jog is not None:
             self._apply_jog()
             return
@@ -415,10 +425,14 @@ class FakeFairinoRPC:
         err = self._can_move()
         if err:
             return err
+        import collections
+
         with self._lock:
             self._plan = None
             self._jog = None
             self._servo_active = True
+            self._servo = collections.deque()
+            self._servo_q = self._q_deg()
         return 0
 
     def ServoCart(self, mode, desc_pos, exaxis_pos=None, pos_gain=None, acc=0.0, vel=0.0, cmdT=0.008,
@@ -431,17 +445,20 @@ class FakeFairinoRPC:
         if not self._servo_active:
             return ERR_INTERFACE_FAILED
         with self._lock:
-            q = self._ik_local(pose_to_matrix(desc_pos), self._q_deg(), iters=50)
+            T = pose_to_matrix(desc_pos)
+            q = self._ik_local(T, self._servo_q, iters=50)  # small steps: start from the last command
+            if q is None:
+                q = self._ik(T, self._servo_q)
             if q is None or not self._in_limits(q):
                 self.robot_state_pkg.main_code, self.robot_state_pkg.sub_code = (1, 2)
                 return 0
-            self._q_cmd = ctrl_to_model(q, self.cal)
-            self._qd_cmd = np.zeros(6)
+            self._servo_q = q
+            self._servo.append((self.data.time + self._servo_lag, ctrl_to_model(q, self.cal)))
         return 0
 
     def ServoMoveEnd(self):
         with self._lock:
-            self._servo_active = False
+            self._servo_active = False  # queued commands still play out (the arm is ~85 ms behind)
         return 0
 
     def SetToolCoord(self, *args, **kwargs):
