@@ -842,6 +842,9 @@ robot = [
 sim-extra = [
     { name = "coacd" },
 ]
+zed = [
+    { name = "pyzed", marker = "python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -863,6 +866,7 @@ requires-dist = [
     { name = "pylibfranka", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'robot'", specifier = ">=0.21.3" },
     { name = "pyrealsense2", marker = "sys_platform != 'darwin' and extra == 'realsense'", specifier = ">=2.59" },
     { name = "python-mbedtls", specifier = ">=2.10.1" },
+    { name = "pyzed", marker = "python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'zed'", url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_x86_64/pyzed-5.6-cp312-cp312-linux_x86_64.whl" },
     { name = "robot-descriptions", specifier = ">=3.4.0" },
     { name = "scipy", specifier = ">=1.17.1" },
     { name = "torch", marker = "sys_platform == 'linux' and extra == 'detector'", specifier = ">=2.6", index = "https://download.pytorch.org/whl/cpu" },
@@ -872,7 +876,7 @@ requires-dist = [
     { name = "trimesh", specifier = ">=5.2.2" },
     { name = "ultralytics", marker = "extra == 'detector'", specifier = ">=8.3" },
 ]
-provides-extras = ["robot", "realsense", "sim-extra", "detector"]
+provides-extras = ["robot", "realsense", "sim-extra", "zed", "detector"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2152,6 +2156,25 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/bd/09/e785d2a9d64de2449cc3aecaa03f1c34670d7a688dc00da7246a858b7e8f/pyyaml-6.0.4-cp313-cp313-win_amd64.whl", hash = "sha256:0a3a351f04dc124f9357512bdb80ac37cd1750cf1371da33e7cbb96d80ac865f", size = 154298, upload-time = "2026-11-20T23:36:22.105Z" },
     { url = "https://files.pythonhosted.org/packages/94/44/0ed649c2c1cc37b342042c3a4609247b74201c23a6f7f01f5dd222eae2bd/pyyaml-6.0.4-cp313-cp313-win_arm64.whl", hash = "sha256:f617e4e5c619fef5284335b24e3af3a77ce08dc5c389ff4b25033bb2749032b7", size = 146938, upload-time = "2026-11-20T23:36:23.305Z" },
 ]
+
+[[package]]
+name = "pyzed"
+version = "5.6"
+source = { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_x86_64/pyzed-5.6-cp312-cp312-linux_x86_64.whl" }
+dependencies = [
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" } },
+]
+wheels = [
+    { url = "https://download.stereolabs.com/zedsdk/5.6/whl/linux_x86_64/pyzed-5.6-cp312-cp312-linux_x86_64.whl", hash = "sha256:6fa7be23282bca8f7d88134960fdf583f90a5bcc527e19fbbb19e9b467e6b7a3" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=1.25,<3.0" },
+    { name = "opencv-python", marker = "extra == 'sample'" },
+    { name = "pyopengl", marker = "extra == 'sample'" },
+]
+provides-extras = ["sample"]
 
 [[package]]
 name = "qpsolvers"

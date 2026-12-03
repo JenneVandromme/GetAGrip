@@ -2,6 +2,7 @@
 
     cam = open_camera("0")            # webcam / MacBook camera (OpenCV)
     cam = open_camera("realsense")    # Intel RealSense colour stream (needs pyrealsense2)
+    cam = open_camera("zed")          # ZED on this laptop's USB (ZED SDK + NVIDIA GPU, docs/ZED.md)
     cam = open_camera("zed:<host>")   # ZED 2i served by zed_node/ on the Jetson (RGB + depth)
     cam = open_camera("sim", env=env) # rendered MuJoCo "overhead" camera
 
@@ -98,7 +99,7 @@ class RealSenseCamera(Camera):
 
 
 class ZedCamera(Camera):
-    """ZED 2i on a Jetson running ``zed_node/`` (the SDK needs an NVIDIA GPU, so it never runs on the laptop).
+    """ZED 2i on a Jetson running ``zed_node/`` (for a ZED on this laptop's USB use LocalZedCamera).
 
     Same surface as RealSenseCamera: ``read()`` (BGR), ``read_depth()`` (metres, NaN = invalid), ``K``.
     """
@@ -127,6 +128,55 @@ class ZedCamera(Camera):
         return self._last_depth
 
 
+class LocalZedCamera(Camera):
+    """ZED plugged into this laptop over USB (needs an NVIDIA GPU + the ZED SDK + ``uv sync --extra zed``).
+
+    Same surface as ZedCamera: ``read()`` (left image, BGR), ``read_depth()`` (metres, NaN = invalid), ``K``.
+    """
+
+    def __init__(self, resolution: str = "HD720", depth_mode: str = "NEURAL", fps: int = 30):
+        try:
+            import pyzed.sl as sl
+        except ImportError as e:
+            raise ImportError("Local ZED needs the ZED SDK and pyzed: uv sync --extra zed (see docs/ZED.md)") from e
+        self.sl = sl
+        self.zed = sl.Camera()
+        p = sl.InitParameters(
+            camera_resolution=getattr(sl.RESOLUTION, resolution),
+            depth_mode=getattr(sl.DEPTH_MODE, depth_mode),
+            coordinate_units=sl.UNIT.METER,
+            camera_fps=fps,
+        )
+        err = self.zed.open(p)
+        if err != sl.ERROR_CODE.SUCCESS:
+            raise RuntimeError(f"ZED open failed: {err} (USB 3 cable? `ZED_Diagnostic`?)")
+        c = self.zed.get_camera_information().camera_configuration.calibration_parameters.left_cam
+        self.K = np.array([[c.fx, 0, c.cx], [0, c.fy, c.cy], [0, 0, 1]])
+        self._img, self._depth, self._last_depth = sl.Mat(), sl.Mat(), None
+        self.read()
+
+    def read(self) -> np.ndarray:
+        sl = self.sl
+        for _ in range(50):
+            if self.zed.grab() == sl.ERROR_CODE.SUCCESS:
+                break
+        else:
+            raise RuntimeError("ZED grab failed")
+        self.zed.retrieve_image(self._img, sl.VIEW.LEFT)
+        self.zed.retrieve_measure(self._depth, sl.MEASURE.DEPTH)
+        d = self._depth.get_data().astype(np.float32)
+        d[~np.isfinite(d)] = np.nan
+        self._last_depth = d
+        return self._img.get_data()[:, :, :3].copy()
+
+    def read_depth(self) -> np.ndarray | None:
+        """Depth image [m] aligned to the last colour frame."""
+        return self._last_depth
+
+    def close(self) -> None:
+        self.zed.close()
+
+
 class SimCamera(Camera):
     def __init__(self, env, camera: str = "overhead", width: int = 1280, height: int = 960):
         self.env, self.camera, self.width, self.height = env, camera, width, height
@@ -143,6 +193,8 @@ def open_camera(spec: str = "0", env=None, **kw) -> Camera:
         return SimCamera(env, **kw)
     if spec == "realsense":
         return RealSenseCamera(**kw)
+    if spec == "zed":
+        return LocalZedCamera(**kw)
     if spec.startswith("zed:"):
         host, _, port = spec[4:].partition(":")
         return ZedCamera(host, int(port or 8554), **kw)
