@@ -52,12 +52,13 @@ class Redo(Exception):
 
 def ask(question: str) -> bool:
     """True = do it, False = skip; anything else stops the test."""
-    a = input(f"{question}\nType 'yes' to do it, 'skip' to skip, anything else stops: ").strip().lower()
-    if a == "yes":
+    a = input(f"{question}\nType 'yes' (y) to do it, 'skip' (s) to skip, anything else stops: ").strip().lower()
+    if a in ("yes", "y"):
         return True
-    if a == "skip":
+    if a in ("skip", "s"):
         print("skipped")
         return False
+    print(f"Got {a!r}: stopping (nothing more will move).")
     raise Stop
 
 
