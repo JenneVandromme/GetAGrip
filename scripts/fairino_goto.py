@@ -42,9 +42,10 @@ def _load_objects(args, arm: FairinoArm) -> list[SeenObject]:
         with ObjectLocator(args.camera, calib=args.calib, seg=args.seg) as locator:
             objs = locator.get_objects()
     elif args.x is not None and args.y is not None:
-        z_top = args.z if args.z is not None else args.table_z + 0.05
+        table_z = 0.0 if args.table_z is None else args.table_z
+        z_top = args.z if args.z is not None else table_z + 0.05
         yaw = None if args.yaw is None else float(np.radians(args.yaw))
-        objs = [target_from_xyz(args.x, args.y, z_top, yaw_rad=yaw, table_z=args.table_z, label=args.label or "object")]
+        objs = [target_from_xyz(args.x, args.y, z_top, yaw_rad=yaw, table_z=table_z, label=args.label or "object")]
         return objs
     else:
         raise SystemExit("Provide one of: --objects-json <path>, --camera <spec>, or --x X --y Y")
@@ -77,7 +78,8 @@ def main() -> None:
     mot.add_argument("--place-y", type=float, default=None, help="optional place target y [m]")
     mot.add_argument("--approach-height", type=float, default=0.10, help="approach height above grasp [m] (default 0.10)")
     mot.add_argument("--lift-height", type=float, default=0.10, help="lift height above grasp [m] (default 0.10)")
-    mot.add_argument("--table-z", type=float, default=0.0, help="table height in base frame [m] (vision overrides)")
+    mot.add_argument("--table-z", type=float, default=None,
+                     help="table height in base frame [m] (default: from vision, or 0.0 for --x/--y)")
     mot.add_argument("--table-clearance", type=float, default=0.005, help="min TCP height above table [m] (default 0.005)")
     mot.add_argument("--tool-yaw-deg", type=float, default=0.0, help="extra TCP Z rotation for gripper mount [deg]")
     mot.add_argument("--speed", type=int, default=10, help="global speed override %% (default 10, 1..100)")
@@ -95,7 +97,9 @@ def main() -> None:
         p.error("--place-x and --place-y must be given together")
     place_xy = None if args.place_x is None else (args.place_x, args.place_y)
 
-    limits = FairinoSafetyLimits(z_min=args.table_z + args.table_clearance)
+    limits = FairinoSafetyLimits(
+        z_min=(-0.25 if args.table_z is None else args.table_z + args.table_clearance)
+    )
     params = MoveParams(
         approach_height=args.approach_height,
         lift_height=args.lift_height,
@@ -119,9 +123,10 @@ def main() -> None:
         )
         objs = _load_objects(args, arm)
 
-        # Tighten z_min from vision table_z when present so we never dip into the table.
+        # Tighten z_min from vision table_z (which can be negative, e.g. -0.070 m) so we never dip into the table.
         min_table_z = min(o.table_z for o in objs)
-        arm.limits.z_min = max(arm.limits.z_min, min_table_z + args.table_clearance)
+        table_floor = min_table_z if args.table_z is None else max(args.table_z, min_table_z)
+        arm.limits.z_min = table_floor + args.table_clearance
 
         gripper = None
         if args.gripper and not args.dry_run:

@@ -30,6 +30,12 @@ def test_compute_grasp_pose_conventions():
     # 30 deg object yaw + Rx(pi) + Rz_tcp(90 deg) -> TCP X rotated -90 deg in object frame -> 30 - 90 = -60 deg
     assert np.allclose(T_nap[:2, 0], [np.cos(np.radians(-60)), np.sin(np.radians(-60))], atol=1e-6)
 
+    # Venue table sits below robot base z=0 (e.g. -0.070 m in poses/touch2.json)
+    neg_table = target_from_xyz(0.10, -0.45, -0.068, yaw_rad=0.0, table_z=-0.070, label="onderleggertje")
+    T_neg = compute_grasp_pose(neg_table, MoveParams(table_clearance=0.005))
+    assert T_neg[2, 3] == pytest.approx(-0.065)
+    FairinoSafetyLimits().check_pos(T_neg[:3, 3])
+
 
 def test_dry_run_and_safety_box():
     cup = target_from_xyz(0.35, 0.10, 0.11, table_z=0.0, label="coffee_cup")

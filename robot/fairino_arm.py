@@ -34,7 +34,7 @@ class FairinoSafetyLimits:
 
     x: tuple[float, float] = (-0.70, 0.70)
     y: tuple[float, float] = (-0.70, 0.70)
-    z_min: float = 0.005
+    z_min: float = -0.25  # venue table can sit below robot base z=0 (e.g. -0.07 m); tasks tighten via table_z
     z_max: float = 0.90
     joint_margin_deg: float = 2.0
 
