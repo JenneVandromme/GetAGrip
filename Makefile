@@ -21,9 +21,6 @@ eval:             ## batch sim evaluation, all objects
 cad:              ## export all fingertips to cad/out/
 	uv run python scripts/export_cad.py
 
-sheet:
-	uv run python scripts/make_marker_sheet.py
-
 vision:           ## sim vision -> grasp demo
 	uv run python scripts/vision_demo.py --execute
 

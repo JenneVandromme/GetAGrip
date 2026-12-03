@@ -39,3 +39,5 @@ saturation-based `ColorDetector` cannot see them. ZED gives RGB + depth + K via 
 ## Log
 - 2026-12-03 11:44: implemented; synthetic HD720 test (`tests/test_locate.py`): all four labelled
   correctly, xy error 3-7 mm, cup height 115 vs 110 mm; 0.1 s/frame on laptop CPU; full suite 47 passed.
+- 2026-12-03 14:05: calibration target: the A4 sheet is replaced by the ChArUco board, see
+  `2026-12-03-1405-vision-charuco-board-and-recording.md`.

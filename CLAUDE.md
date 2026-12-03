@@ -47,7 +47,8 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
   in vision) -> airo `move_to_tcp_pose`; or `obj.to_pick_target()` for `tasks/pick_place.py`.
 - Other processes: `scripts/locate_objects.py` writes the same data to `logs/objects.json`
   (`vision.api.load_json`, schema 1). Take the picture with the arm parked out of view.
-- Needs a camera calibration (`scripts/calibrate_camera.py --camera zed:<host> --sheet-origin X Y`);
+- Needs a camera calibration with the ChArUco board (`scripts/calibrate_camera.py --camera zed`, see its
+  `--help`); raw ZED recordings for offline work: `scripts/record_zed.py` -> `--camera "replay:data/..."`;
   ADRs `docs/adr/*-vision-*.md`.
 
 ## Working with the hardware

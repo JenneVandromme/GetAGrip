@@ -1,17 +1,17 @@
-"""Camera pixels -> table coordinates (robot base frame) with ArUco markers.
+"""Camera pixels -> table coordinates (robot base frame) with the team's ChArUco board.
 
-We assume a flat table and compute a HOMOGRAPHY from image pixels to table
-(x, y) in metres. Works for any fixed camera (overhead or tilted), with no
-intrinsics needed.
+Board: calib.io "5x7", checker 40 mm, marker 30 mm, ArUco DICT_4X4 (printed 200 x 280 mm).
+Board ("page") frame, reading it with the calib.io text on the LEFT: origin = board centre, +X = right
+(short side), +Y = up the page (long side), z up. Corner ids 0..23 start top-right and run down the
+right-hand column (see the ids in vision/calib/table_check.png).
 
-Procedure (real robot), see README "Vision calibration":
-  1. Print the sheet: ``scripts/make_marker_sheet.py`` (check the 100 mm bar!).
-  2. Tape it flat on the table, top edge AWAY from the robot.
-  3. Tell us where the sheet is, in the robot base frame, one of two ways:
-     a. measure the sheet origin (centre cross) and yaw: ``--sheet-origin X Y --sheet-yaw -90``
-     b. touch-off: hand-guide the TCP onto each marker centre, ``--touch`` records them.
-  4. ``scripts/calibrate_camera.py`` -> ``vision/calib/table.json``.
-  5. Don't move the camera afterwards (or re-run step 4, takes seconds).
+  scripts/calibrate_camera.py --camera zed                        robot frame := board frame (no robot)
+  scripts/calibrate_camera.py --camera zed --board-origin X Y --board-yaw -90
+  scripts/calibrate_camera.py --camera zed --corner 0 X Y --corner 23 X Y   (TCP touched on 2+ corners)
+
+The result (homography + full camera pose T_base_cam from solvePnP) goes to vision/calib/table.json.
+Don't move the camera afterwards (or re-run: takes seconds). The marker functions further down are the
+older single-marker path, still used by the MuJoCo sim.
 """
 
 from __future__ import annotations
@@ -161,6 +161,112 @@ def camera_pose_from_markers(bgr: np.ndarray, refs: dict[int, MarkerRef], K, tab
     T_cam_base[:3, :3] = cv2.Rodrigues(rvec)[0]
     T_cam_base[:3, 3] = tvec.ravel()
     return np.linalg.inv(T_cam_base), rms
+
+
+# --------------------------------------------------------------------------- ChArUco board
+# OpenCV sees the calib.io "5x7" board as 7 squares wide x 5 high, its origin at the page's top-right corner,
+# its x running down the page and y running left (checked on a photo of the real board: all 24 corners).
+BOARD_SQUARES, BOARD_SQUARE_M, BOARD_MARKER_M = (7, 5), 0.040, 0.030
+BOARD_PAGE_SIZE = (0.20, 0.28)  # page frame X (short side) x Y (long side) [m]
+
+
+def charuco_board():
+    return cv2.aruco.CharucoBoard(BOARD_SQUARES, BOARD_SQUARE_M, BOARD_MARKER_M, dictionary())
+
+
+def board_corners_page() -> np.ndarray:
+    """(24, 2) interior corners by id, in the page frame (origin centre, +X right, +Y up) [m]."""
+    obj = charuco_board().getChessboardCorners()
+    w, h = BOARD_PAGE_SIZE
+    return np.stack([w / 2 - obj[:, 1], h / 2 - obj[:, 0]], axis=1)
+
+
+def board_to_robot(origin_xy=(0.0, 0.0), yaw: float = 0.0) -> np.ndarray:
+    """(24, 2) corner positions in the robot frame for a board at ``origin_xy`` with its +X at angle ``yaw``."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.asarray(origin_xy, float) + board_corners_page() @ np.array([[c, s], [-s, c]])
+
+
+def fit_board_pose(touched: dict[int, tuple[float, float]]) -> tuple[np.ndarray, float, float]:
+    """Corner ids touched with the TCP -> (origin_xy, yaw, rms [m]) by a 2D rigid fit (>= 2 corners)."""
+    if len(touched) < 2:
+        raise ValueError("Need >= 2 touched corners")
+    P = board_corners_page()[list(touched)]
+    Q = np.array(list(touched.values()), float)
+    pc, qc = P.mean(0), Q.mean(0)
+    Hm = (P - pc).T @ (Q - qc)
+    yaw = float(np.arctan2(Hm[0, 1] - Hm[1, 0], Hm[0, 0] + Hm[1, 1]))
+    c, s = np.cos(yaw), np.sin(yaw)
+    R = np.array([[c, -s], [s, c]])
+    origin = qc - R @ pc
+    rms = float(np.sqrt(np.mean(np.sum((P @ R.T + origin - Q) ** 2, axis=1))))
+    return origin, yaw, rms
+
+
+def detect_board(bgr: np.ndarray) -> dict[int, np.ndarray]:
+    """{corner id: subpixel (u, v)} of the ChArUco interior corners found in the image."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    cc, ids, _, _ = cv2.aruco.CharucoDetector(charuco_board()).detectBoard(gray)
+    if ids is None:
+        return {}
+    return {int(i): c for i, c in zip(ids.ravel(), cc.reshape(-1, 2).astype(np.float64))}
+
+
+def pose_from_points(px, xyz, K) -> tuple[np.ndarray, float]:
+    """solvePnP (planar, IPPE + LM) -> (T_base_cam 4x4, reprojection RMS [px]). Rectified image assumed (ZED)."""
+    obj, img, K = np.asarray(xyz, np.float64), np.asarray(px, np.float64), np.asarray(K, np.float64)
+    ok, rvec, tvec = cv2.solvePnP(obj, img, K, None, flags=cv2.SOLVEPNP_IPPE)
+    if not ok:
+        raise RuntimeError("solvePnP failed")
+    rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, None, rvec, tvec)
+    proj, _ = cv2.projectPoints(obj, rvec, tvec, K, None)
+    rms = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - img) ** 2, axis=1))))
+    T_cam_base = np.eye(4)
+    T_cam_base[:3, :3] = cv2.Rodrigues(rvec)[0]
+    T_cam_base[:3, 3] = tvec.ravel()
+    return np.linalg.inv(T_cam_base), rms
+
+
+def calibrate_board(bgr: np.ndarray, K=None, origin_xy=(0.0, 0.0), yaw: float = 0.0, table_z: float = 0.0,
+                    min_corners: int = 6, found: dict | None = None) -> tuple[TableCalibration, dict]:
+    """Board image -> TableCalibration (homography, + T_base_cam when K is given) and a report dict.
+    ``found``: pre-detected {id: (u, v)} (e.g. averaged over frames); default = detect in ``bgr``."""
+    found = detect_board(bgr) if found is None else found
+    if len(found) < min_corners:
+        raise RuntimeError(f"Found {len(found)} board corners (need >= {min_corners}). Whole board visible, flat, "
+                           "not glare-washed? Markers seen: " + str(sorted(detect_markers(bgr))))
+    ids = sorted(found)
+    px = np.array([found[i] for i in ids])
+    tb = board_to_robot(origin_xy, yaw)[ids]
+    H, _ = cv2.findHomography(px, tb, 0)
+    pred = cv2.perspectiveTransform(px.reshape(-1, 1, 2), H).reshape(-1, 2)
+    rms_mm = float(np.sqrt(np.mean(np.sum((pred - tb) ** 2, axis=1)))) * 1000
+    h, w = bgr.shape[:2]
+    cal = TableCalibration(H=H.tolist(), image_size=(w, h), rms_error_mm=round(rms_mm, 2), n_points=len(ids),
+                           table_z=table_z)
+    report = {"corners": ids, "rms_mm": rms_mm, "robot_xy": board_to_robot(origin_xy, yaw), "table_z": table_z}
+    if K is not None:
+        T, rms_px = pose_from_points(px, np.c_[tb, np.full(len(tb), table_z)], K)
+        cal.T_base_cam = T.tolist()
+        report.update(T_base_cam=T, rms_px=rms_px)
+    return cal, report
+
+
+def draw_board(bgr: np.ndarray, report: dict | None = None, K=None) -> np.ndarray:
+    """Detected corners (green dots + ids); with ``report`` (from calibrate_board) and K: all 24 corners
+    re-projected through the solved camera pose (magenta crosses). They should sit on the green dots."""
+    out = bgr.copy()
+    for i, (u, v) in detect_board(bgr).items():
+        cv2.circle(out, (int(u), int(v)), 4, (0, 255, 0), -1)
+        cv2.putText(out, str(i), (int(u) + 5, int(v) - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+    if report is not None and K is not None and "T_base_cam" in report:
+        xyz = np.c_[report["robot_xy"], np.full(len(report["robot_xy"]), report["table_z"])]
+        T_cb = np.linalg.inv(report["T_base_cam"])
+        pc = xyz @ T_cb[:3, :3].T + T_cb[:3, 3]
+        uv = pc @ np.asarray(K, float).T
+        for u, v in uv[:, :2] / uv[:, 2:]:
+            cv2.drawMarker(out, (int(round(u)), int(round(v))), (255, 0, 255), cv2.MARKER_CROSS, 14, 2)
+    return out
 
 
 def draw_markers(bgr: np.ndarray) -> np.ndarray:
