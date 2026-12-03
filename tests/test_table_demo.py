@@ -160,17 +160,17 @@ def test_full_demo_set_tap_and_cleanup_order(monkeypatch):
     assert CLEANUP_ORDER == ("coffee_cup", "paper_napkin", "paper_plate", "onderleggertje")
 
     # Verify exact sequence of grab/drop labels:
-    # 1. Set table: onderleggertje, paper_plate (stacked), paper_napkin, coffee_cup (placeholder grab only)
+    # 1. Set table: onderleggertje, paper_plate (stacked), paper_napkin, coffee_cup (horizontal grasp)
     # 2. Tap move: paper_napkin grabbed from set pose, dropped at (0.15, -0.30)
-    # 3. Cleanup (reverse order): coffee_cup (placeholder), paper_napkin (from tapped pose back to start!),
+    # 3. Cleanup (reverse order): coffee_cup, paper_napkin (from tapped pose back to start!),
     #    paper_plate (from stacked pose back to start), onderleggertje (back to start)
     expected_sequence = [
         ("grab", "onderleggertje"), ("drop", "onderleggertje"),
         ("grab", "paper_plate"),    ("drop", "paper_plate"),
         ("grab", "paper_napkin"),   ("drop", "paper_napkin"),
-        ("grab", "coffee_cup"),     # placeholder skipped -> no drop
+        ("grab", "coffee_cup"),     ("drop", "coffee_cup"),
         ("grab", "paper_napkin"),   ("drop", "paper_napkin"),  # interactive triple-tap move
-        ("grab", "coffee_cup"),     # cleanup placeholder skipped -> no drop
+        ("grab", "coffee_cup"),     ("drop", "coffee_cup"),
         ("grab", "paper_napkin"),   ("drop", "paper_napkin"),
         ("grab", "paper_plate"),    ("drop", "paper_plate"),
         ("grab", "onderleggertje"), ("drop", "onderleggertje"),
@@ -179,13 +179,13 @@ def test_full_demo_set_tap_and_cleanup_order(monkeypatch):
 
     # Verify paper_plate was placed with stack_z_m > 0 on set and picked with stack_z_m > 0 on cleanup
     assert actions[3][4] > 0.0   # drop paper_plate onto onderleggertje
-    assert actions[12][4] > 0.0  # grab paper_plate off onderleggertje during cleanup
+    assert actions[14][4] > 0.0  # grab paper_plate off onderleggertje during cleanup
 
     # Verify cleanup grabbed paper_napkin from its TAPPED position (0.15, -0.30) and returned it to start (0.30, -0.35) with original yaw=0.25!
-    assert actions[10][2] == (0.15, -0.30)
-    assert actions[11][2] == (0.30, -0.35)
-    assert np.isclose(actions[11][3], 0.25)
+    assert actions[12][2] == (0.15, -0.30)
+    assert actions[13][2] == (0.30, -0.35)
+    assert np.isclose(actions[13][3], 0.25)
 
-    # Every supported object ended back at its exact saved start pose
-    for lbl in ("onderleggertje", "paper_plate", "paper_napkin"):
+    # Every object (including coffee_cup!) ended back at its exact saved start pose
+    for lbl in ("onderleggertje", "paper_plate", "paper_napkin", "coffee_cup"):
         assert final_poses[lbl] == start_poses[lbl]

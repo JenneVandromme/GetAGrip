@@ -36,12 +36,13 @@ import numpy as np
 
 from tasks.hard_code_per_object import (
     CLOSING_AXES,
+    CupGraspPlan,
     ScrapeGraspConfig,
     canonical_label,
+    execute_grasp,
     execute_place_object,
-    execute_scrape_grasp,
+    plan_object_grasp,
     plan_place_object,
-    plan_scrape_grasp,
     print_place_plan,
     print_plan,
 )
@@ -71,7 +72,7 @@ TABLE_SETTING_TARGETS: dict[str, ObjectPose] = {
     "onderleggertje": ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_plate":    ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_napkin":   ObjectPose(x=-0.18, y=-0.50, yaw=float(np.radians(90.0))),  # long side along Y
-    "coffee_cup":     ObjectPose(x=0.22, y=-0.36),                                # placeholder (not yet implemented)
+    "coffee_cup":     ObjectPose(x=0.22, y=-0.36),                                # horizontal side grasp
 }
 
 # Exact order for setting the table; cleanup runs in the reverse order.
@@ -181,14 +182,14 @@ def grab_object(
     close_fn: Callable | None = None,
     dry_run: bool = False,
 ):
-    """Grab one object from ``from_pose`` and lift it up. Returns the ``ScrapeGraspPlan`` (or None for cup placeholder)."""
+    """Grab one object from ``from_pose`` and lift it up (flat scrape or horizontal cup grasp)."""
     canon = canonical_label(label)
-    if canon == "coffee_cup":
-        print(f"  [Placeholder] Grabbing '{canon}' (parallel-to-surface grasp) is not implemented yet — skipping.")
+    if canon == "lid":
+        print(f"  [Placeholder] Grabbing '{canon}' is not implemented yet — skipping.")
         return None
 
     arm_xy = None if dry_run else np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
-    grasp_plan = plan_scrape_grasp(
+    grasp_plan = plan_object_grasp(
         canon,
         from_pose.xy,
         table_z,
@@ -202,7 +203,7 @@ def grab_object(
         print_plan(grasp_plan, cfg)
         return grasp_plan
 
-    execute_scrape_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn)
+    execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn)
     return grasp_plan
 
 
@@ -221,12 +222,13 @@ def drop_held_object(
     if grasp_plan is None:
         return None
 
+    held_dir = grasp_plan.approach_dir if isinstance(grasp_plan, CupGraspPlan) else grasp_plan.closing_dir
     place_plan = plan_place_object(
         grasp_plan.label,
         to_pose.xy,
         table_z,
         target_yaw=to_pose.yaw,
-        current_closing_dir=grasp_plan.closing_dir,
+        current_closing_dir=held_dir,
         stack_z_m=stack_z_m,
         cfg=cfg,
     )

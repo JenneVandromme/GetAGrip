@@ -61,3 +61,9 @@ Measured object dimensions (cm):
   `place_tcp_xy = target_center_xy - (half_extent - inset) * closing_dir` and 5 mm release clearance
   above closed tip height; built high-level demo in `tasks/table_demo.py` (set table -> interactive
   triple-tap move -> reverse-order cleanup, gesture & cup placeholders); 24 tests passing.
+- 2026-12-03 21:29: implemented horizontal-wrist side grasp & place for `coffee_cup`
+  (`tcp_pose_horizontal`, `finger_pct_for_width`, `plan_cup_grasp`, `execute_cup_grasp`,
+  `plan_place_cup`, `execute_place_cup`): approaches 10 cm above `table_z`, moves linearly 5 cm
+  past cup center, squeezes to `CUP_DIAMETER_BOTTOM_M` (4.7 cm -> 50.0 %), keeps wrist strictly
+  horizontal via `MoveL` throughout lift/transit/drop/retreat; enabled in `tasks/table_demo.py`
+  (`lid` remains `NotImplementedError`); 29 tests passing.
