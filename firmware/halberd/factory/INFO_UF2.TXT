@@ -1,0 +1,5 @@
+UF2 Bootloader 423ff16-dirty lib/nrfx (v2.0.0) lib/tinyusb (0.12.0-145-g9775e7691) lib/uf2 (remotes/origin/configupdate-130-gb19ac9a)
+Model: Halberd
+Board-ID: nRF52840-halberd
+Date: Dec  1 2026
+SoftDevice: S140 6.1.1
