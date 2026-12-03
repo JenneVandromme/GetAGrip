@@ -1,0 +1,34 @@
+# Mirrored close with one fingertip fixed in the world, gripper kept perpendicular
+
+Status: Accepted
+Area: gripper
+Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
+
+## Context
+- Supersedes `2026-12-03-1309-gripper-finger-compensation.md` (one finger held closed, arm only lifts).
+  Team wants: no tilt ever, and one fingertip at exactly the same world point throughout.
+- Parallelogram geometry as in that ADR: tip `out = L(cos phi_c - cos phi)`, `down = L(sin phi - sin phi_c)`,
+  L = 30 mm, phi 154.2 -> 65.4 deg.
+
+## Decision
+- Both fingers move mirrored (same %, same speed), so both tips are always at the same height. The arm
+  translates by minus the fixed (right) tip's motion: that tip stays put, the left tip scrapes along the
+  table at the same height and meets it when closed. Orientation never changes; the touch pose is snapped
+  exactly perpendicular to the table (yaw kept), refused if taught > 5 deg off.
+- Full close 0 -> 100 %: arm 39.5 mm sideways toward the right finger's side, up to +16.9 mm (t ~72 %),
+  ends +14.2 mm.
+- `tasks/finger_compensation.py` (`FingerCompensation(T_start, start, end, speed, fixed)`, `perpendicular`),
+  `scripts/fairino_finger_close.py` (Jenne's checks/prompt/pose files; IK + soft limits checked for every
+  pose of the plan; ServoCart stream; CSV log). Teach `poses/touch.json` with BOTH fingers OPEN.
+- Dropped: tilting to keep both tips down (team: stay perpendicular); one finger held closed (left tip
+  can't stay on the table without tilt).
+
+## Consequences / open questions
+- `--closing-axis` (TCP axis from left to right finger, default y) sets the sideways direction and is
+  unverified: a wrong sign drags the fixed tip 79 mm. First real run: `--run --hover 20`, watch the right tip.
+- Still unverified on hardware: geometry (~14 mm open/closed height difference), ServoCart arg order (from airo),
+  BLE start delay (30 ms guess: tune `--finger-delay` from the CSV log).
+
+## Log
+- 2026-12-03: planner tests pass (fixed tip constant to 1e-12, moving tip at table height); full script run
+  against a fake arm + fake gripper: 292 setpoints at 8.0 ms, right tip spread 0.000 mm, TCP y 39.5 / z 16.9 mm.

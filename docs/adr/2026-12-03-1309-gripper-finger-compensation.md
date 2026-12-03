@@ -1,6 +1,6 @@
 # Arm compensates the parallelogram finger dip (one finger closes, other held closed)
 
-Status: Accepted
+Status: Superseded by 2026-12-03-1329-gripper-mirrored-close-fixed-tip.md
 Area: gripper
 Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
 

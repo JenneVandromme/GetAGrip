@@ -1,4 +1,4 @@
-"""Move the arm so the parallelogram gripper's fingertips don't push into the table while a finger moves.
+"""Close both parallelogram fingers mirrored while the arm keeps ONE fingertip fixed in the world.
 
 Gripper: official Dwengo / Grip-IT parallelogram gripper. Each finger hangs from a parallelogram whose
 top link (length L) turns from phi_open (154.2 deg) to phi_closed (65.4 deg), angle measured from the
@@ -8,28 +8,26 @@ closing direction (values from Dwengo's ``parallel_gripper_servo`` example; toge
     out(phi)  = L (cos phi_closed - cos phi)   tip's distance outward from its closed position (= half the opening)
     down(phi) = L (sin phi - sin phi_closed)   how much further the tip reaches (toward the table) than when closed
 
-For one finger closing from open to closed while the other is held closed:
-starts 14.2 mm *above* the closed tip, dips 2.7 mm *below* it at phi = 90 deg (link vertical),
-ends level. Without compensation that 2.7 mm goes into the table (or into the arm).
-
-Inverse kinematics here: given the two finger positions (0 = open, 100 = closed, linear in time
-like the firmware ramps them, linear in phi), compute the TCP pose that keeps the *lowest*
-fingertip at the height it had at t = 0 (normally: the closed finger resting on the table).
-The arm only translates along the table normal; orientation and x/y stay as at t = 0.
+Both fingers move mirrored (same %), so both tips are always at the same height. The arm translates
+by minus the fixed tip's motion: that tip stays at exactly the same world point, and the other tip
+then scrapes along the table at that same height. The arm never rotates: it keeps the orientation of
+T_start (the script makes that exactly perpendicular to the table). Full close (0 -> 100 %): the arm
+moves 39.5 mm sideways toward the fixed finger's side, rises ~17 mm (open tips are 14.2 mm higher than
+closed, mid-travel tips 2.7 mm lower), comes back down and ends 14.2 mm above where it started.
 
     from tasks.finger_compensation import FingerCompensation
 
-    comp = FingerCompensation(T_start, left=(0, 100), right=(100, 100), speed=50)  # left closes in 2 s
-    comp.duration            # s
-    comp.pose_at(0.7)        # 4x4 TCP pose in the base frame (metres) for t = 0.7 s after the finger starts
-    comp.waypoints(dt=0.02)  # [Waypoint(t, left, right, lift, tcp_pose), ...] for an executor to stream
+    comp = FingerCompensation(T_start, start=0, end=100, speed=50, fixed="right")  # 2 s close
+    comp.pose_at(0.7)        # 4x4 TCP pose, base frame, metres, 0.7 s after the fingers start
+    comp.waypoints(dt=0.02)  # [Waypoint(t, pct, offset, tcp_pose), ...] for an executor to stream
 
-T_start is the TCP pose (e.g. airo ``get_tcp_pose()``) at the moment the fingers start moving.
-Start the finger move (``HalberdFingers.set_left(100, wait=False)`` at the same speed) and the arm
-stream at the same moment. This module never moves anything.
+T_start: TCP pose when the fingers are at `start` % and the fixed tip touches the table.
+closing_axis: TCP-frame unit vector pointing from the left finger to the right finger. It sets the
+direction of the sideways move, so verify it on the robot (a wrong sign drags the fixed tip 79 mm).
+This module never moves anything; see scripts/fairino_finger_close.py.
 
 Check the geometry on the real gripper before trusting the numbers: with the gripper pointing down,
-an open finger's tip should be ~14 mm higher than a closed one's, and ~2.7 mm lower at mid-travel
+open tips should be ~14 mm higher than closed ones and ~2.7 mm lower at mid-travel
 (``python -m tasks.finger_compensation`` prints the profile). If not, adjust ``ParallelogramFinger``.
 """
 
@@ -68,93 +66,99 @@ def finger_pct(start: float, end: float, speed: float, t) -> np.ndarray:
     return start + np.sign(end - start) * step
 
 
+def _unit(v) -> np.ndarray:
+    v = np.asarray(v, float)
+    return v / np.linalg.norm(v)
+
+
 @dataclass
 class Waypoint:
     t: float  # s since the finger move started
-    left: float  # %
-    right: float  # %
-    lift: float  # m, arm offset along the table normal (+ = away from the table)
-    tcp_pose: np.ndarray  # 4x4, robot base frame, metres
+    pct: float  # both fingers, %
+    offset: np.ndarray  # (3,) m, TCP translation from T_start, base frame
+    tcp_pose: np.ndarray  # 4x4, base frame, metres
 
 
 @dataclass
 class FingerCompensation:
-    """TCP poses that keep the lowest fingertip at its start height while the fingers move.
-
-    left / right: (start %, end %) per finger. speed: finger speed in %/s (``HalberdFingers.set_speed``).
-    closing_axis: unit vector in the TCP frame pointing from the left finger to the right finger.
-    approach_axis: unit vector in the TCP frame pointing from the flange toward the fingertips.
-    table_normal: table "up" in the base frame. Both TCP axes only matter if the gripper is tilted;
-    pointing straight down, the lift is the same whatever they are.
-    """
+    """TCP poses (pure translations of T_start) that keep the `fixed` fingertip at one world point."""
 
     T_start: np.ndarray
-    left: tuple[float, float] = (0.0, 100.0)
-    right: tuple[float, float] = (100.0, 100.0)
-    speed: float = 100.0
+    start: float = 0.0  # % of both fingers at t = 0
+    end: float = 100.0  # % of both fingers at the end
+    speed: float = 50.0  # %/s (HalberdFingers.set_speed)
+    fixed: str = "right"  # which fingertip stays in place
     finger: ParallelogramFinger = field(default_factory=ParallelogramFinger)
-    closing_axis: tuple[float, float, float] = (0.0, 1.0, 0.0)
-    approach_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
-    table_normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    closing_axis: tuple[float, float, float] = (0.0, 1.0, 0.0)  # TCP frame, left finger -> right finger
+    approach_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)  # TCP frame, flange -> fingertips
 
     def __post_init__(self) -> None:
         self.T_start = np.asarray(self.T_start, float)
-        for a, b in (self.left, self.right):
-            if not (0 <= a <= 100 and 0 <= b <= 100):
-                raise ValueError("finger positions must be 0..100 %")
+        if not (0 <= self.start <= 100 and 0 <= self.end <= 100):
+            raise ValueError("finger positions must be 0..100 %")
         if self.speed <= 0:
             raise ValueError("speed must be > 0 %/s")
-        unit = lambda v: np.asarray(v, float) / np.linalg.norm(v)  # noqa: E731
+        if self.fixed not in ("left", "right"):
+            raise ValueError("fixed must be 'left' or 'right'")
         R = self.T_start[:3, :3]
-        self._n = unit(self.table_normal)
-        # Per finger, how much one metre of `out` / `down` lowers the tip in the world (along -normal).
-        c, a = R @ unit(self.closing_axis), R @ unit(self.approach_axis)
-        self._drop_out = {"left": float(c @ self._n), "right": float(-c @ self._n)}  # left moves out along -c
-        self._drop_down = float(-a @ self._n)
-        self._lowest0 = self._lowest_drop(0.0)
+        side = 1.0 if self.fixed == "right" else -1.0  # the right tip moves out along +closing_axis
+        self._out_dir = side * (R @ _unit(self.closing_axis))  # base frame
+        self._down_dir = R @ _unit(self.approach_axis)
+        self._p0 = self._fixed_tip(self.start)
 
     @property
     def duration(self) -> float:
-        return max(abs(b - a) for a, b in (self.left, self.right)) / self.speed
+        return abs(self.end - self.start) / self.speed
 
-    def fingers_at(self, t) -> tuple[np.ndarray, np.ndarray]:
-        return finger_pct(*self.left, self.speed, t), finger_pct(*self.right, self.speed, t)
+    @property
+    def sideways_dir(self) -> np.ndarray:
+        """Base-frame direction the arm moves sideways while closing (toward the fixed finger's side)."""
+        return self._out_dir.copy()
 
-    def _lowest_drop(self, t) -> np.ndarray:
-        drops = []
-        for name, pct in zip(("left", "right"), self.fingers_at(t)):
-            out, down = self.finger.tip(pct)
-            drops.append(out * self._drop_out[name] + down * self._drop_down)
-        return np.maximum(*drops)
+    def pct_at(self, t) -> np.ndarray:
+        return finger_pct(self.start, self.end, self.speed, t)
 
-    def lift_at(self, t) -> np.ndarray:
-        """Arm offset along the table normal (m) at time t (scalar or array)."""
-        return self._lowest_drop(t) - self._lowest0
+    def _fixed_tip(self, pct) -> np.ndarray:
+        """Fixed tip relative to its fully closed position, base frame; shape (..., 3)."""
+        out, down = self.finger.tip(pct)
+        return np.multiply.outer(out, self._out_dir) + np.multiply.outer(down, self._down_dir)
+
+    def offset_at(self, t) -> np.ndarray:
+        """TCP translation from T_start (base frame, m) that cancels the fixed tip's motion; shape (..., 3)."""
+        return self._p0 - self._fixed_tip(self.pct_at(t))
 
     def pose_at(self, t: float) -> np.ndarray:
         T = self.T_start.copy()
-        T[:3, 3] += float(self.lift_at(t)) * self._n
+        T[:3, 3] += self.offset_at(float(t))
         return T
 
     def waypoints(self, dt: float = 0.02) -> list[Waypoint]:
         """Samples every dt seconds from 0 to duration (both included)."""
         ts = np.append(np.arange(0.0, self.duration, dt), self.duration)
-        left, right = self.fingers_at(ts)
-        return [
-            Waypoint(float(t), float(l), float(r), float(self.lift_at(t)), self.pose_at(t))
-            for t, l, r in zip(ts, left, right)
-        ]
+        return [Waypoint(float(t), float(self.pct_at(t)), self.offset_at(t), self.pose_at(t)) for t in ts]
+
+
+def perpendicular(T: np.ndarray, table_normal=(0.0, 0.0, 1.0), approach_axis=(0.0, 0.0, 1.0)) -> np.ndarray:
+    """Same pose, rotated as little as possible so the approach axis points exactly into the table."""
+    T = np.asarray(T, float).copy()
+    a_now, a_want = T[:3, :3] @ _unit(approach_axis), -_unit(table_normal)
+    axis, c = np.cross(a_now, a_want), float(a_now @ a_want)
+    s = np.linalg.norm(axis)
+    if s > 1e-12:
+        k = axis / s
+        K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+        T[:3, :3] = (np.eye(3) + s * K + (1 - c) * K @ K) @ T[:3, :3]  # Rodrigues
+    return T
 
 
 if __name__ == "__main__":
-    # Profile for: left closes 0 -> 100 % at 50 %/s, right held closed, gripper pointing straight down.
+    # Profile for: both fingers 0 -> 100 % at 50 %/s, right tip fixed, gripper pointing straight down.
     T0 = np.eye(4)
-    T0[:3, :3] = np.diag([1.0, -1.0, -1.0])  # TCP z down
+    T0[:3, :3] = np.diag([1.0, -1.0, -1.0])  # TCP z down, TCP y = base -y
     T0[:3, 3] = [0.4, 0.0, 0.1]
-    comp = FingerCompensation(T0, left=(0, 100), right=(100, 100), speed=50)
-    out, down = comp.finger.tip(np.array([0.0, 100.0]))
-    print(f"open tip: {out[0] * 1e3:.1f} mm out, {-down[0] * 1e3:.1f} mm higher than closed")
-    print(f"{'t s':>5} {'left %':>7} {'phi deg':>8} {'lift mm':>8} {'tcp z mm':>9}")
+    comp = FingerCompensation(T0)
+    print(f"arm moves sideways along base {np.round(comp.sideways_dir, 2)}")
+    print(f"{'t s':>5} {'pct':>6} {'phi deg':>8} {'side mm':>8} {'up mm':>7}")
     for w in comp.waypoints(dt=0.1):
-        phi = np.degrees(comp.finger.phi(w.left))
-        print(f"{w.t:5.2f} {w.left:7.1f} {phi:8.1f} {w.lift * 1e3:8.2f} {w.tcp_pose[2, 3] * 1e3:9.2f}")
+        phi = np.degrees(comp.finger.phi(w.pct))
+        print(f"{w.t:5.2f} {w.pct:6.1f} {phi:8.1f} {w.offset @ comp.sideways_dir * 1e3:8.2f} {w.offset[2] * 1e3:7.2f}")
