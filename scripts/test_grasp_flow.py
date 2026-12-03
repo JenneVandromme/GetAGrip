@@ -11,6 +11,7 @@ Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
     uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
     uv run python scripts/test_grasp_flow.py --flow scrape --no-arm   # no arm/camera: you move the gripper by hand
     uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, close to 52 %, release left, right, flick
+    uv run python scripts/test_grasp_flow.py --flow lid2 --no-arm     # lid v2: close to 52 % at 20 %/s, release both at max speed
 Without --flow the script asks which flow to run.
 """
 
@@ -39,6 +40,8 @@ from tasks.hard_code_per_object import (
     open_fingers,
     LID_CLOSE_PCT,
     release_lid,
+    release_both_fast,
+    LID2_CLOSE_SPEED,
     print_plan,
 )
 
@@ -91,7 +94,8 @@ def run_scrape(robot, plan, gripper, cfg, args, q_hover, release=open_fingers) -
         log = compensated_close(robot, gripper, plan, cfg)
     if not args.no_lift:
         print("  -> lift");              lift(robot, cfg, rotation=plan.T_touch[:3, :3])
-    wait_for_y("RELEASE (open fingers)" if release is open_fingers else "RELEASE (left first, then right)")
+    wait_for_y({open_fingers: "RELEASE (open fingers)", release_both_fast: "RELEASE (both at max speed)"}
+               .get(release, "RELEASE (left first, then right)"))
     release(gripper)
     return log
 
@@ -114,7 +118,13 @@ def run_lid(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
     return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_lid)
 
 
-FLOWS = {"scrape": run_scrape, "cup": run_cup, "lid": run_lid}
+def run_lid2(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
+    """Lid v2: like the scrape flow, closes to ``LID_CLOSE_PCT`` at ``LID2_CLOSE_SPEED`` (cfg),
+    releases both fingers at once at max speed."""
+    return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_both_fast)
+
+
+FLOWS = {"scrape": run_scrape, "cup": run_cup, "lid": run_lid, "lid2": run_lid2}
 
 
 def main() -> None:
@@ -137,14 +147,14 @@ def main() -> None:
     args = p.parse_args()
 
     while args.flow is None:
-        ans = input("Which flow? [s]crape (flat object) / [c]up / [l]id: ").strip().lower()
-        args.flow = {"s": "scrape", "c": "cup", "l": "lid"}.get(ans, ans if ans in FLOWS else None)
+        ans = input("Which flow? [s]crape (flat object) / [c]up / [l]id / lid[2]: ").strip().lower()
+        args.flow = {"s": "scrape", "c": "cup", "l": "lid", "2": "lid2"}.get(ans, ans if ans in FLOWS else None)
     label = "cup" if args.flow == "cup" else (args.object or "bord")
     if args.flow == "cup" and args.object and args.object not in ("cup", "coffee_cup"):
         raise SystemExit("--flow cup only grabs a cup: drop --object")
-    if args.flow == "lid":
+    if args.flow in ("lid", "lid2"):
         if not args.no_arm:
-            raise SystemExit("--flow lid: arm planning for the lid isn't there yet, use --no-arm")
+            raise SystemExit(f"--flow {args.flow}: arm planning for the lid isn't there yet, use --no-arm")
         label = "bord"  # by hand only the finger steps matter; reuse a flat-object plan
     if args.xy is None and args.from_json is None:
         if not args.no_arm:
@@ -152,7 +162,8 @@ def main() -> None:
         args.xy = (0.40, -0.20)  # dummy position: only the order of the steps matters by hand
 
     cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0,
-                            finger_end_pct=LID_CLOSE_PCT if args.flow == "lid" else 100.0)
+                            finger_end_pct=LID_CLOSE_PCT if args.flow in ("lid", "lid2") else 100.0,
+                            finger_speed=LID2_CLOSE_SPEED if args.flow == "lid2" else 150.0)
     target_args = SimpleNamespace(camera=None, from_json=args.from_json, object=label, xy=args.xy,
                                   table_z=args.table_z, yaw_deg=args.yaw_deg)
 

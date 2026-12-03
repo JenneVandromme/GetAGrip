@@ -282,6 +282,7 @@ def plan_scrape_grasp(
 CUP_GRASP_HEIGHT_M = 7.0 * CM       # fingertips this far above table_z (hard-coded, not from vision)
 CUP_STANDOFF_M = 10.0 * CM          # hover this far back from the cup, at grasp height
 LID_CLOSE_PCT = 52.0                # lid: both fingers close to this % (not fully closed)
+LID2_CLOSE_SPEED = 20.0             # lid v2: closing speed [%/s] (slow grab)
 
 
 @dataclass(frozen=True)
@@ -504,6 +505,14 @@ def release_lid(gripper) -> None:
         gripper.set_speed(400)  # firmware max (MAX_SPEED_PCT_S) for both the close and the open
         gripper.set_right(50)
         gripper.open_right()
+        gripper.set_speed(100)
+
+
+def release_both_fast(gripper) -> None:
+    """Release: both fingers open at the same time at max speed."""
+    if gripper is not None:
+        gripper.set_speed(400)  # firmware max (MAX_SPEED_PCT_S)
+        gripper.set_both(0.0, 0.0)
         gripper.set_speed(100)
 
 
