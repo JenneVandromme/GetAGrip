@@ -18,7 +18,7 @@ use a perpendicular-to-surface scrape grasp integrated with ``tasks/finger_compe
 
 ``cup``/``coffee_cup`` uses a side grasp with the hand parallel to the table (``plan_cup_grasp``):
   hover ``CUP_STANDOFF_M`` in front of the cup -> open fingers -> move straight towards the cup ->
-  ``HalberdFingers.grab_cup`` (55 %) -> lift. ``lid`` is still a placeholder.
+  ``HalberdFingers.grab_cup`` (52 %) -> lift. ``lid`` is still a placeholder.
 
 Step helpers: ``move_to_hover``, ``open_fingers``, ``descend_to_table``, ``compensated_close``,
 ``approach_cup``, ``grab_cup``, ``lift``; flows: ``execute_scrape_grasp``, ``execute_cup_grasp``.
@@ -756,7 +756,7 @@ def main() -> None:
 
         if isinstance(plan, CupGraspPlan):
             print(f"\nAbout to: set speed {args.speed}%, automatic mode, move in front of the cup (hand horizontal),")
-            print("open fingers, move straight towards the cup, grab cup (55 %), and lift straight up.")
+            print("open fingers, move straight towards the cup, grab cup (52 %), and lift straight up.")
         else:
             print(f"\nAbout to: set speed {args.speed}%, automatic mode, move above {plan.label}, open fingers,")
             print(f"descend to table_z{f' (+{args.hover_mm:g} mm hover)' if args.hover_mm else ''}, "
