@@ -1,24 +1,27 @@
 """Per-object hard-coded grasp strategies for the Fairino FR3 + Halberd two-finger gripper.
 
 Flat objects (``bord``/``paper_plate``, ``onderlegger``/``onderleggertje``, ``serviette``/``paper_napkin``)
-use a perpendicular-to-surface scrape grasp:
-  1. Open both fingers completely.
-  2. Move the hand perpendicular to the table, hovering 5 cm above the surface, with:
+use a perpendicular-to-surface scrape grasp integrated with ``tasks/finger_compensation.py``:
+  1. Move the hand perpendicular to the table, hovering 5 cm above ``table_z``, with:
        - right finger placed ``right_finger_inset_m`` (4 cm) inside the object border,
-       - left finger pointing outward from the center (open span ~7 cm -> ~3 cm outside the border).
+       - left finger pointing outward from the center (open span from ``ParallelogramFinger`` ~7.9 cm
+         -> ~3.9 cm outside the border).
      For round objects (bord, onderlegger) the approach angle is chosen as the border point closest
      to the current arm position. For the rectangular serviette, both fingers align along the short
      (width) axis on whichever side is closest to the arm.
-  3. Descend vertically until both fingertips touch the table surface (``table_z``).
-  4. Keep the right finger still while closing the left finger to a full close
-     (delegates to ``tasks.finger_compensation`` if available, otherwise ``HalberdFingers.close_left()``).
-  5. Lift straight up while keeping the hand perpendicular to the surface.
+  2. Open both fingers completely (0 %).
+  3. Descend vertically (MoveL) until both fingertips touch ``table_z`` (plus optional ``--hover-mm``).
+  4. Close both fingers mirrored (0 -> 100 %) while streaming ``FingerCompensation`` poses via
+     ``ServoCart`` so the right fingertip stays fixed on the table and the left fingertip scrapes
+     along the table toward it.
+  5. Lift straight up (MoveL) from the post-close TCP pose, keeping the hand perpendicular to the table.
 
 ``lid`` and ``cup``/``coffee_cup`` (parallel-to-surface grasp) are placeholders to be implemented later.
 
-Run from the repo root (use ``--dry-run`` to inspect poses without moving, or ``--sim``):
+Run from the repo root:
     uv run python -m tasks.hard_code_per_object --object bord --xy 0.30 -0.40 --table-z 0.0 --dry-run
-    uv run python -m tasks.hard_code_per_object --from-json logs/objects.json --sim --no-gripper
+    uv run python -m tasks.hard_code_per_object --from-json logs/objects.json --hover-mm 20
+    uv run python -m tasks.hard_code_per_object --camera zed --object bord --hover-mm 20
 """
 
 from __future__ import annotations
@@ -26,11 +29,13 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
+
+from tasks.finger_compensation import FingerCompensation, ParallelogramFinger
 
 # ---------------------------------------------------------------------------
 # Measured object dimensions (cm -> m)
@@ -63,6 +68,30 @@ ROUND_SCRAPE_DIAMETERS_M: dict[str, float] = {
     "onderleggertje": ONDERLEGGER_DIAMETER_M,
 }
 
+SUPPORTED_SCRAPE_LABELS: tuple[str, ...] = ("paper_plate", "onderleggertje", "paper_napkin")
+
+# Tool-frame unit vector pointing from LEFT finger -> RIGHT finger (matches scripts/fairino_finger_close.py)
+CLOSING_AXES: dict[str, tuple[float, float, float]] = {
+    "y": (0.0, 1.0, 0.0),
+    "-y": (0.0, -1.0, 0.0),
+    "x": (1.0, 0.0, 0.0),
+    "-x": (-1.0, 0.0, 0.0),
+}
+
+# Rotation from desired left->right world angle to TCP +y axis (given TCP +z = [0, 0, -1])
+_CLOSING_AXIS_TO_Y_OFFSET: dict[str, float] = {
+    "y": 0.0,
+    "-y": np.pi,
+    "x": -np.pi / 2,
+    "-x": np.pi / 2,
+}
+
+
+def default_open_span_m(finger: ParallelogramFinger | None = None) -> float:
+    """Full opening distance between left and right fingertips at 0 % [m] (~0.079 m)."""
+    f = finger or ParallelogramFinger()
+    return 2.0 * float(f.tip(0.0)[0])
+
 
 def canonical_label(label: str) -> str:
     """Normalize Dutch or English object labels to canonical vision.api labels."""
@@ -74,23 +103,35 @@ def canonical_label(label: str) -> str:
 
 @dataclass(frozen=True)
 class ScrapeGraspConfig:
-    """Geometry and motion parameters for the perpendicular-to-surface scrape grasp."""
+    """Geometry, timing, and motion parameters for the perpendicular-to-surface scrape grasp.
+
+    Defaults for ``closing_axis``, ``finger_speed``, ``finger_delay``, ``arm_lag``, ``period``,
+    and ``linear_speed`` match the hardware-verified values in ``scripts/fairino_finger_close.py``.
+    """
 
     right_finger_inset_m: float = 4.0 * CM  # right finger placed this far INSIDE the object border
-    open_finger_span_m: float = 7.0 * CM    # distance between left & right fingertips when fully open
-    hover_height_m: float = 5.0 * CM        # hover height above table_z before descending
-    lift_height_m: float = 10.0 * CM        # vertical lift height above table_z after closing
-    surface_z_offset_m: float = 0.0         # fine adjustment on table_z (e.g. +0.001 m clearance)
+    open_finger_span_m: float = field(default_factory=default_open_span_m)  # ~7.9 cm from firmware calib
+    hover_height_m: float = 5.0 * CM        # hover height above touch_z before descending
+    lift_height_m: float = 10.0 * CM        # vertical lift distance after closing
+    surface_z_offset_m: float = 0.0         # extra z offset above table_z (e.g. 0.020 for 20 mm hover test)
     tcp_to_fingertip_z_m: float = 0.0       # vertical distance from TCP to fingertips (0 if TCP is at tips)
-    finger_yaw_offset_rad: float = 0.0      # extra rotation around world z if gripper is rotated on flange
-    joint_speed: float = 0.3                # rad/s for move_to_tcp_pose (MoveJ)
-    linear_speed: float = 0.05              # m/s for vertical descend / lift (MoveL)
+    # Verified 2026-12-03 15:17 on the real arm (see scripts/fairino_finger_close.py --closing-axis)
+    closing_axis: str = "-x"
+    finger_start_pct: float = 0.0           # 0 % = fully open
+    finger_end_pct: float = 100.0           # 100 % = fully closed
+    finger_speed: float = 150.0             # %/s (0.67 s full close)
+    finger_delay: float = 0.01              # s between BLE command and finger motion
+    arm_lag: float = 0.085                  # s arm lags behind ServoCart stream (measured 84-88 ms)
+    period: float = 0.008                   # s ServoCart streaming period (0.001..0.016)
+    finger: ParallelogramFinger = field(default_factory=ParallelogramFinger)
+    joint_speed: float = 0.3                # rad/s for move_to_tcp_pose / move_to_joint_configuration
+    linear_speed: float = 0.02              # m/s for vertical descend / lift (MoveL)
     move_timeout_s: float = 60.0            # seconds per arm motion
 
 
 @dataclass(frozen=True)
 class ScrapeGraspPlan:
-    """Planned fingertip positions and 4x4 TCP poses (robot base frame, metres)."""
+    """Planned fingertip positions, 4x4 TCP poses, and FingerCompensation trajectory (base frame, m)."""
 
     label: str
     center_xy: np.ndarray        # (2,) object center in robot base frame [m]
@@ -98,9 +139,10 @@ class ScrapeGraspPlan:
     outward_dir: np.ndarray      # (2,) unit vector from center toward border (right -> left finger)
     right_finger_xy: np.ndarray  # (2,) target right fingertip XY [m]
     left_finger_xy: np.ndarray   # (2,) target left fingertip XY [m]
-    T_hover: np.ndarray          # (4, 4) TCP pose hovering above surface
-    T_touch: np.ndarray          # (4, 4) TCP pose with fingertips touching surface
-    T_lift: np.ndarray           # (4, 4) TCP pose lifted vertically after grasp
+    T_hover: np.ndarray          # (4, 4) TCP pose hovering above touch_z
+    T_touch: np.ndarray          # (4, 4) TCP pose with fingertips at touch_z
+    T_lift: np.ndarray           # (4, 4) TCP pose lifted vertically from post-close pose
+    comp: FingerCompensation     # mirrored-close arm compensation trajectory starting at T_touch
 
 
 def tcp_pose_from_fingers(
@@ -111,20 +153,24 @@ def tcp_pose_from_fingers(
 ) -> np.ndarray:
     """Compute a 4x4 top-down TCP pose (hand perpendicular to table) from desired left/right fingertip XY.
 
-    Convention (matches ``robot.transforms.top_down_quat``):
+    Convention (matches ``scripts/fairino_finger_close.py --closing-axis``):
       - TCP +z points straight down ``[0, 0, -1]`` (perpendicular to the table surface).
-      - TCP +y points from ``right_finger_xy`` toward ``left_finger_xy`` (plus ``cfg.finger_yaw_offset_rad``).
+      - ``cfg.closing_axis`` (``"y"``, ``"-y"``, ``"x"``, ``"-x"``) in the tool frame points from
+        ``left_finger_xy`` toward ``right_finger_xy``.
       - TCP origin sits at the midpoint of the two fingertips, ``cfg.tcp_to_fingertip_z_m`` above ``tip_z``.
     """
+    if cfg.closing_axis not in _CLOSING_AXIS_TO_Y_OFFSET:
+        raise ValueError(f"closing_axis must be one of {tuple(_CLOSING_AXIS_TO_Y_OFFSET)}, got {cfg.closing_axis!r}")
+
     r_xy = np.asarray(right_finger_xy, dtype=float).reshape(2)
     l_xy = np.asarray(left_finger_xy, dtype=float).reshape(2)
-    diff = l_xy - r_xy
-    span = float(np.linalg.norm(diff))
+    left_to_right = r_xy - l_xy
+    span = float(np.linalg.norm(left_to_right))
     if span < 1e-6:
         raise ValueError("right_finger_xy and left_finger_xy must be distinct points")
 
-    yaw = float(np.arctan2(diff[1], diff[0])) + cfg.finger_yaw_offset_rad
-    y_axis = np.array([np.cos(yaw), np.sin(yaw), 0.0], dtype=float)
+    yaw_y = float(np.arctan2(left_to_right[1], left_to_right[0])) + _CLOSING_AXIS_TO_Y_OFFSET[cfg.closing_axis]
+    y_axis = np.array([np.cos(yaw_y), np.sin(yaw_y), 0.0], dtype=float)
     z_axis = np.array([0.0, 0.0, -1.0], dtype=float)
     x_axis = np.cross(y_axis, z_axis)  # right-handed: det([x, y, z]) == +1
 
@@ -170,7 +216,7 @@ def plan_scrape_grasp(
     arm_xy=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
 ) -> ScrapeGraspPlan:
-    """Plan hover, touch, and lift poses for a detected object in the robot base frame."""
+    """Plan hover, touch, compensated-close, and lift poses for a detected object in robot base frame."""
     canon = canonical_label(label)
     c_xy = np.asarray(center_xy, dtype=float).reshape(2)
     a_xy = None if arm_xy is None else np.asarray(arm_xy, dtype=float).reshape(2)
@@ -198,7 +244,18 @@ def plan_scrape_grasp(
     touch_z = float(table_z) + cfg.surface_z_offset_m
     T_hover = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z + cfg.hover_height_m, cfg)
     T_touch = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z, cfg)
-    T_lift = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z + cfg.lift_height_m, cfg)
+
+    comp = FingerCompensation(
+        T_touch,
+        start=cfg.finger_start_pct,
+        end=cfg.finger_end_pct,
+        speed=cfg.finger_speed,
+        fixed="right",
+        finger=cfg.finger,
+        closing_axis=CLOSING_AXES[cfg.closing_axis],
+    )
+    T_lift = comp.pose_at(comp.duration).copy()
+    T_lift[2, 3] += cfg.lift_height_m
 
     return ScrapeGraspPlan(
         label=canon,
@@ -210,6 +267,7 @@ def plan_scrape_grasp(
         T_hover=T_hover,
         T_touch=T_touch,
         T_lift=T_lift,
+        comp=comp,
     )
 
 
@@ -229,32 +287,107 @@ def plan_from_seen_object(
     )
 
 
+def check_plan_reachability(robot, plan: ScrapeGraspPlan) -> tuple[np.ndarray | None, list[str]]:
+    """Verify IK + joint soft limits for hover, the full compensated close, and lift (read-only).
+
+    Returns ``(q_hover, problems)``. Mirrors the reachability check in ``scripts/fairino_finger_close.py``.
+    """
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from fairino_teach import limit_problems, soft_limits
+
+    problems: list[str] = []
+    q_ref = robot.get_joint_configuration()
+    limits = soft_limits(robot.robot)
+    if limits is None:
+        problems.append("could not read the joint soft limits")
+
+    q = q_hover = robot.inverse_kinematics(plan.T_hover, q_ref)
+    checks = (
+        [("hover", plan.T_hover)]
+        + [(f"close t={t:.2f}s", plan.comp.pose_at(t)) for t in np.linspace(0.0, plan.comp.duration, 11)]
+        + [("lift", plan.T_lift)]
+    )
+    for name, T in checks:
+        q = robot.inverse_kinematics(T, q if q is not None else q_ref)
+        if q is None:
+            problems.append(f"{name}: no IK solution")
+        elif limits:
+            problems += [f"{name}: {p}" for p in limit_problems(np.degrees(q), limits)]
+    return q_hover, problems
+
+
 def _wait_move(action, step_name: str, timeout_s: float) -> None:
     """Wait for an airo-robots AwaitableAction and raise if it did not succeed."""
     status = action.wait(timeout=timeout_s)
-    # Check against ACTION_STATUS_ENUM.SUCCEEDED if airo_robots is available, or status name.
     ok = getattr(status, "name", status) == "SUCCEEDED"
     if not ok:
         raise RuntimeError(f"Arm move {step_name!r} did not succeed (status={status!r})")
 
 
-def _default_close_left(robot, gripper, plan: ScrapeGraspPlan) -> None:
-    """Close the left finger while keeping the right finger still.
+def _check_sdk(err, what: str) -> None:
+    if err not in (0, None):
+        raise RuntimeError(f"{what} returned error code {err}")
 
-    Uses ``tasks.finger_compensation`` if present in the repo; otherwise closes only the left
-    servo on ``HalberdFingers`` (which leaves the independent right servo stationary).
+
+def compensated_close(
+    robot,
+    gripper,
+    plan: ScrapeGraspPlan,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+) -> list[tuple]:
+    """Close both fingers mirrored while streaming ``plan.comp`` via Fairino ``ServoCart``.
+
+    Uses the exact timing logic from ``scripts/fairino_finger_close.py:stream`` so the right
+    fingertip stays fixed on the table and the left fingertip scrapes inward along the table.
+    Returns the timestamped log rows ``(t, planned_pct, left_pct, right_pct, cmd_xyz_mm, tcp_xyz_mm)``.
     """
-    try:
-        from tasks import finger_compensation  # type: ignore[import-not-found]
-    except ImportError:
-        finger_compensation = None
+    comp = plan.comp
+    sdk = robot.robot
+    to_fairino = robot._convert_homogeneous_pose_to_fairino_pose  # [x, y, z, rx, ry, rz] mm / deg
 
-    if finger_compensation is not None and hasattr(finger_compensation, "close_left_keep_right_still"):
-        finger_compensation.close_left_keep_right_still(robot, gripper)
-        return
+    # Guard: make sure the arm actually reached T_touch before streaming ServoCart
+    off_mm = float(np.linalg.norm(np.asarray(robot.get_tcp_pose(), float)[:3, 3] - comp.T_start[:3, 3]) * 1000.0)
+    if off_mm > 1.0:
+        raise RuntimeError(f"Arm is {off_mm:.1f} mm from T_touch before streaming: aborting close")
 
     if gripper is not None:
-        gripper.close_left()
+        gripper.set_speed(cfg.finger_speed)
+
+    send_at = max(0.0, cfg.arm_lag - cfg.finger_delay)
+    shift = max(0.0, cfg.finger_delay - cfg.arm_lag)
+    log: list[tuple] = []
+
+    _check_sdk(sdk.ServoMoveStart(), "ServoMoveStart")
+    try:
+        sent = False
+        t0 = tick = time.perf_counter()
+        end = send_at + comp.duration + shift + cfg.arm_lag + 0.3
+        while (t := time.perf_counter() - t0) < end:
+            if not sent and t >= send_at:
+                if gripper is not None:
+                    gripper.set_both(comp.end, comp.end, wait=False)
+                sent = True
+            T = comp.pose_at(t - shift)
+            _check_sdk(sdk.ServoCart(0, to_fairino(T).tolist(), [0.0] * 4, cmdT=cfg.period), "ServoCart")
+            tcp = getattr(sdk.robot_state_pkg, "tl_cur_pos", None)
+            tcp_xyz = [float(v) for v in tcp[:3]] if tcp is not None else [float("nan")] * 3
+            pf = float(comp.pct_at(t - send_at - cfg.finger_delay))
+            left_pct = float(gripper.left) if gripper is not None else float("nan")
+            right_pct = float(gripper.right) if gripper is not None else float("nan")
+            log.append((t, pf, left_pct, right_pct, *(T[:3, 3] * 1000.0), *tcp_xyz))
+            tick += cfg.period
+            time.sleep(max(0.0, tick - time.perf_counter()))
+    finally:
+        sdk.ServoMoveEnd()
+
+    if gripper is not None:
+        deadline = time.monotonic() + 2.0
+        while max(abs(gripper.left - comp.end), abs(gripper.right - comp.end)) > 1.0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    return log
 
 
 def execute_scrape_grasp(
@@ -262,39 +395,58 @@ def execute_scrape_grasp(
     plan: ScrapeGraspPlan,
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-    close_left_fn: Callable | None = None,
-) -> None:
-    """Execute a planned scrape grasp on a Fairino arm (+ optional HalberdFingers gripper)."""
-    # 1. Open both fingers completely before approaching.
+    close_fn: Callable | None = None,
+    q_hover: np.ndarray | None = None,
+) -> list[tuple]:
+    """Execute a planned scrape grasp on a Fairino arm (+ optional HalberdFingers gripper).
+
+    Returns the ServoCart close log (empty if a custom ``close_fn`` was used).
+    """
+    # 1. Move hand perpendicular to surface, hovering above the touch pose.
+    if q_hover is not None:
+        _wait_move(
+            robot.move_to_joint_configuration(q_hover, joint_speed=cfg.joint_speed),
+            "hover",
+            cfg.move_timeout_s,
+        )
+    else:
+        _wait_move(
+            robot.move_to_tcp_pose(plan.T_hover, joint_speed=cfg.joint_speed),
+            "hover",
+            cfg.move_timeout_s,
+        )
+
+    # 2. Open both fingers completely before descending.
     if gripper is not None:
-        gripper.open()
+        gripper.set_speed(100)
+        gripper.set_both(plan.comp.start, plan.comp.start)
 
-    # 2. Move hand perpendicular to surface, hovering 5 cm above the table.
-    _wait_move(
-        robot.move_to_tcp_pose(plan.T_hover, joint_speed=cfg.joint_speed),
-        "hover",
-        cfg.move_timeout_s,
-    )
-
-    # 3. Descend vertically until both fingertips touch the table surface.
+    # 3. Descend vertically until both fingertips touch the table surface (touch_z).
     _wait_move(
         robot.move_linear_to_tcp_pose(plan.T_touch, linear_speed=cfg.linear_speed),
         "touch_surface",
         cfg.move_timeout_s,
     )
+    time.sleep(0.3)
 
-    # 4. Keep right finger still while closing left finger to full close.
-    if close_left_fn is not None:
-        close_left_fn(robot, gripper, plan)
+    # 4. Mirrored close with arm compensation so the right fingertip stays fixed on the table.
+    log: list[tuple] = []
+    if close_fn is not None:
+        close_fn(robot, gripper, plan)
     else:
-        _default_close_left(robot, gripper, plan)
+        log = compensated_close(robot, gripper, plan, cfg)
 
-    # 5. Lift vertically, keeping the hand perpendicular to the surface.
+    # 5. Lift straight up from the post-close pose, keeping the hand perpendicular to the surface.
+    T_after_close = np.asarray(robot.get_tcp_pose(), dtype=float)
+    T_lift = plan.T_touch.copy()
+    T_lift[:2, 3] = T_after_close[:2, 3]
+    T_lift[2, 3] = T_after_close[2, 3] + cfg.lift_height_m
     _wait_move(
-        robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.linear_speed),
+        robot.move_linear_to_tcp_pose(T_lift, linear_speed=cfg.linear_speed),
         "lift",
         cfg.move_timeout_s,
     )
+    return log
 
 
 def pick_object(
@@ -305,7 +457,7 @@ def pick_object(
     yaw: float | None = None,
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-    close_left_fn: Callable | None = None,
+    close_fn: Callable | None = None,
 ) -> ScrapeGraspPlan:
     """Read current arm XY, plan the per-object scrape grasp, and execute it."""
     arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
@@ -316,36 +468,87 @@ def pick_object(
     else:
         plan = plan_from_seen_object(obj_or_label, arm_xy=arm_xy, cfg=cfg)
 
-    execute_scrape_grasp(robot, plan, gripper=gripper, cfg=cfg, close_left_fn=close_left_fn)
+    execute_scrape_grasp(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn)
     return plan
 
 
-def print_plan(plan: ScrapeGraspPlan) -> None:
-    """Human-readable summary of a ScrapeGraspPlan."""
+def print_plan(plan: ScrapeGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
+    """Human-readable summary of a ScrapeGraspPlan including the FingerCompensation profile."""
+    ts = np.linspace(0.0, plan.comp.duration, 401)
+    off_mm = plan.comp.offset_at(ts) * 1000.0
+    side = plan.comp.sideways_dir
     print(f"Object:       {plan.label}")
     print(f"Center XY:    {np.round(plan.center_xy, 4)} m   (table_z={plan.table_z:.4f} m)")
-    print(f"Outward dir:  {np.round(plan.outward_dir, 4)}")
-    print(f"Right finger: {np.round(plan.right_finger_xy, 4)} m")
-    print(f"Left finger:  {np.round(plan.left_finger_xy, 4)} m")
-    print(f"TCP hover:    {np.round(plan.T_hover[:3, 3], 4)} m")
-    print(f"TCP touch:    {np.round(plan.T_touch[:3, 3], 4)} m")
-    print(f"TCP lift:     {np.round(plan.T_lift[:3, 3], 4)} m")
+    print(f"Outward dir:  {np.round(plan.outward_dir, 4)}   (closing_axis={cfg.closing_axis})")
+    print(f"Right finger: {np.round(plan.right_finger_xy, 4)} m   (fixed on table)")
+    print(f"Left finger:  {np.round(plan.left_finger_xy, 4)} m   (scrapes inward)")
+    print(f"TCP hover:    {np.round(plan.T_hover[:3, 3] * 1000, 1)} mm")
+    print(f"TCP touch:    {np.round(plan.T_touch[:3, 3] * 1000, 1)} mm")
+    print(f"Close comp:   {np.linalg.norm(off_mm[-1, :2]):.1f} mm sideways along "
+          f"[{side[0]:+.2f} {side[1]:+.2f} {side[2]:+.2f}], "
+          f"rises max {off_mm[:, 2].max():.1f} mm, ends {off_mm[-1, 2]:+.1f} mm "
+          f"({plan.comp.duration:.2f} s at {plan.comp.speed:g} %/s)")
+    print(f"TCP lift:     {np.round(plan.T_lift[:3, 3] * 1000, 1)} mm")
+
+
+def _select_object(objs: list, want_label: str | None):
+    if want_label:
+        want = canonical_label(want_label)
+        matches = [o for o in objs if canonical_label(o.label) == want]
+    else:
+        matches = [o for o in objs if canonical_label(o.label) in SUPPORTED_SCRAPE_LABELS]
+    if not matches:
+        seen = [f"{o.label} ({o.confidence:.2f})" for o in objs]
+        raise RuntimeError(f"No matching graspable object found (filter={want_label!r}, camera saw={seen})")
+    return matches[0]
+
+
+def pick_from_camera(
+    robot,
+    locator,
+    gripper=None,
+    label: str | None = None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    close_fn: Callable | None = None,
+) -> ScrapeGraspPlan:
+    """Grab one live frame from ``vision.api.ObjectLocator``, select the target, and execute the grasp.
+
+    Keep the arm parked out of the camera's view before calling this.
+    """
+    objs = locator.get_objects()
+    target = _select_object(objs, label)
+    return pick_object(robot, target, gripper=gripper, cfg=cfg, close_fn=close_fn)
+
+
+def _print_detections(objs: list) -> None:
+    print(f"Camera detected {len(objs)} object(s):")
+    for i, o in enumerate(objs):
+        x, y, z = o.position
+        yaw_s = "round" if o.yaw is None else f"yaw={np.degrees(o.yaw):.0f}deg"
+        print(f"  [{i}] {o.label:15s} conf={o.confidence:.2f}  pos=({x:.3f}, {y:.3f}, {z:.3f}) m  {yaw_s}")
 
 
 def _load_target_from_args(args, arm_xy=None, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> ScrapeGraspPlan:
+    if args.camera:
+        from vision.api import ObjectLocator
+
+        seg_kw = {"conf": args.conf} if args.seg == "yoloe" else None
+        with ObjectLocator(args.camera, calib=args.calib, seg=args.seg, seg_kw=seg_kw) as locator:
+            objs = locator.get_objects()
+        _print_detections(objs)
+        obj = _select_object(objs, args.object)
+        return plan_from_seen_object(obj, arm_xy=arm_xy, cfg=cfg)
+
     if args.from_json:
         from vision.api import load_json
 
         objs = load_json(args.from_json)
-        if args.object:
-            want = canonical_label(args.object)
-            objs = [o for o in objs if canonical_label(o.label) == want]
-        if not objs:
-            raise SystemExit(f"No matching object found in {args.from_json}")
-        return plan_from_seen_object(objs[0], arm_xy=arm_xy, cfg=cfg)
+        _print_detections(objs)
+        obj = _select_object(objs, args.object)
+        return plan_from_seen_object(obj, arm_xy=arm_xy, cfg=cfg)
 
     if not args.object or args.xy is None:
-        raise SystemExit("Provide either --from-json <path> or --object <name> --xy <x> <y>")
+        raise SystemExit("Provide --camera <spec>, --from-json <path>, or --object <name> --xy <x> <y>")
     yaw = None if args.yaw_deg is None else float(np.radians(args.yaw_deg))
     return plan_scrape_grasp(args.object, args.xy, args.table_z, yaw=yaw, arm_xy=arm_xy, cfg=cfg)
 
@@ -357,77 +560,109 @@ def main() -> None:
     p.add_argument("--table-z", type=float, default=0.0, help="table surface z [m] (default 0.0)")
     p.add_argument("--yaw-deg", type=float, default=None, help="long-axis yaw [deg] (required for serviette)")
     p.add_argument("--from-json", type=Path, default=None, help="load SeenObject from logs/objects.json")
+    p.add_argument("--camera", default=None, help="live camera spec (e.g. 'zed' or 'zed:wendyos-hackathon-device-16.local')")
+    p.add_argument("--calib", default=None, help="camera calibration file (default: vision/calib/table.json)")
+    p.add_argument("--seg", default="yoloe", choices=("yoloe", "background"), help="vision segmenter (default yoloe)")
+    p.add_argument("--conf", type=float, default=0.15, help="YOLOE confidence threshold (default 0.15)")
     p.add_argument("--dry-run", action="store_true", help="print the planned poses and exit without connecting")
+    p.add_argument("--hover-mm", type=float, default=0.0,
+                   help="extra mm above table_z for touch pose (first test on real arm: 20)")
+    p.add_argument("--closing-axis", default="-x", choices=tuple(CLOSING_AXES),
+                   help="tool-frame axis from left finger to right finger (default -x, verified 2026-12-03 15:17)")
     p.add_argument("--ip", default="192.168.58.2", help="Fairino controller IP (default 192.168.58.2)")
     p.add_argument("--sim", action="store_true", help="run on the simulated Fairino FR3")
     p.add_argument("--viewer", action="store_true", help="with --sim: show the MuJoCo viewer")
     p.add_argument("--no-gripper", action="store_true", help="skip connecting to the Halberd BLE gripper")
     p.add_argument("--gripper-name", default="MEGAGRIPPER", help="Halberd BLE name (default MEGAGRIPPER)")
-    p.add_argument("--speed", type=int, default=10, help="Fairino global speed override %% (default 10, 1..100)")
-    p.add_argument("--joint-speed", type=float, default=0.3, help="joint speed [rad/s] (default 0.3)")
-    p.add_argument("--linear-speed", type=float, default=0.05, help="linear speed [m/s] (default 0.05)")
+    p.add_argument("--speed", type=int, default=30, help="Fairino global speed override %% (default 30, 1..100)")
+    p.add_argument("--joint-speed", type=float, default=0.3, help="MoveJ speed [rad/s] (default 0.3)")
+    p.add_argument("--linear-speed", type=float, default=0.02, help="MoveL speed [m/s] (default 0.02)")
+    p.add_argument("--finger-speed", type=float, default=150.0, help="finger speed [%%/s] (default 150)")
+    p.add_argument("--finger-delay", type=float, default=0.01, help="BLE + servo start delay [s] (default 0.01)")
+    p.add_argument("--arm-lag", type=float, default=0.085, help="arm ServoCart lag [s] (default 0.085)")
+    p.add_argument("--period", type=float, default=0.008, help="ServoCart period [s] (default 0.008)")
     args = p.parse_args()
 
-    cfg = ScrapeGraspConfig(joint_speed=args.joint_speed, linear_speed=args.linear_speed)
+    cfg = ScrapeGraspConfig(
+        surface_z_offset_m=args.hover_mm / 1000.0,
+        closing_axis=args.closing_axis,
+        joint_speed=args.joint_speed,
+        linear_speed=args.linear_speed,
+        finger_speed=args.finger_speed,
+        finger_delay=args.finger_delay,
+        arm_lag=args.arm_lag,
+        period=args.period,
+    )
 
     if args.dry_run:
         plan = _load_target_from_args(args, arm_xy=None, cfg=cfg)
-        print_plan(plan)
+        print_plan(plan, cfg)
         return
 
     scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    from fairino_check import confirm, connect, print_status, problems_before_moving, read_status, set_manual
+    from fairino_check import confirm, connect, print_status, read_status
+    from fairino_finger_close import armed, preflight, save_log
 
     with connect(args.ip, args.sim, args.viewer) as robot:
         sdk = robot.robot
         time.sleep(0.5)
         st = read_status(sdk)
         print_status(st)
-        issues = problems_before_moving(st)
+
+        arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
+        plan = _load_target_from_args(args, arm_xy=arm_xy, cfg=cfg)
+        print()
+        print_plan(plan, cfg)
+
+        q_hover, issues = check_plan_reachability(robot, plan)
+        issues += preflight(robot, st)
         if issues:
             print("\nNOT moving, because:")
             for issue in issues:
                 print("  -", issue)
             return
 
-        arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
-        plan = _load_target_from_args(args, arm_xy=arm_xy, cfg=cfg)
-        print()
-        print_plan(plan)
-
-        print(f"\nAbout to: set speed {args.speed}%, switch to automatic mode, and execute scrape grasp.")
+        print(f"\nAbout to: set speed {args.speed}%, automatic mode, move above {plan.label}, open fingers,")
+        print(f"descend to table_z{f' (+{args.hover_mm:g} mm hover)' if args.hover_mm else ''}, "
+              f"compensated mirrored close, and lift straight up.")
         print("Area clear? E-stop in hand? Ctrl+C stops.")
         if not confirm(args):
             print("Aborted, nothing was sent.")
             return
 
-        if sdk.SetSpeed(args.speed) != 0:
-            raise SystemExit("SetSpeed failed, nothing moved.")
-        if st["mode"] != 0 and (err := sdk.Mode(0)) != 0:
-            raise SystemExit(f"Switching to automatic mode was refused (error {err}). Nothing moved.")
-
         gripper = None
+        log: list[tuple] = []
         try:
-            if not st["enabled"] and sdk.RobotEnable(1) != 0:
-                raise RuntimeError("RobotEnable(1) failed")
             if not args.no_gripper and not args.sim:
                 from robot.halberd_gripper import HalberdFingers
 
+                print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
                 gripper = HalberdFingers.connect(args.gripper_name)
-            execute_scrape_grasp(robot, plan, gripper=gripper, cfg=cfg)
+                print(f"gripper {args.gripper_name}: left {gripper.left:.0f} %, right {gripper.right:.0f} %")
+
+            close_fn = None
+            if args.sim:
+                # sim/fairino/fake_sdk.py does not simulate ServoCart: step linearly to the post-close pose.
+                def _sim_close(r, g, pl):
+                    _wait_move(
+                        r.move_linear_to_tcp_pose(pl.comp.pose_at(pl.comp.duration), linear_speed=cfg.linear_speed),
+                        "sim_close",
+                        cfg.move_timeout_s,
+                    )
+                close_fn = _sim_close
+
+            with armed(sdk, args.speed, gripper):
+                log = execute_scrape_grasp(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_hover)
             print("Scrape grasp done.")
         except KeyboardInterrupt:
-            sdk.StopMotion()
             print("Stopped by Ctrl+C.")
-        except Exception:
-            sdk.StopMotion()
-            raise
         finally:
+            if log:
+                save_log(log, args)
             if gripper is not None:
                 gripper.disconnect()
-            set_manual(sdk)
 
 
 if __name__ == "__main__":

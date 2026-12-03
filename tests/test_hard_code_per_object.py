@@ -11,7 +11,8 @@ from tasks.hard_code_per_object import (
     SERVIETTE_WIDTH_M,
     ScrapeGraspConfig,
     canonical_label,
-    execute_scrape_grasp,
+    compensated_close,
+    pick_from_camera,
     pick_object,
     plan_from_seen_object,
     plan_scrape_grasp,
@@ -20,20 +21,35 @@ from tasks.hard_code_per_object import (
 from vision.api import SeenObject
 
 
-def test_tcp_pose_from_fingers_orientation_and_position():
+def test_tcp_pose_from_fingers_default_closing_axis():
     right = np.array([0.20, -0.30])
-    left = np.array([0.27, -0.30])  # +x direction, 7 cm apart
+    left = np.array([0.279, -0.30])  # left -> right points in -x direction
     T = tcp_pose_from_fingers(right, left, tip_z=0.05)
 
     # Origin at midpoint, z == tip_z
-    assert np.allclose(T[:3, 3], [0.235, -0.30, 0.05])
+    assert np.allclose(T[:3, 3], [0.2395, -0.30, 0.05])
     # Hand perpendicular to table: TCP +z == [0, 0, -1]
     assert np.allclose(T[:3, 2], [0.0, 0.0, -1.0])
-    # TCP +y points from right finger toward left finger (+x)
-    assert np.allclose(T[:3, 1], [1.0, 0.0, 0.0])
+    # Default closing_axis="-x": TCP -x points from left finger -> right finger ([-1, 0, 0])
+    assert np.allclose(-T[:3, 0], [-1.0, 0.0, 0.0])
     # Proper right-handed rotation matrix
     assert np.isclose(np.linalg.det(T[:3, :3]), 1.0)
     assert np.allclose(T[:3, :3].T @ T[:3, :3], np.eye(3))
+
+
+@pytest.mark.parametrize("axis,col,sign", [
+    ("y", 1, 1.0),
+    ("-y", 1, -1.0),
+    ("x", 0, 1.0),
+    ("-x", 0, -1.0),
+])
+def test_tcp_pose_closing_axis_options(axis, col, sign):
+    right = np.array([0.20, -0.30])
+    left = np.array([0.279, -0.30])  # left -> right is [-1, 0, 0]
+    T = tcp_pose_from_fingers(right, left, tip_z=0.05, cfg=ScrapeGraspConfig(closing_axis=axis))
+    assert np.allclose(sign * T[:3, col], [-1.0, 0.0, 0.0])
+    assert np.allclose(T[:3, 2], [0.0, 0.0, -1.0])
+    assert np.isclose(np.linalg.det(T[:3, :3]), 1.0)
 
 
 @pytest.mark.parametrize("label,diameter", [
@@ -42,7 +58,7 @@ def test_tcp_pose_from_fingers_orientation_and_position():
     ("onderlegger", ONDERLEGGER_DIAMETER_M),
     ("onderleggertje", ONDERLEGGER_DIAMETER_M),
 ])
-def test_round_scrape_plan_closest_point_to_arm(label, diameter):
+def test_round_scrape_plan_and_compensation_direction(label, diameter):
     center = np.array([0.40, 0.00])
     arm_xy = np.array([0.10, 0.00])  # arm is in -x direction from center
     cfg = ScrapeGraspConfig()
@@ -54,16 +70,21 @@ def test_round_scrape_plan_closest_point_to_arm(label, diameter):
     radius = diameter / 2.0
     # Right finger is 4 cm inside the border
     assert np.isclose(np.linalg.norm(plan.right_finger_xy - center), radius - cfg.right_finger_inset_m)
-    # Left finger is 7 cm outward from right finger -> 3 cm outside the border
+    # Left finger is open_finger_span_m (~7.9 cm) outward from right finger
     assert np.isclose(np.linalg.norm(plan.left_finger_xy - plan.right_finger_xy), cfg.open_finger_span_m)
-    assert np.isclose(np.linalg.norm(plan.left_finger_xy - center), radius + (cfg.open_finger_span_m - cfg.right_finger_inset_m))
-    # Hover is 5 cm above table_z, touch is at table_z, lift is above table_z
+    # Hover is 5 cm above table_z, touch is at table_z
     assert np.isclose(plan.T_hover[2, 3], 0.02 + cfg.hover_height_m)
     assert np.isclose(plan.T_touch[2, 3], 0.02)
-    assert np.isclose(plan.T_lift[2, 3], 0.02 + cfg.lift_height_m)
-    # Same XY for hover, touch, and lift (pure vertical descend and lift)
     assert np.allclose(plan.T_hover[:2, 3], plan.T_touch[:2, 3])
-    assert np.allclose(plan.T_touch[:2, 3], plan.T_lift[:2, 3])
+    # FingerCompensation sideways_dir must point from left finger -> right finger (+x, inward toward center)
+    assert np.allclose(plan.comp.sideways_dir, [1.0, 0.0, 0.0])
+    # End of compensated close shifts TCP ~39.5 mm toward right finger and ~14.2 mm up
+    end_pose = plan.comp.pose_at(plan.comp.duration)
+    assert np.isclose(end_pose[0, 3] - plan.T_touch[0, 3], cfg.open_finger_span_m / 2.0, atol=1e-4)
+    assert end_pose[2, 3] > plan.T_touch[2, 3] + 0.010
+    # T_lift is directly above the post-close pose
+    assert np.allclose(plan.T_lift[:2, 3], end_pose[:2, 3])
+    assert np.isclose(plan.T_lift[2, 3], end_pose[2, 3] + cfg.lift_height_m)
 
 
 def test_serviette_plan_aligns_along_short_axis_closest_to_arm():
@@ -77,14 +98,18 @@ def test_serviette_plan_aligns_along_short_axis_closest_to_arm():
     assert plan.label == "paper_napkin"
     assert np.allclose(plan.outward_dir, [0.0, 1.0])
     half_w = SERVIETTE_WIDTH_M / 2.0
-    # Right finger is 4 cm inside the short-side border -> (half_w - 0.04) from center
-    assert np.allclose(plan.right_finger_xy, center + np.array([0.0, half_w - 0.04]))
-    # Left finger is 3 cm outside the short-side border -> (half_w + 0.03) from center
-    assert np.allclose(plan.left_finger_xy, center + np.array([0.0, half_w + 0.03]))
+    assert np.allclose(plan.right_finger_xy, center + np.array([0.0, half_w - cfg.right_finger_inset_m]))
+    assert np.allclose(
+        plan.left_finger_xy,
+        center + np.array([0.0, half_w - cfg.right_finger_inset_m + cfg.open_finger_span_m]),
+    )
+    # Sideways compensation points toward right finger (-y)
+    assert np.allclose(plan.comp.sideways_dir, [0.0, -1.0, 0.0])
 
-    # With arm on -y side, outward_dir flips to -y
+    # With arm on -y side, outward_dir flips to -y and compensation flips to +y
     plan_neg = plan_scrape_grasp("paper_napkin", center, table_z=0.0, yaw=0.0, arm_xy=[0.30, -0.50], cfg=cfg)
     assert np.allclose(plan_neg.outward_dir, [0.0, -1.0])
+    assert np.allclose(plan_neg.comp.sideways_dir, [0.0, 1.0, 0.0])
 
 
 def test_serviette_requires_yaw():
@@ -123,14 +148,47 @@ class _FakeAction:
         return _Status()
 
 
+class _FakeSDK:
+    def __init__(self, robot):
+        self._robot = robot
+        self.servo_poses = []
+        self.started = False
+        self.ended = False
+
+        class _Pkg:
+            tl_cur_pos = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+        self.robot_state_pkg = _Pkg()
+
+    def ServoMoveStart(self):
+        self.started = True
+        return 0
+
+    def ServoCart(self, mode, desc_pos, pos_gain, cmdT=0.008):
+        self.servo_poses.append(list(desc_pos))
+        # Update fake robot TCP to the streamed pose (mm -> m)
+        self._robot._tcp[:3, 3] = np.asarray(desc_pos[:3], float) / 1000.0
+        self.robot_state_pkg.tl_cur_pos = list(desc_pos)
+        return 0
+
+    def ServoMoveEnd(self):
+        self.ended = True
+        return 0
+
+
 class _FakeRobot:
     def __init__(self, arm_xy=(0.0, 0.0)):
         self.events = []
         self._tcp = np.eye(4)
         self._tcp[:2, 3] = arm_xy
+        self.robot = _FakeSDK(self)
 
     def get_tcp_pose(self):
         return self._tcp.copy()
+
+    def _convert_homogeneous_pose_to_fairino_pose(self, T):
+        # [x_mm, y_mm, z_mm, 0, 0, 0]
+        return np.array([T[0, 3] * 1000.0, T[1, 3] * 1000.0, T[2, 3] * 1000.0, 0.0, 0.0, 0.0])
 
     def move_to_tcp_pose(self, pose, joint_speed=None):
         self.events.append(("move_to_tcp_pose", pose.copy(), joint_speed))
@@ -146,31 +204,73 @@ class _FakeRobot:
 class _FakeGripper:
     def __init__(self, events):
         self.events = events
+        self.left = 0.0
+        self.right = 0.0
 
-    def open(self):
-        self.events.append(("gripper_open",))
+    def set_speed(self, speed):
+        self.events.append(("gripper_set_speed", speed))
 
-    def close_left(self):
-        self.events.append(("gripper_close_left",))
+    def set_both(self, left, right, wait=True):
+        self.events.append(("gripper_set_both", left, right, wait))
+        self.left = left
+        self.right = right
 
 
-def test_execute_scrape_grasp_order():
+def test_full_compensated_scrape_grasp_pipeline():
     robot = _FakeRobot(arm_xy=(0.0, 0.0))
     gripper = _FakeGripper(robot.events)
+    # Fast finger_speed so the real-time ServoCart loop finishes quickly in tests
+    cfg = ScrapeGraspConfig(finger_speed=1000.0, arm_lag=0.0, finger_delay=0.0, period=0.008)
 
-    plan = pick_object(robot, "bord", center_xy=[0.4, 0.0], table_z=0.0, gripper=gripper)
+    plan = pick_object(robot, "bord", center_xy=[0.4, 0.0], table_z=0.0, gripper=gripper, cfg=cfg)
 
     kinds = [e[0] for e in robot.events]
     assert kinds == [
-        "gripper_open",
         "move_to_tcp_pose",         # hover 5 cm above table
-        "move_linear_to_tcp_pose",  # descend vertically to table_z
-        "gripper_close_left",       # close left finger, keep right still
-        "move_linear_to_tcp_pose",  # lift vertically
+        "gripper_set_speed",        # 100 %/s for opening
+        "gripper_set_both",         # open (0, 0)
+        "move_linear_to_tcp_pose",  # descend to T_touch
+        "gripper_set_speed",        # finger_speed for close
+        "gripper_set_both",         # mirrored close (100, 100, wait=False)
+        "move_linear_to_tcp_pose",  # vertical lift from post-close pose
     ]
-    assert np.allclose(robot.events[1][1], plan.T_hover)
-    assert np.allclose(robot.events[2][1], plan.T_touch)
-    assert np.allclose(robot.events[4][1], plan.T_lift)
+    assert robot.robot.started and robot.robot.ended
+    assert len(robot.robot.servo_poses) >= 5
+
+    # Lift pose matches plan.T_lift (shifted sideways by ~39.5 mm and up by ~14.2 mm + lift_height_m)
+    T_lift_sent = robot.events[-1][1]
+    assert np.allclose(T_lift_sent[:3, 3], plan.T_lift[:3, 3], atol=1e-4)
+    assert np.allclose(T_lift_sent[:3, :3], plan.T_touch[:3, :3])
+
+
+def test_compensated_close_refuses_if_not_at_touch():
+    robot = _FakeRobot(arm_xy=(0.0, 0.0))
+    plan = plan_scrape_grasp("bord", [0.4, 0.0], table_z=0.0, arm_xy=[0.0, 0.0])
+    # Robot is still at (0, 0), far from plan.T_touch
+    with pytest.raises(RuntimeError, match="from T_touch"):
+        compensated_close(robot, None, plan)
+
+
+def test_pick_from_camera_skips_unsupported_and_picks_live_detection():
+    class _FakeLocator:
+        def get_objects(self):
+            T_cup = np.eye(4)
+            T_cup[:3, 3] = [0.30, 0.10, 0.09]
+            T_plate = np.eye(4)
+            T_plate[:3, 3] = [0.40, -0.10, 0.01]
+            return [
+                SeenObject("coffee_cup", 0.95, T_cup, (0.07, 0.07, 0.09), None, 0.0, np.zeros((4, 2)), 0.0),
+                SeenObject("paper_plate", 0.88, T_plate, (0.181, 0.181, 0.01), None, 0.0, np.zeros((4, 2)), 0.0),
+            ]
+
+    robot = _FakeRobot(arm_xy=(0.0, -0.10))
+    gripper = _FakeGripper(robot.events)
+    cfg = ScrapeGraspConfig(finger_speed=1000.0, arm_lag=0.0, finger_delay=0.0, period=0.008)
+
+    plan = pick_from_camera(robot, _FakeLocator(), gripper=gripper, cfg=cfg)
+    assert plan.label == "paper_plate"
+    assert np.allclose(plan.center_xy, [0.40, -0.10])
+    assert robot.robot.started and robot.robot.ended
 
 
 def test_canonical_label():
