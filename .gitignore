@@ -16,8 +16,9 @@ results/
 *.mp4
 .cache/
 
-# Calibration files are per setup; commit them deliberately with `git add -f` if wanted
-vision/calib/*.json
+# Camera calibration (vision/calib/table.json) IS committed so every laptop uses the same one; only the
+# check pictures are ignored. Re-run scripts/calibrate_touch.py and commit the new file if the camera or robot moves.
+vision/calib/*.png
 
 # OS / editors
 .DS_Store

@@ -46,7 +46,7 @@ def main() -> None:
     ap.add_argument("--frames", type=int, default=10, help="frames for --background / --enroll")
     ap.add_argument("--color-thresh", type=float, default=18.0, help="Lab distance to the background = object")
     ap.add_argument("--min-height", type=float, default=0.008, help="height above table = object [m]")
-    ap.add_argument("--workspace", type=float, nargs=4, default=[0.15, 1.0, -0.6, 0.6], metavar=("X0", "X1", "Y0", "Y1"))
+    ap.add_argument("--workspace", type=float, nargs=4, default=[-0.8, 1.0, -1.0, 0.8], metavar=("X0", "X1", "Y0", "Y1"))
     ap.add_argument("--show", action="store_true", help="live window (q quits)")
     ap.add_argument("--out", default="logs/objects.json")
     args = ap.parse_args()

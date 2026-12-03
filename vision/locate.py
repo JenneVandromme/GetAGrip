@@ -104,7 +104,7 @@ class Background:
 
 class Locator:
     def __init__(self, calib, background: Background | None = None, prototypes: dict | None = None,
-                 workspace=((0.15, 1.0), (-0.6, 0.6)), min_height: float = 0.008, max_height: float = 0.30,
+                 workspace=((-0.8, 1.0), (-1.0, 0.8)), min_height: float = 0.008, max_height: float = 0.30,
                  color_thresh: float = 18.0, min_area_m2: float = 0.0015, segmenter=None):
         if calib.T_base_cam is None:
             raise ValueError("Calibration has no camera pose: run scripts/calibrate_camera.py --camera zed:<host> ...")

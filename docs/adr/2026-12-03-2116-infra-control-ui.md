@@ -54,3 +54,8 @@ typed-command mode (`fairino_fingers.py --lines`). Camera windows still open as 
   adopts the sessions. Refused if `import ui.server, ui.telemetry, ui.programs, sim.fairino.model` fails.
   Verified: shell kept its env var, a running sim program kept answering, broken telemetry.py refused.
   Windows: exec doesn't keep the pid, so there it says to restart launch.py.
+- 2026-12-03 22:20: merged origin/main into F_UI. Conflict only in sim/fairino/fake_sdk.py (both sides added
+  ServoCart + an IK fix). Kept main's mink IK (soft limits built in; dropped our capped-step DLS) and ONE servo
+  implementation: main's API/error behaviour + our 85 ms command queue (main's robot/fairino_arm.py and
+  tasks/hard_code_per_object.py assume that lag too). sim_drag_to kept. Checked: 128 tests, finger close plan 5/5 +
+  run, handshake sim, fairino_goto --sim (scrape close), UI server.
