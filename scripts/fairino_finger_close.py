@@ -29,6 +29,7 @@ from __future__ import annotations
 import _common  # noqa: F401  (repo root on sys.path)
 
 import argparse
+import contextlib
 import csv
 import json
 import time
@@ -52,18 +53,24 @@ def above(T: np.ndarray, mm: float) -> np.ndarray:
     return T
 
 
-def plan(robot, args):
-    """Returns (q_above, T_above, T_retreat, comp, problems). Reads the robot only."""
-    problems = []
+def touch_pose(robot, args) -> tuple[np.ndarray, np.ndarray]:
+    """(joints, TCP pose) of the taught touch pose, or of where the arm is now with --here."""
     if args.here:
-        q_touch, T_touch = robot.get_joint_configuration(), robot.get_tcp_pose()
-    else:
-        path = pose_file(args.pose)
-        if not path.exists():
-            raise SystemExit(f"{path} does not exist. Record it: uv run python scripts/fairino_teach.py "
-                             f"record {args.pose} --drag")
-        q_touch = np.radians(json.loads(path.read_text())["joints_deg"][0])
-        T_touch = robot.forward_kinematics(q_touch)
+        return robot.get_joint_configuration(), robot.get_tcp_pose()
+    path = pose_file(args.pose)
+    if not path.exists():
+        raise SystemExit(f"{path} does not exist. Record it: uv run python scripts/fairino_teach.py "
+                         f"record {args.pose} --drag")
+    q_touch = np.radians(json.loads(path.read_text())["joints_deg"][0])
+    return q_touch, robot.forward_kinematics(q_touch)
+
+
+def plan(robot, args, touch=None):
+    """Returns (q_above, T_above, T_retreat, comp, problems). Reads the robot only.
+
+    touch: (joints, TCP pose) from touch_pose(), captured earlier (needed with --here once the arm moved)."""
+    problems = []
+    q_touch, T_touch = touch if touch is not None else touch_pose(robot, args)
 
     tilt = np.degrees(np.arccos(np.clip(-T_touch[2, 2], -1, 1)))  # TCP z vs straight down
     if tilt > MAX_TILT_DEG:
@@ -115,10 +122,11 @@ def wait_ok(action, what: str, sdk, timeout: float = 60) -> None:
         raise RuntimeError(f"{what} not reached ({status}); fault {read_status(sdk)['fault']}")
 
 
-def stream(robot, sdk, comp: FingerCompensation, g: HalberdFingers, args) -> list[tuple]:
-    """Start both fingers and stream the compensating TCP poses (ServoCart, absolute, base frame) in sync."""
+def stream(robot, sdk, comp: FingerCompensation, g: HalberdFingers, args, log: list) -> None:
+    """Start both fingers and stream the compensating TCP poses (ServoCart, absolute, base frame) in sync.
+
+    Appends (t, planned %, left %, right %, commanded xyz mm, measured xyz mm) to `log`."""
     to_fairino = robot._convert_homogeneous_pose_to_fairino_pose  # [x, y, z, rx, ry, rz] mm / deg
-    log = []
     check(sdk.ServoMoveStart(), "ServoMoveStart")
     try:
         g.set_both(comp.end, comp.end, wait=False)
@@ -135,7 +143,6 @@ def stream(robot, sdk, comp: FingerCompensation, g: HalberdFingers, args) -> lis
             time.sleep(max(0.0, tick - time.perf_counter()))
     finally:
         sdk.ServoMoveEnd()
-    return log
 
 
 def save_log(log: list[tuple], args) -> None:
@@ -155,36 +162,58 @@ def save_log(log: list[tuple], args) -> None:
         print("!! The loop could not keep up with --period: raise it (max 0.016 s).")
 
 
-def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
-    st = read_status(sdk)
-    print("\nConnecting to the gripper (BLE scan ~5 s)...")
-    with HalberdFingers.connect(args.gripper) as g:
-        print(f"gripper {args.gripper}: left {g.left:.0f} %, right {g.right:.0f} %")
-        first_jump = np.degrees(np.abs(q_above - robot.get_joint_configuration())).max()
-        how = f"MoveL {args.approach:g} mm straight up" if args.here else "MoveJ above the touch pose"
-        print(f"\nAbout to: set speed {args.speed}%, automatic mode, {how} (biggest joint change {first_jump:.0f} deg),")
-        print(f"both fingers to {comp.start:g} %, MoveL down to the table, close both fingers while the arm keeps the")
-        print(f"{comp.fixed} tip in place, MoveL straight up, manual mode. Area clear? E-stop in hand? Ctrl+C stops.")
-        if input("Type 'yes' to continue: ").strip().lower() != "yes":
-            print("Aborted, nothing was sent.")
-            return
+def preflight(robot, st: dict) -> list[str]:
+    """Jenne's pre-move checks + 'is someone else moving the arm' (1 s)."""
+    issues = problems_before_moving(st)
+    q0 = robot.get_joint_configuration()
+    time.sleep(1.0)
+    if np.degrees(np.abs(robot.get_joint_configuration() - q0)).max() > 0.2:
+        issues.append("the arm moved in the last second: someone else is moving it")
+    return issues
 
-        check(sdk.SetSpeed(args.speed), "SetSpeed")
-        if st["mode"] != 0 and (err := sdk.Mode(0)) != 0:
-            raise SystemExit(f"Switching to automatic mode was refused (error {err}). Nothing moved.")
-        log = []
-        try:
-            if not st["enabled"]:
-                check(sdk.RobotEnable(1), "RobotEnable(1)")
+
+@contextlib.contextmanager
+def armed(sdk, speed: int, g: HalberdFingers | None = None):
+    """SetSpeed -> automatic mode -> enable; on any error/Ctrl+C stop arm (+ fingers); always back to manual."""
+    st = read_status(sdk)
+    check(sdk.SetSpeed(speed), "SetSpeed")
+    if st["mode"] != 0 and (err := sdk.Mode(0)) != 0:
+        raise SystemExit(f"Switching to automatic mode was refused (error {err}). Nothing moved.")
+    try:
+        if not st["enabled"]:
+            check(sdk.RobotEnable(1), "RobotEnable(1)")
+        yield
+    except BaseException:
+        sdk.StopMotion()
+        if g is not None:
+            g.stop()
+        raise
+    finally:
+        fault = read_status(sdk)["fault"]
+        if fault != (0, 0):
+            print(f"Controller fault {fault}: clear it with `uv run python scripts/fairino_check.py --reset --manual`")
+        set_manual(sdk)
+
+
+def go_above(robot, sdk, q_above, T_above, args) -> None:
+    """To the pose above the touch pose. With --here the arm starts at the table: straight up, never sideways."""
+    if args.here and np.linalg.norm(robot.get_tcp_pose()[:3, 3] - T_above[:3, 3]) > 0.002:
+        wait_ok(robot.move_linear_to_tcp_pose(T_above, linear_speed=args.linear_speed), "pose above", sdk)
+    else:
+        wait_ok(robot.move_to_joint_configuration(q_above, joint_speed=args.joint_speed), "pose above", sdk)
+
+
+def execute(robot, sdk, g: HalberdFingers, q_above, T_above, T_retreat, comp, args) -> None:
+    """The whole sequence (the user already typed yes). Ends above the table, in manual mode."""
+    log: list[tuple] = []
+    try:
+        with armed(sdk, args.speed, g):
             print("  -> above the touch pose")
-            if args.here:  # starting at the table: straight up, never sideways along it
-                wait_ok(robot.move_linear_to_tcp_pose(T_above, linear_speed=args.linear_speed), "pose above", sdk)
-            else:
-                wait_ok(robot.move_to_joint_configuration(q_above, joint_speed=args.joint_speed), "pose above", sdk)
+            go_above(robot, sdk, q_above, T_above, args)
             print(f"  -> both fingers to {comp.start:g} %")
             g.set_speed(100)
             g.set_both(comp.start, comp.start)
-            print("  -> down to the table")
+            print("  -> down to the table" + (f" (stopping {args.hover:g} mm above it)" if args.hover else ""))
             wait_ok(robot.move_linear_to_tcp_pose(comp.T_start, linear_speed=args.linear_speed), "touch pose", sdk)
             time.sleep(0.3)
             off = np.linalg.norm(robot.get_tcp_pose()[:3, 3] - comp.T_start[:3, 3]) * 1000
@@ -193,7 +222,7 @@ def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
             print(f"  -> both fingers {comp.start:g} -> {comp.end:g} % at {args.finger_speed:g} %/s, "
                   f"{comp.fixed} tip held in place")
             g.set_speed(args.finger_speed)
-            log = stream(robot, sdk, comp, g, args)
+            stream(robot, sdk, comp, g, args, log)
             deadline = time.monotonic() + 2.0
             while max(abs(g.left - comp.end), abs(g.right - comp.end)) > 1 and time.monotonic() < deadline:
                 time.sleep(0.02)
@@ -201,29 +230,39 @@ def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
             print("  -> straight up")
             wait_ok(robot.move_linear_to_tcp_pose(T_retreat, linear_speed=args.linear_speed), "retreat", sdk)
             print("Done.")
+    finally:
+        save_log(log, args)
+
+
+def describe(comp, args, first_jump: float) -> str:
+    how = f"MoveL {args.approach:g} mm straight up" if args.here else "MoveJ above the touch pose"
+    where = f"down to {args.hover:g} mm ABOVE the table" if args.hover else "down to the table"
+    return (f"set speed {args.speed}%, automatic mode, {how} (biggest joint change {first_jump:.0f} deg),\n"
+            f"both fingers to {comp.start:g} %, MoveL {where}, close both fingers while the arm keeps the\n"
+            f"{comp.fixed} tip in place, MoveL straight up, manual mode.")
+
+
+def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
+    print("\nConnecting to the gripper (BLE scan ~5 s)...")
+    with HalberdFingers.connect(args.gripper) as g:
+        print(f"gripper {args.gripper}: left {g.left:.0f} %, right {g.right:.0f} %")
+        first_jump = np.degrees(np.abs(q_above - robot.get_joint_configuration())).max()
+        print("\nAbout to: " + describe(comp, args, first_jump))
+        print("Area clear? E-stop in hand? Ctrl+C stops.")
+        if input("Type 'yes' to continue: ").strip().lower() != "yes":
+            print("Aborted, nothing was sent.")
+            return
+        try:
+            execute(robot, sdk, g, q_above, T_above, T_retreat, comp, args)
         except KeyboardInterrupt:
-            sdk.StopMotion()
-            g.stop()
             print("Stopped by Ctrl+C.")
-        except Exception:
-            sdk.StopMotion()
-            g.stop()
-            raise
-        finally:
-            save_log(log, args)
-            fault = read_status(sdk)["fault"]
-            if fault != (0, 0):
-                print(f"Controller fault {fault}: clear it with `uv run python scripts/fairino_check.py --reset --manual`")
-            set_manual(sdk)
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def add_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ip", default=DEFAULT_IP)
     p.add_argument("--gripper", default=DEFAULT_NAME, help=f"BLE name (default {DEFAULT_NAME})")
     p.add_argument("--pose", default="touch", help="pose file with the touch pose as pose 1 (default: touch)")
     p.add_argument("--here", action="store_true", help="use the arm's current pose as the touch pose")
-    p.add_argument("--run", action="store_true", help="actually move (default: read only)")
     p.add_argument("--fixed", choices=["right", "left"], default="right", help="fingertip that stays in place")
     p.add_argument("--closing-axis", choices=list(AXES), default="y",
                    help="TCP axis pointing from the left finger to the right finger (default y): VERIFY")
@@ -238,7 +277,9 @@ def main() -> None:
     p.add_argument("--speed", type=int, default=10, help="global speed override %% (default 10)")
     p.add_argument("--joint-speed", type=float, default=0.3, help="MoveJ to above the touch pose, rad/s (default 0.3)")
     p.add_argument("--linear-speed", type=float, default=0.02, help="MoveL down / up, m/s (default 0.02)")
-    args = p.parse_args()
+
+
+def check_args(args) -> None:
     if not 1 <= args.speed <= 100:
         raise SystemExit("--speed must be between 1 and 100 %")
     if not 0.001 <= args.period <= 0.016:
@@ -249,6 +290,14 @@ def main() -> None:
         raise SystemExit("--start / --end must be 0..100 % and differ")
     if args.approach < 10 or args.hover < 0:
         raise SystemExit("--approach must be >= 10 mm and --hover >= 0")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_args(p)
+    p.add_argument("--run", action="store_true", help="actually move (default: read only)")
+    args = p.parse_args()
+    check_args(args)
 
     with connect(args.ip) as robot:
         sdk = robot.robot
@@ -263,11 +312,7 @@ def main() -> None:
                 print("\nWould NOT move, because:\n  - " + "\n  - ".join(issues))
             print("\nRead-only. Add --run to move.")
             return
-        issues += problems_before_moving(st)
-        q0 = robot.get_joint_configuration()
-        time.sleep(1.0)
-        if np.degrees(np.abs(robot.get_joint_configuration() - q0)).max() > 0.2:
-            issues.append("the arm moved in the last second: someone else is moving it")
+        issues += preflight(robot, st)
         if issues:
             print("\nNOT moving, because:\n  - " + "\n  - ".join(issues))
             return

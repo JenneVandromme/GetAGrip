@@ -32,3 +32,8 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
 ## Log
 - 2026-12-03: planner tests pass (fixed tip constant to 1e-12, moving tip at table height); full script run
   against a fake arm + fake gripper: 292 setpoints at 8.0 ms, right tip spread 0.000 mm, TCP y 39.5 / z 16.9 mm.
+- 2026-12-03 13:36: `scripts/test_finger_close.py`: guided hardware test, `yes`/`skip` per step:
+  1 connect (read only) -> 2 fingers only (measures BLE delay, checks mirrored) -> 3 10 mm sideways nudge in
+  the air, user says which way it went, wrong `--closing-axis` flipped for the session -> 4 full close
+  `--test-hover` 20 mm above the table -> 5 on the table. `fairino_finger_close.py` split into reusable
+  `plan/touch_pose/preflight/armed/go_above/execute`. Both scripts verified against fakes only.
