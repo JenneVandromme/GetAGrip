@@ -29,3 +29,4 @@ Branch: F_HandDetection   Owner: hand-detection session (Jenne)
 
 ## Log
 - 2026-12-03 15:32: built; `uv run pytest` 89 passed.
+- 2026-12-03: test mode turns the gripper to point down (--keep-orientation to skip), IK-checks moves first and refuses unreachable spots, warns near joint limits. Merged to main.
