@@ -16,7 +16,9 @@ calibrate (keys in the camera window):
 
 test (keys in the camera window):
     SPACE  "move": freezes the target under your fingertip, 1.5 s countdown (take your hand away!), then the
-           TCP rises to --hover above the table and moves in a straight line to above the target
+           TCP rises to --hover above the table (turning the gripper to point straight down; --keep-orientation
+           keeps it as it is) and moves in a straight line to above the target. Unreachable targets are
+           checked with the controller's IK first and refused with a message (no crash)
     b      back to the pose the robot had when the test started      Esc  STOP the robot      q  quit
     Targets outside the calibrated area (+5 cm) are refused. One 'yes' in the terminal before the first move.
 """
@@ -49,6 +51,14 @@ def put_lines(img, lines, color=(0, 255, 0)):
         cv2.putText(img, s, (10, 28 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2, cv2.LINE_AA)
 
 
+def put_lines_from(img, lines, start: int):
+    for i, s in enumerate(lines):
+        col = (0, 0, 255) if s.startswith(("CONTROLLER", "NEAR")) else (0, 255, 0)
+        y = 28 + 26 * (start + i)
+        cv2.putText(img, s, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(img, s, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col, 2, cv2.LINE_AA)
+
+
 def wait_state(sdk, cond, timeout=3.0) -> bool:
     t_end = time.time() + timeout
     while time.time() < t_end:
@@ -66,6 +76,9 @@ class Arm:
         self.dragging = False
         self.home = None
         self.action = None
+        err, lim = self.sdk.GetJointSoftLimitDeg()
+        v = [float(x) for x in lim] if err == 0 and lim else [-175, 175] * 6
+        self.limits = [(v[2 * i], v[2 * i + 1]) for i in range(6)]
 
     def tcp(self) -> np.ndarray:
         return self.robot.get_tcp_pose()
@@ -111,23 +124,50 @@ class Arm:
         self.home = self.robot.get_joint_configuration()
         return True
 
+    def down_orientation(self, T) -> np.ndarray:
+        """Gripper pointing straight down (tool z = -world z), keeping the current yaw of the fingers."""
+        x = T[:3, 0].copy()
+        x[2] = 0.0
+        if np.linalg.norm(x) < 1e-3:  # tool x is vertical: use tool y for the yaw instead
+            x = np.cross(T[:3, 1], [0.0, 0.0, 1.0])
+        x /= np.linalg.norm(x)
+        z = np.array([0.0, 0.0, -1.0])
+        return np.column_stack([x, np.cross(z, x), z])
+
     def plan_hover_moves(self, target_xyz) -> list[np.ndarray]:
-        """Up to hover height at the current x,y (if needed), then straight to above the target.
-        The gripper keeps its current orientation."""
+        """Up to hover height at the current x,y (if needed, turning the gripper to point down on the way),
+        then straight to above the target. --keep-orientation keeps the current gripper orientation."""
         T = self.tcp()
+        R = T[:3, :3] if self.args.keep_orientation else self.down_orientation(T)
         z_hover = target_xyz[2] + self.args.hover
         poses = []
-        if T[2, 3] < z_hover - 0.005:
+        if T[2, 3] < z_hover - 0.005 or not np.allclose(R, T[:3, :3], atol=1e-3):
             up = T.copy()
-            up[2, 3] = z_hover
+            up[:3, :3] = R
+            up[2, 3] = max(T[2, 3], z_hover)
             poses.append(up)
-        goal = T.copy()
+        goal = np.eye(4)
+        goal[:3, :3] = R
         goal[:3, 3] = [target_xyz[0], target_xyz[1], z_hover]
         poses.append(goal)
         return poses
 
-    def start_linear(self, pose):
-        self.action = self.robot.move_linear_to_tcp_pose(pose, linear_speed=self.args.linear_speed)
+    def unreachable(self, poses) -> str | None:
+        """Check every pose with the controller's IK BEFORE moving. Returns a reason or None."""
+        for i, pose in enumerate(poses):
+            if self.robot.inverse_kinematics(pose) is None:
+                p = pose[:3, 3]
+                return (f"not reachable ({'rise/turn' if i < len(poses) - 1 else 'target'} at "
+                        f"{p[0]:+.3f}, {p[1]:+.3f}, {p[2]:+.3f} m)")
+        return None
+
+    def start_linear(self, pose) -> str | None:
+        try:
+            self.action = self.robot.move_linear_to_tcp_pose(pose, linear_speed=self.args.linear_speed)
+            return None
+        except Exception as e:  # unreachable / refused: report, don't crash
+            self.action = None
+            return f"move refused: {str(e).splitlines()[0][:120]}"
 
     def start_home(self):
         self.action = self.robot.move_to_joint_configuration(self.home, joint_speed=0.5)
@@ -161,6 +201,8 @@ def main() -> None:
     ap.add_argument("--speed", type=int, default=100,
                     help="test: global speed %% (default 100, so --linear-speed is the actual TCP speed)")
     ap.add_argument("--countdown", type=float, default=1.5, help="test: seconds between SPACE and moving")
+    ap.add_argument("--keep-orientation", action="store_true",
+                    help="test: keep the gripper's current orientation (default: turn it to point straight down)")
     ap.add_argument("--fresh", action="store_true", help="calibrate: start a new calibration (default: add to it)")
     args = ap.parse_args()
     if args.viewer:
@@ -251,11 +293,16 @@ def main() -> None:
                         elif not started:  # start this target's moves exactly once
                             started = True
                             queue = arm.plan_hover_moves(tgt)
-                            arm.start_linear(queue.pop(0))
-                            msg = f"moving to ({tgt[0]:+.3f}, {tgt[1]:+.3f}) at {args.hover * 100:.0f} cm hover"
+                            why = arm.unreachable(queue) or arm.start_linear(queue.pop(0))
+                            if why:
+                                msg, frozen, queue = f"{why}: pick another spot", None, []
+                            else:
+                                msg = f"moving to ({tgt[0]:+.3f}, {tgt[1]:+.3f}) at {args.hover * 100:.0f} cm hover"
                     if arm.action is not None and arm.done():
                         if queue:
-                            arm.start_linear(queue.pop(0))
+                            why = arm.start_linear(queue.pop(0))
+                            if why:
+                                msg, frozen, queue = why, None, []
                         else:
                             arm.action, frozen = None, None
                             p = arm.tcp()[:3, 3]
@@ -264,9 +311,20 @@ def main() -> None:
                     lines = [f"TEST  calibration: {calib.n} points, ~{e.get('loo_rms', e.get('fit_rms', 0)):.0f} mm",
                              msg, "SPACE move   b back   Esc STOP   q quit"]
                     if read_status(arm.sdk)["fault"] != (0, 0):
-                        lines.append(f"CONTROLLER FAULT {read_status(arm.sdk)['fault']}")
+                        lines.append(f"CONTROLLER FAULT {read_status(arm.sdk)['fault']}: fairino_check.py --reset")
 
-                put_lines(vis, lines)
+                st_now = read_status(arm.sdk)
+                if args.mode == "calibrate" and st_now["fault"] != (0, 0):
+                    lines.append(f"CONTROLLER FAULT {st_now['fault']} (3,x = joint x over its limit: drag it back, "
+                                 "then fairino_check.py --reset)")
+                q_now = np.degrees(robot.get_joint_configuration()) if st_now["fault"] == (0, 0) else None
+                if q_now is not None:
+                    near = [f"J{i + 1} {q:.0f} deg" for i, (q, (lo, hi)) in enumerate(zip(q_now, arm.limits))
+                            if q < lo + 10 or q > hi - 10]
+                    if near:
+                        lines.append("NEAR JOINT LIMIT: " + ", ".join(near) + "  (turn it back)")
+                put_lines(vis, lines[:2], (0, 255, 0))
+                put_lines_from(vis, lines[2:], 2)
                 cv2.imshow(WIN, vis)
                 k = cv2.waitKey(1) & 0xFF
                 if k == 255:
