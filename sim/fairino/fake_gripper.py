@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 import time
 
+from sim.fairino.sim_objects import set_sim_fingers
 from ui.telemetry import send
 
 
@@ -21,6 +22,7 @@ class FakeHalberdFingers:
         self._t = time.monotonic()
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        set_sim_fingers(0.0, 0.0)
         threading.Thread(target=self._publish, daemon=True).start()
 
     @classmethod
@@ -43,6 +45,8 @@ class FakeHalberdFingers:
                 d = self._target[k] - self._pos[k]
                 step = self._speed[k] * dt
                 self._pos[k] = self._target[k] if abs(d) <= step else self._pos[k] + step * (1 if d > 0 else -1)
+            l_pct, r_pct = self._pos[0], self._pos[1]
+        set_sim_fingers(l_pct, r_pct)
 
     def _publish(self):
         last = None
@@ -77,6 +81,10 @@ class FakeHalberdFingers:
     def set_left(self, percent: float, wait: bool = True): self._move({0: percent}, wait)
     def set_right(self, percent: float, wait: bool = True): self._move({1: percent}, wait)
     def set_both(self, left: float, right: float, wait: bool = True): self._move({0: left, 1: right}, wait)
+
+    def grab_cup(self, wait: bool = True):
+        self.open(wait=True)
+        self.set_both(50.0, 50.0, wait)
 
     def set_speed(self, percent_per_s: float, finger: int | None = None) -> None:
         for k in ([finger] if finger is not None else [0, 1]):

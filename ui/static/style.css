@@ -132,6 +132,18 @@ button, input { font: inherit; color: inherit; }
 .tl-info { top: 18px; left: 22px; min-width: 230px; }
 .tr-info { top: 18px; right: 22px; min-width: 190px; }
 .bl-info { bottom: 16px; left: 22px; display: flex; gap: 6px; }
+.br-info { bottom: 14px; right: 18px; display: flex; flex-direction: column; gap: 5px; padding: 8px 10px;
+  background: rgba(3, 14, 22, 0.82); border: 1px solid var(--line); pointer-events: auto; backdrop-filter: blur(4px); }
+.sim-bar-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.sim-bar-head .hud-label { margin-bottom: 0; }
+.sim-xy { font-size: 10px; color: var(--muted); letter-spacing: .08em; }
+.sim-row { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+button.mini.accent { border-color: rgba(57,255,160,.45); color: var(--green); }
+button.mini.accent:hover { background: rgba(57,255,160,.18); border-color: var(--green); }
+button.mini.warn { border-color: rgba(255,176,32,.4); color: var(--amber); }
+button.mini.warn:hover { background: rgba(255,176,32,.18); border-color: var(--amber); }
+.yaw-box { display: flex; align-items: center; gap: 4px; font-size: 9.5px; color: var(--muted); letter-spacing: .1em; pointer-events: auto; }
+.yaw-box input { width: 48px; padding: 2px 4px; font-size: 10.5px; pointer-events: auto; }
 .src { font-size: 12px; letter-spacing: .2em; padding: 6px 12px; margin-bottom: 10px; border: 1px solid; display: inline-block; }
 .src.idle { color: var(--muted); border-color: var(--line); }
 .src.sim { color: var(--cyan-2); border-color: var(--cyan); background: rgba(0,229,255,.08); box-shadow: var(--glow); }

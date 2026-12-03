@@ -440,6 +440,145 @@ class TableDemoPipeline:
         return self.start_poses, self.current_poses
 
 
+def watch_and_move_objects(
+    robot,
+    gripper,
+    get_objects_fn: Callable[[], list],
+    targets: dict[str, ObjectPose] = TABLE_SETTING_TARGETS,
+    *,
+    pos_tol_m: float = 0.030,
+    yaw_tol_rad: float = float(np.radians(15.0)),
+    poll_interval_s: float = 0.4,
+    max_cycles: int | None = None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    close_fn: Callable | None = None,
+    dry_run: bool = False,
+    bus=None,
+) -> int:
+    """Continuously poll ``get_objects_fn()`` and move any out-of-place object to ``targets[label]``."""
+    from robot.transforms import wrap_half_turn
+
+    def _pub(phase: str, detected_map: dict[str, Any], table_z_val: float) -> None:
+        if bus is None:
+            return
+        try:
+            bus.publish(TOPIC_TASK_STATE, {
+                "phase": phase,
+                "poses": {
+                    k: {"x": float(v.position[0]), "y": float(v.position[1]), "yaw": v.yaw}
+                    for k, v in detected_map.items()
+                },
+                "table_z": table_z_val,
+                "ts": time.time(),
+            })
+        except Exception:
+            pass
+
+    print("\n=== WATCH MODE: monitoring vision for objects to move (Ctrl+C to stop) ===")
+    moved_total = 0
+    cycles = 0
+    last_idle_key = None
+    warned_unreachable: set[tuple] = set()
+
+    while max_cycles is None or cycles < max_cycles:
+        cycles += 1
+        objs = get_objects_fn()
+        if not objs:
+            if last_idle_key != "empty":
+                print("  [Watch] No objects detected on table — spawn an object in the simulator to test!")
+                last_idle_key = "empty"
+                _pub("watch_empty", {}, 0.0)
+            if max_cycles is None or cycles < max_cycles:
+                time.sleep(poll_interval_s)
+            continue
+
+        detected: dict[str, Any] = {}
+        for o in objs:
+            try:
+                lbl = canonical_label(o.label)
+            except ValueError:
+                continue
+            if lbl not in detected:
+                detected[lbl] = o
+        tz = float(objs[0].table_z)
+
+        action_taken = False
+        for lbl in SET_ORDER:
+            if lbl not in detected or lbl not in targets:
+                continue
+            obj = detected[lbl]
+            tgt = targets[lbl]
+            ox, oy, _ = (float(v) for v in obj.position)
+            xy_err = float(np.hypot(ox - tgt.x, oy - tgt.y))
+            yaw_err = (
+                abs(float(wrap_half_turn(float(obj.yaw) - float(tgt.yaw))))
+                if (tgt.yaw is not None and obj.yaw is not None)
+                else 0.0
+            )
+            if xy_err <= pos_tol_m and yaw_err <= yaw_tol_rad:
+                continue
+
+            warn_key = (lbl, round(ox, 2), round(oy, 2))
+            if warn_key in warned_unreachable:
+                continue
+
+            from_pose = ObjectPose(x=ox, y=oy, yaw=obj.yaw)
+            ond = detected.get("onderleggertje")
+            ond_at_from = ond is not None and float(np.hypot(ond.position[0] - ox, ond.position[1] - oy)) <= 0.04
+            ond_at_tgt = ond is not None and float(np.hypot(ond.position[0] - tgt.x, ond.position[1] - tgt.y)) <= 0.04
+            pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (lbl == "paper_plate" and ond_at_from) else 0.0
+            place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (lbl == "paper_plate" and ond_at_tgt) else 0.0
+
+            yaw_note = "" if tgt.yaw is None else f", target yaw={np.degrees(tgt.yaw):.0f} deg"
+            print(
+                f"\n[Watch] Noticed '{lbl}' at ({ox:+.3f}, {oy:+.3f}) m (conf {obj.confidence:.2f}) "
+                f"-> moving to ({tgt.x:+.3f}, {tgt.y:+.3f}) m{yaw_note}"
+            )
+            _pub(f"watch_moving:{lbl}", detected, tz)
+            tracker = SceneObjectTracker(robot, tz) if not dry_run else None
+            try:
+                ok = move_object(
+                    robot,
+                    gripper,
+                    lbl,
+                    from_pose,
+                    tgt,
+                    tz,
+                    pick_stack_z_m=pick_stack_z,
+                    place_stack_z_m=place_stack_z,
+                    cfg=cfg,
+                    close_fn=close_fn,
+                    dry_run=dry_run,
+                    scene_tracker=tracker,
+                )
+            except RuntimeError as exc:
+                print(f"  [Watch] Could not move '{lbl}' from ({ox:+.3f}, {oy:+.3f}) m: {exc}")
+                warned_unreachable.add(warn_key)
+                continue
+            finally:
+                if tracker is not None:
+                    tracker.close()
+
+            if ok:
+                moved_total += 1
+                action_taken = True
+                last_idle_key = None
+                warned_unreachable.clear()
+            break  # Re-scan vision before picking the next object
+
+        if not action_taken:
+            settled_key = ("settled", tuple(sorted(detected.keys())))
+            if last_idle_key != settled_key:
+                names = ", ".join(sorted(detected.keys()))
+                print(f"  [Watch] Table settled ({names} in place). Spawn or move an object to trigger motion...")
+                last_idle_key = settled_key
+                _pub("watch_settled", detected, tz)
+            if max_cycles is None or cycles < max_cycles:
+                time.sleep(poll_interval_s)
+
+    return moved_total
+
+
 def run_demo(
     robot,
     gripper,
@@ -526,6 +665,11 @@ def main() -> None:
     p.add_argument("--hand-calib", type=Path, default=None,
                    help="hand-point calibration JSON (default: vision/calib/hand_point.json)")
     p.add_argument("--no-mirror", action="store_true", help="disable selfie mirroring on --gesture-camera")
+    p.add_argument("--watch", action="store_true",
+                   help="continuously poll vision and move any newly spawned / displaced object to its target spot")
+    p.add_argument("--watch-interval", type=float, default=0.4, help="seconds between vision scans in --watch mode")
+    p.add_argument("--spawn-preset", action="store_true",
+                   help="with --sim: reset/spawn the 4-object challenge set on the simulated table before starting")
     p.add_argument("--handshake", action="store_true", help="start with open-palm handshake in drag mode")
     p.add_argument("--offer-pose", default="handshake", help="poses/<name>.json for --handshake (default handshake)")
     p.add_argument("--shake-timeout", type=float, default=20.0, help="seconds without shake before returning (default 20)")
@@ -549,8 +693,17 @@ def main() -> None:
             raise
         bus = None
 
+    if args.sim and not args.camera and not args.from_json and not args.fake_detections and bus_perception is None:
+        args.camera = "sim"
     if not args.camera and not args.from_json and not args.fake_detections and bus_perception is None:
         raise SystemExit("Provide --bus, --camera <spec>, --from-json <path>, or --fake-detections")
+
+    if args.sim and (args.camera == "sim" or args.spawn_preset):
+        from sim.fairino.sim_objects import load_sim_objects, spawn_demo_set
+
+        if args.spawn_preset or (not args.watch and not load_sim_objects()):
+            print("[SIM] Spawning 4-object challenge set on simulated table...")
+            spawn_demo_set()
 
     cfg = ScrapeGraspConfig(
         surface_z_offset_m=args.hover_mm / 1000.0,
@@ -637,9 +790,15 @@ def main() -> None:
                 pass
 
     if args.dry_run:
-        gestures = _make_gestures()
+        gestures = None if args.watch else _make_gestures()
         try:
-            run_demo(None, None, get_objects, gestures=gestures, cfg=cfg, dry_run=True, bus=bus)
+            if args.watch:
+                watch_and_move_objects(
+                    None, None, get_objects, poll_interval_s=args.watch_interval, max_cycles=1,
+                    cfg=cfg, dry_run=True, bus=bus,
+                )
+            else:
+                run_demo(None, None, get_objects, gestures=gestures, cfg=cfg, dry_run=True, bus=bus)
         finally:
             _cleanup_resources(gestures, None)
         return
@@ -674,16 +833,12 @@ def main() -> None:
         gripper = None
         gestures = None
         try:
-            gestures = _make_gestures()
+            if not args.watch or args.handshake:
+                gestures = _make_gestures()
             if not args.no_gripper:
-                if args.sim:
-                    from sim.fairino.fake_gripper import FakeHalberdFingers
+                from robot.gripper_node import connect_gripper
 
-                    gripper = FakeHalberdFingers.connect(args.gripper_name)
-                else:
-                    from robot.gripper_node import connect_gripper
-
-                    gripper = connect_gripper(args.gripper_name, bus=bus)
+                gripper = connect_gripper(args.gripper_name, bus=bus, sim=args.sim)
 
             if args.fake_detections:
                 preview_objs = make_fake_detections()
@@ -708,7 +863,12 @@ def main() -> None:
                         cog=args.cog,
                         friction=args.friction,
                     )
-                run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus)
+                if args.watch:
+                    watch_and_move_objects(
+                        robot, gripper, get_objects, poll_interval_s=args.watch_interval, cfg=cfg, bus=bus
+                    )
+                else:
+                    run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus)
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
         finally:

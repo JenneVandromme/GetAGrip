@@ -235,6 +235,37 @@ class SimCamera(Camera):
         return self.env.render(self.camera, self.width, self.height)[:, :, ::-1].copy()
 
 
+class FairinoSimCamera(Camera):
+    """Synthetic overhead RGB-D camera over the Fairino simulated table (``sim/fairino/sim_objects.py``).
+
+    Exposes ``read()``, ``read_depth()``, ``K``, ``stamp``, and ``last_detections`` without hardware or YOLOE weights.
+    """
+
+    is_fairino_sim = True
+
+    def __init__(self, scene_path=None):
+        from sim.fairino.sim_objects import SIM_CAM_K
+
+        self.scene_path = scene_path
+        self.K = SIM_CAM_K.copy()
+        self._last_depth: np.ndarray | None = None
+        self.last_detections = []
+        self.stamp = time.time()
+
+    def read(self) -> np.ndarray:
+        from sim.fairino.sim_objects import load_sim_objects, render_sim_rgbd
+
+        objs = load_sim_objects(self.scene_path) if self.scene_path is not None else None
+        img, depth, dets = render_sim_rgbd(objs)
+        self._last_depth = depth
+        self.last_detections = dets
+        self.stamp = time.time()
+        return img
+
+    def read_depth(self) -> np.ndarray | None:
+        return self._last_depth
+
+
 # --------------------------------------------------------------------------- recordings
 # One frame = one .npz, same layout as zed_node's /frame.npz: color (H,W,3 BGR uint8), depth (H,W uint16 mm,
 # 0 = invalid), K (3x3), ts (capture time, unix s). Written by scripts/record_zed.py.
@@ -297,7 +328,7 @@ def supports_depth(cam) -> bool:
 def open_camera(spec: str = "0", env=None, **kw) -> Camera:
     if spec == "sim":
         if env is None:
-            raise ValueError("open_camera('sim') needs env=SimEnv")
+            return FairinoSimCamera(**kw)
         return SimCamera(env, **kw)
     if spec == "realsense":
         return RealSenseCamera(**kw)

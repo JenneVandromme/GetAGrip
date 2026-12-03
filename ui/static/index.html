@@ -64,7 +64,31 @@
   <div class="hud bl-info">
     <button class="mini" id="view-reset" title="reset view">⟲ VIEW</button>
     <button class="mini" id="view-trail" title="TCP trail">TRAIL</button>
+    <button class="mini on" id="view-targets" title="show set-table target outlines">TARGETS</button>
     <button class="mini" id="view-solid" title="hologram / solid">HOLO</button>
+  </div>
+  <div class="hud br-info" id="sim-hud">
+    <div class="sim-bar-head">
+      <span class="hud-label">SIM SCENE · <b id="obj-count">0</b> OBJ</span>
+      <span class="sim-xy" id="sim-xy">click: spawn</span>
+    </div>
+    <div class="sim-row">
+      <button class="mini accent" id="sim-preset" title="spawn all 4 challenge objects">SPAWN SET</button>
+      <button class="mini" id="sim-scatter" title="scatter all 4 objects at random reachable spots">SCATTER</button>
+      <button class="mini warn" id="sim-clear" title="clear all objects from simulated table">CLEAR</button>
+    </div>
+    <div class="sim-row" id="sim-types">
+      <button class="mini obj-btn on" data-obj="onderleggertje" title="select doily (Ø188 mm)">DOILY</button>
+      <button class="mini obj-btn" data-obj="paper_plate" title="select paper plate (Ø181 mm)">PLATE</button>
+      <button class="mini obj-btn" data-obj="paper_napkin" title="select napkin (197x103 mm)">NAPKIN</button>
+      <button class="mini obj-btn" data-obj="coffee_cup" title="select coffee cup (Ø70x110 mm)">CUP</button>
+    </div>
+    <div class="sim-row">
+      <button class="mini click-mode" data-cmode="off">CLICK: OFF</button>
+      <button class="mini click-mode on" data-cmode="spawn" title="click anywhere on the 3D table to spawn/move the selected object">CLICK: SPAWN</button>
+      <button class="mini click-mode" data-cmode="point" title="click on the 3D table to send 'x y' POINT gesture to active program / IPC bus">CLICK: POINT</button>
+      <label class="yaw-box" title="yaw angle [deg] when spawning paper_napkin">YAW°<input id="sim-yaw" type="number" value="20" step="15"></label>
+    </div>
   </div>
   <div id="model-error" class="model-error hidden"></div>
   <div class="reticle"></div>
@@ -113,7 +137,9 @@
     <div id="tabs"></div>
     <button class="mini" id="new-shell" title="new terminal (zsh / bash / PowerShell) in the repo, venv active: run claude, git, python ...">+ SHELL</button>
     <span class="console-tools">
-      <button class="mini" data-send="yes">yes</button>
+      <button class="mini" data-send="yes" title="confirm real motion">yes</button>
+      <button class="mini" data-gesture="thumbs_up" data-send="t" title="send THUMBS UP gesture (stdin + IPC bus)">👍 UP</button>
+      <button class="mini" data-gesture="thumbs_down" data-send="c" title="send CANCEL / THUMBS DOWN gesture">👎 CANCEL</button>
       <button class="mini" data-send="">⏎</button>
       <button class="mini" data-send="q">q</button>
       <button class="mini" id="clear">CLEAR</button>

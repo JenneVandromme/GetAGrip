@@ -31,6 +31,7 @@ import numpy as np
 from sim.fairino.model import JOINTS, Kinematics, build_model, ctrl_to_model, load_calibration, matrix_to_pose, \
     model_to_ctrl, pose_to_matrix
 from sim.fairino.planner import plan_movej
+from sim.fairino.sim_objects import SimGraspTracker, to_ui_objects_dict
 
 FAULT_LIMIT = (1, 17)  # "PTP joint command over limit"
 ERR_INTERFACE_FAILED = 14
@@ -77,6 +78,13 @@ class FakeFairinoRPC:
         q0 = np.asarray(start_joints_deg if start_joints_deg is not None
                         else self.cal.get("sim_start_joints_deg", [53.8, -69.0, 87.8, -160.6, -89.3, -44.9]), float)
         self.dadr = [self.model.jnt_dofadr[self.model.joint(j).id] for j in JOINTS]
+        self._mocap_ids: dict[str, int] = {}
+        for lbl in ("onderleggertje", "paper_plate", "paper_napkin", "coffee_cup"):
+            bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"sim_obj_{lbl}")
+            if bid >= 0 and self.model.body_mocapid[bid] >= 0:
+                self._mocap_ids[lbl] = int(self.model.body_mocapid[bid])
+        self._sim_tracker = SimGraspTracker()
+        self.sim_objects: dict[str, dict] = {}
         self._q_cmd = ctrl_to_model(q0, self.cal)  # commanded joint angles (model rad): the arm is kinematic
         self._qd_cmd = np.zeros(6)
         self.data.qpos[self.qadr] = self._q_cmd
@@ -101,8 +109,21 @@ class FakeFairinoRPC:
         p = self.robot_state_pkg
         q = self._q_deg()
         p.jt_cur_pos = q.tolist()
-        p.tl_cur_pos = self.kin.fk_pose(q, "tcp")
+        T_tcp = self.kin.fk(q, "tcp")
+        p.tl_cur_pos = matrix_to_pose(T_tcp)
         p.flange_cur_pos = self.kin.fk_pose(q, "flange")
+        objs = self._sim_tracker.step(T_tcp)
+        self.sim_objects = to_ui_objects_dict(objs)
+        if self._mocap_ids:
+            by_lbl = {o.label: o for o in objs}
+            for lbl, mid in self._mocap_ids.items():
+                o = by_lbl.get(lbl)
+                if o is None:
+                    self.data.mocap_pos[mid] = [0.0, 0.0, -5.0]
+                    self.data.mocap_quat[mid] = [1.0, 0.0, 0.0, 0.0]
+                else:
+                    self.data.mocap_pos[mid] = o.center_xyz
+                    self.data.mocap_quat[mid] = o.quat_wxyz
         moving = self._plan is not None or self._jog is not None or self._servo_active or bool(self._servo)
         if p.robot_state != 4:
             p.robot_state = 2 if moving else 1
@@ -546,11 +567,19 @@ class FakeFairinoRPC:
         xyz = np.asarray(T_target, float)[:3, 3]
         az = float(np.degrees(np.arctan2(xyz[1], xyz[0])))
         az_opp = float((az + 360.0) % 360.0 - 180.0)
+        az_c = float(np.clip(az, -170.0, 170.0))
+        az_opp_c = float(np.clip(az_opp, -170.0, 170.0))
         seeds = [
-            [az, -90.0, -90.0, -90.0, 90.0, 0.0],
-            [az, -60.0, -90.0, -120.0, 90.0, 0.0],
-            [az_opp, -90.0, 90.0, -90.0, -90.0, 0.0],
-            [az_opp, -120.0, 90.0, -60.0, -90.0, 0.0],
+            [az_c, -90.0, -90.0, -90.0, 90.0, 0.0],
+            [az_c, -60.0, -90.0, -120.0, 90.0, 0.0],
+            [az_opp_c, -90.0, 90.0, -90.0, -90.0, 0.0],
+            [az_opp_c, -120.0, 90.0, -60.0, -90.0, 0.0],
+            # Horizontal-wrist postures (side cup grasps along table directions)
+            [az_c, -125.0, -125.0, -100.0, az_c, 0.0],
+            [az_c, -70.0, -90.0, -90.0, 0.0, 0.0],
+            [az_opp_c, -110.0, 90.0, -90.0, 0.0, 0.0],
+            [0.0, -125.0, -125.0, -100.0, 0.0, 0.0],
+            [90.0, -70.0, 115.0, -50.0, 68.0, 0.0],
         ]
         best_q, best_cost = None, np.inf
         for s in seeds:

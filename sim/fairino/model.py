@@ -115,6 +115,7 @@ def build_spec(cal: dict | None = None, tool_offset_mm_deg=None, table: bool = T
         floor = w.add_geom()
         floor.name = "floor"
         floor.type = mujoco.mjtGeom.mjGEOM_PLANE
+        floor.pos = [0, 0, -0.0703]  # calibrated venue table height (FK of poses/touch2.json)
         floor.size = [2, 2, 0.05]
         floor.rgba = [0.85, 0.85, 0.85, 1]
     light = w.add_light()
@@ -178,6 +179,27 @@ def build_spec(cal: dict | None = None, tool_offset_mm_deg=None, table: bool = T
     palm.quat = q_f
     palm.rgba = [0.3, 0.3, 0.3, 1]
     palm.contype, palm.conaffinity = 0, 0
+
+    if table:
+        # Mocap visual bodies for simulated challenge objects (updated live in FakeFairinoRPC).
+        # contype=conaffinity=2 keeps them through discardvisual="true" without colliding with the arm (0/1).
+        obj_defs = [
+            ("onderleggertje", mujoco.mjtGeom.mjGEOM_CYLINDER, [0.094, 0.001, 0.0], [0.96, 0.96, 0.94, 1.0]),
+            ("paper_plate", mujoco.mjtGeom.mjGEOM_CYLINDER, [0.0905, 0.010, 0.0], [0.80, 0.63, 0.43, 1.0]),
+            ("paper_napkin", mujoco.mjtGeom.mjGEOM_BOX, [0.0985, 0.0515, 0.002], [0.96, 0.90, 0.72, 1.0]),
+            ("coffee_cup", mujoco.mjtGeom.mjGEOM_CYLINDER, [0.035, 0.055, 0.0], [0.22, 0.78, 0.96, 1.0]),
+        ]
+        for lbl, gtype, gsize, rgba in obj_defs:
+            mb = w.add_body()
+            mb.name = f"sim_obj_{lbl}"
+            mb.mocap = True
+            mb.pos = [0.0, 0.0, -5.0]
+            og = mb.add_geom()
+            og.name = f"sim_geom_{lbl}"
+            og.type = gtype
+            og.size = gsize
+            og.rgba = rgba
+            og.contype, og.conaffinity = 2, 2
 
     return spec  # no actuators: the fake controller drives the joints kinematically (see fake_sdk.py)
 

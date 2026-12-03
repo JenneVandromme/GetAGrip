@@ -176,12 +176,22 @@ class BusGripperClient:
     def _on_state(self, data: dict[str, Any]) -> None:
         if isinstance(data, dict):
             self._cached = data
+            self._sync_sim_fingers()
 
     def _cmd(self, op: str, **kwargs: Any) -> dict[str, Any]:
         res = self.bus.call(SERVICE_GRIPPER_CMD, {"op": op, **kwargs}, timeout=self.timeout)
         if isinstance(res, dict):
             self._cached = res
+            self._sync_sim_fingers()
         return res
+
+    def _sync_sim_fingers(self) -> None:
+        try:
+            from sim.fairino.sim_objects import set_sim_fingers
+
+            set_sim_fingers(float(self._cached.get("left", 0.0)), float(self._cached.get("right", 0.0)))
+        except Exception:
+            pass
 
     def __enter__(self) -> "BusGripperClient":
         return self
@@ -253,8 +263,9 @@ def connect_gripper(
     *,
     bus: Bus | None = None,
     prefer_bus: bool = True,
-) -> HalberdFingers | BusGripperClient:
-    """Connect to the Halberd gripper via the running `gripper_node` if available, else direct BLE."""
+    sim: bool = False,
+):
+    """Connect to the Halberd gripper via the running `gripper_node` if available, else FakeHalberdFingers (sim) or BLE."""
     if prefer_bus:
         own_bus = bus is None
         b = None
@@ -271,6 +282,11 @@ def connect_gripper(
         finally:
             if own_bus and b is not None:
                 b.close()
+
+    if sim:
+        from sim.fairino.fake_gripper import FakeHalberdFingers
+
+        return FakeHalberdFingers.connect(name)
 
     print(f"[Gripper] Connecting directly to {name} over BLE (scan ~5 s; run scripts/gripper_node.py to keep warm)...")
     return HalberdFingers.connect(name)

@@ -52,6 +52,14 @@ class _LockedCameraProxy:
     def stamp(self):
         return getattr(self._cam, "stamp", None)
 
+    @property
+    def is_fairino_sim(self) -> bool:
+        return bool(getattr(self._cam, "is_fairino_sim", False))
+
+    @property
+    def last_detections(self):
+        return getattr(self._cam, "last_detections", [])
+
     def read(self):
         with self._lock:
             return self._cam.read()
@@ -104,12 +112,27 @@ class PerceptionNode:
         self._own_cam = cam is None
 
         raw_cam = open_camera(camera_spec) if cam is None else cam
+        self._is_sim_cam = bool(getattr(raw_cam, "is_fairino_sim", False))
+        if mirror is None and self._is_sim_cam:
+            self.mirror = False
         self.cam = _LockedCameraProxy(raw_cam, self._cam_lock)
         self._has_depth = supports_depth(raw_cam)
 
         # Load table calibration and/or hand-point homography calibration
         self.table_calib = table_calib
         self.hand_calib = hand_calib
+        if self._is_sim_cam and self.table_calib is None:
+            from sim.fairino.sim_objects import SIM_CAM_H, SIM_CAM_W, default_table_z, sim_camera_extrinsics
+
+            tz = default_table_z()
+            self.table_calib = TableCalibration(
+                H=np.eye(3).tolist(),
+                image_size=(SIM_CAM_W, SIM_CAM_H),
+                rms_error_mm=0.0,
+                n_points=4,
+                table_z=tz,
+                T_base_cam=sim_camera_extrinsics(tz).tolist(),
+            )
         if self.table_calib is None and self.hand_calib is None:
             t_path = Path(calib_path or DEFAULT_TABLE_CALIB)
             if t_path.exists():

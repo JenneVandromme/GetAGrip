@@ -906,7 +906,7 @@ def compensated_close(
     to_fairino = robot._convert_homogeneous_pose_to_fairino_pose  # [x, y, z, rx, ry, rz] mm / deg
 
     off_mm = float(np.linalg.norm(np.asarray(robot.get_tcp_pose(), float)[:3, 3] - comp.T_start[:3, 3]) * 1000.0)
-    if off_mm > 1.0:
+    if off_mm > 2.5:
         raise RuntimeError(f"Arm is {off_mm:.1f} mm from T_touch before streaming: aborting close")
 
     if gripper is not None:
@@ -943,6 +943,10 @@ def compensated_close(
         deadline = time.monotonic() + 2.0
         while max(abs(gripper.left - comp.end), abs(gripper.right - comp.end)) > 1.0 and time.monotonic() < deadline:
             time.sleep(0.02)
+
+    settle_deadline = time.monotonic() + 0.25
+    while getattr(getattr(sdk, "robot_state_pkg", None), "motion_done", 1) == 0 and time.monotonic() < settle_deadline:
+        time.sleep(0.01)
 
     return log
 
@@ -1615,15 +1619,14 @@ def main() -> None:
         gripper = None
         log: list[tuple] = []
         try:
-            if not args.no_gripper and not args.sim:
-                from robot.halberd_gripper import HalberdFingers
+            if not args.no_gripper:
+                from robot.gripper_node import connect_gripper
 
-                print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
-                gripper = HalberdFingers.connect(args.gripper_name)
+                gripper = connect_gripper(args.gripper_name, sim=args.sim)
                 print(f"gripper {args.gripper_name}: left {gripper.left:.0f} %, right {gripper.right:.0f} %")
 
             close_fn = None
-            if args.sim and isinstance(plan, (ScrapeGraspPlan, LidOnCupPlan)):
+            if args.sim and gripper is None and isinstance(plan, (ScrapeGraspPlan, LidOnCupPlan)):
                 def _sim_close(r, g, pl):
                     _wait_move(
                         r.move_linear_to_tcp_pose(pl.comp.pose_at(pl.comp.duration), linear_speed=cfg.linear_speed),

@@ -23,6 +23,7 @@ from tasks.hard_code_per_object import (
     check_plan_reachability,
     execute_grasp,
     execute_place_object,
+    plan_cup_grasp,
     plan_object_grasp,
     plan_place_object,
     print_place_plan,
@@ -164,6 +165,9 @@ class SceneObjectTracker:
     def publish(self) -> None:
         from ui.telemetry import send
 
+        sdk = getattr(self._robot, "robot", None)
+        if hasattr(sdk, "sim_objects") and sdk.sim_objects:
+            return  # FakeFairinoRPC's SimGraspTracker already streams 30 Hz kinematic object poses
         with self._lock:
             payload = {}
             for lbl, T in self._poses.items():
@@ -178,16 +182,101 @@ class SceneObjectTracker:
         self._stop.set()
 
 
+def _supports_reachability(robot) -> bool:
+    sdk = getattr(robot, "robot", None)
+    return bool(hasattr(robot, "inverse_kinematics") and hasattr(sdk, "GetJointSoftLimitDeg"))
+
+
 def _check_reachability_if_supported(robot, plan, *, is_place: bool = False):
     """Run Fairino IK + soft-limit validation when ``robot`` exposes ``inverse_kinematics`` and Fairino limits."""
-    sdk = getattr(robot, "robot", None)
-    if not (hasattr(robot, "inverse_kinematics") and hasattr(sdk, "GetJointSoftLimitDeg")):
+    if not _supports_reachability(robot):
         return None
     fn = check_place_reachability if is_place else check_plan_reachability
     q_first, issues = fn(robot, plan)
     if issues:
         raise RuntimeError("Plan failed IK/joint-limit check: " + "; ".join(issues))
     return q_first
+
+
+def _resolve_reachable_grasp_plan(
+    robot,
+    canon: str,
+    from_pose: ObjectPose,
+    table_z: float,
+    *,
+    arm_xy: np.ndarray | None,
+    stack_z_m: float,
+    to_pose: ObjectPose | None,
+    place_stack_z_m: float,
+    cfg: ScrapeGraspConfig,
+):
+    """Plan grasp (+ optional paired place check), trying alternate approach directions if default hits IK limits."""
+    grasp_plan = plan_object_grasp(
+        canon, from_pose.xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg
+    )
+    if not _supports_reachability(robot):
+        return grasp_plan, None
+
+    def _valid(gp) -> tuple[np.ndarray | None, list[str]]:
+        qf, iss = check_plan_reachability(robot, gp)
+        if iss or to_pose is None:
+            return qf, iss
+        hdir = gp.approach_dir if isinstance(gp, CupGraspPlan) else gp.closing_dir
+        pp = plan_place_object(
+            canon, to_pose.xy, table_z, target_yaw=to_pose.yaw, current_closing_dir=hdir,
+            stack_z_m=place_stack_z_m, cfg=cfg,
+        )
+        _, p_iss = check_place_reachability(robot, pp)
+        if p_iss:
+            return qf, iss + p_iss
+        if isinstance(gp, CupGraspPlan):
+            q_seed = qf if qf is not None else robot.get_joint_configuration()
+            for alpha in (0.25, 0.5, 0.75):
+                T_mid = gp.T_lift.copy()
+                T_mid[:3, 3] = (1.0 - alpha) * gp.T_lift[:3, 3] + alpha * pp.T_above[:3, 3]
+                q_mid = robot.inverse_kinematics(T_mid, q_seed)
+                if q_mid is None:
+                    return qf, [f"cup_transit({alpha:.2f}): no IK solution"]
+                q_seed = q_mid
+        return qf, []
+
+    q_first, issues = _valid(grasp_plan)
+    if not issues:
+        return grasp_plan, q_first
+
+    if canon == "coffee_cup":
+        c_xy = from_pose.xy
+        r_norm = float(np.linalg.norm(c_xy))
+        r_dir = c_xy / r_norm if r_norm > 1e-6 else np.array([0.0, -1.0])
+        perp = np.array([-r_dir[1], r_dir[0]])
+        for adir in (
+            np.array([0.0, -1.0]),
+            perp,
+            -perp,
+            np.array([1.0, 0.0]),
+            np.array([-1.0, 0.0]),
+            np.array([0.7071, -0.7071]),
+            np.array([-0.7071, -0.7071]),
+            -r_dir,
+        ):
+            cand = plan_cup_grasp(c_xy, table_z, approach_dir=adir, cfg=cfg)
+            qf, c_iss = _valid(cand)
+            if not c_iss:
+                return cand, qf
+    else:
+        c_xy = from_pose.xy
+        alt_arms = ([2.0 * c_xy - arm_xy] if arm_xy is not None else []) + [
+            c_xy + np.array([dx, dy]) for dx, dy in ((0.0, 0.3), (0.0, -0.3), (0.3, 0.0), (-0.3, 0.0))
+        ]
+        for alt_xy in alt_arms:
+            cand = plan_object_grasp(
+                canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=alt_xy, stack_z_m=stack_z_m, cfg=cfg
+            )
+            qf, c_iss = _valid(cand)
+            if not c_iss:
+                return cand, qf
+
+    raise RuntimeError("Plan failed IK/joint-limit check: " + "; ".join(issues))
 
 
 def grab_object(
@@ -198,6 +287,8 @@ def grab_object(
     table_z: float,
     *,
     stack_z_m: float = 0.0,
+    to_pose: ObjectPose | None = None,
+    place_stack_z_m: float = 0.0,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
@@ -210,21 +301,31 @@ def grab_object(
         return None
 
     arm_xy = None if dry_run else np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
-    grasp_plan = plan_object_grasp(
-        canon,
-        from_pose.xy,
-        table_z,
-        yaw=from_pose.yaw,
-        arm_xy=arm_xy,
-        stack_z_m=stack_z_m,
-        cfg=cfg,
-    )
     if dry_run:
+        grasp_plan = plan_object_grasp(
+            canon,
+            from_pose.xy,
+            table_z,
+            yaw=from_pose.yaw,
+            arm_xy=arm_xy,
+            stack_z_m=stack_z_m,
+            cfg=cfg,
+        )
         print(f"  [Dry-run] Grab {canon} from ({from_pose.x:+.3f}, {from_pose.y:+.3f}):")
         print_plan(grasp_plan, cfg)
         return grasp_plan
 
-    q_first = _check_reachability_if_supported(robot, grasp_plan, is_place=False)
+    grasp_plan, q_first = _resolve_reachable_grasp_plan(
+        robot,
+        canon,
+        from_pose,
+        table_z,
+        arm_xy=arm_xy,
+        stack_z_m=stack_z_m,
+        to_pose=to_pose,
+        place_stack_z_m=place_stack_z_m,
+        cfg=cfg,
+    )
     on_grasped = (lambda: scene_tracker.attach(canon, from_pose, stack_z_m=stack_z_m)) if scene_tracker is not None else None
     execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first, on_grasped=on_grasped)
     return grasp_plan
@@ -287,7 +388,8 @@ def move_object(
     """Grab ``label`` at ``from_pose`` and drop it at ``to_pose``. Returns True if moved, False if skipped."""
     grasp_plan = grab_fn(
         robot, gripper, label, from_pose, table_z,
-        stack_z_m=pick_stack_z_m, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+        stack_z_m=pick_stack_z_m, to_pose=to_pose, place_stack_z_m=place_stack_z_m,
+        cfg=cfg, close_fn=close_fn, dry_run=dry_run,
         scene_tracker=scene_tracker,
     )
     if grasp_plan is None:

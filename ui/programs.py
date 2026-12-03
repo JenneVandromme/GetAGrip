@@ -12,16 +12,30 @@ PROGRAMS = [
         "about": "Set table -> interactive gesture pointing to move items -> reverse-order cleanup (optional --handshake). "
                  "GestureFlow dialogue: hold OPEN PALM to wake -> THUMBS UP (set/clean up) or POINT item -> POINT drop -> THUMBS UP.",
         "variants": [
+            {"label": "Sim: Watch & move spawned",
+             "args": ["--camera", "sim", "--watch", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
+            {"label": "Sim: Full demo (spawned)",
+             "args": ["--camera", "sim", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
             {"label": "Bus (fast, nodes running)", "args": ["--bus"]},
             {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
             {"label": "ZED + terminal", "args": ["--camera", "zed"]},
             {"label": "SIM + webcam gestures",
-             "args": ["--fake-detections", "--gesture-camera", "0",
+             "args": ["--camera", "sim", "--gesture-camera", "0",
                       "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
-            {"label": "SIM (terminal input)",
-             "args": ["--fake-detections", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
         ],
-        "placeholder": "--handshake --hover-mm 20",
+        "placeholder": "--spawn-preset --handshake --hover-mm 20",
+    },
+    {
+        "id": "goto", "title": "Vision -> pick object", "category": "Demo", "script": "scripts/fairino_goto.py",
+        "robot": True, "input": True, "moves": True,
+        "about": "Locate object(s) via vision (or logs/objects.json) and execute per-object scrape or top-down grasp.",
+        "variants": [
+            {"label": "Sim: Pick all", "args": ["--camera", "sim", "--all", "--speed", "60", "--joint-speed", "1.0",
+                                                "--linear-speed", "0.15"]},
+            {"label": "Dry-run plan", "args": ["--all", "--dry-run"], "moves": False},
+            {"label": "From objects.json", "args": ["--objects-json", "logs/objects.json"]},
+        ],
+        "placeholder": "--label paper_plate --place-x 0.05 --place-y -0.45",
     },
     {
         "id": "handshake", "title": "Handshake", "category": "Demo", "script": "scripts/handshake.py",
@@ -52,6 +66,7 @@ PROGRAMS = [
         "variants": [
             {"label": "ZED (3D)", "args": ["--camera", "zed"]},
             {"label": "ZED + scan on start", "args": ["--camera", "zed", "--scan-on-start"]},
+            {"label": "Sim table (no hardware)", "args": ["--camera", "sim", "--no-hands", "--scan-on-start"]},
             {"label": "Laptop cam (hands only)", "args": ["--camera", "0", "--no-objects"]},
         ],
         "placeholder": "--conf 0.25 --frames 3",
@@ -136,10 +151,32 @@ PROGRAMS = [
                      {"label": "Move fingers", "args": ["--name", "MEGAGRIPPER", "--move"], "moves": True}],
     },
     {
+        "id": "locate", "title": "Locate objects (vision)", "category": "Vision", "script": "scripts/locate_objects.py",
+        "robot": False, "camera": True,
+        "about": "Detect objects in 3D robot base frame and write logs/objects.json + logs/objects.png.",
+        "variants": [
+            {"label": "Sim scene", "args": ["--camera", "sim"]},
+            {"label": "ZED live", "args": ["--camera", "zed", "--show"]},
+        ],
+        "placeholder": "--conf 0.25 --frames 3",
+    },
+    {
         "id": "hands", "title": "Hand tracking", "category": "Vision", "script": "scripts/hand_live.py",
         "robot": False, "camera": True,
         "about": "Live MediaPipe hand landmarks (21 points per hand).",
         "variants": [{"label": "Laptop cam", "args": ["--camera", "0"]}, {"label": "ZED (USB)", "args": []}],
+    },
+    {
+        "id": "sim_objects", "title": "Sim table objects", "category": "Dev", "script": "scripts/sim_objects.py",
+        "robot": False,
+        "about": "Spawn, scatter, list, or clear challenge objects on the simulated Fairino table (syncs logs/objects.json).",
+        "variants": [
+            {"label": "Spawn demo set", "args": ["preset"]},
+            {"label": "Scatter random", "args": ["scatter"]},
+            {"label": "List objects", "args": ["list"]},
+            {"label": "Clear table", "args": ["clear"]},
+        ],
+        "placeholder": "spawn coffee_cup 0.22 -0.48",
     },
     {
         "id": "tests", "title": "Test suite", "category": "Dev", "module": "pytest",

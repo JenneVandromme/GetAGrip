@@ -37,13 +37,22 @@ from vision.api import LABELS, ObjectLocator, SeenObject, load_json  # noqa: E40
 
 
 def _load_objects(args, arm: FairinoArm) -> list[SeenObject]:
+    cam_spec = args.camera
+    if cam_spec is None and args.objects_json is None and args.x is None and args.sim:
+        from sim.fairino.sim_objects import load_sim_objects, spawn_demo_set
+
+        if not load_sim_objects():
+            print("[SIM] No objects on simulated table — spawning default challenge set...")
+            spawn_demo_set()
+        cam_spec = "sim"
+
     if args.objects_json:
         objs = load_json(args.objects_json)
-    elif args.camera:
+    elif cam_spec:
         if args.park_joints is not None:
             print(f"Parking arm at {args.park_joints} deg out of camera view...")
             arm.move_to_joints(np.radians(args.park_joints))
-        with ObjectLocator(args.camera, calib=args.calib, seg=args.seg) as locator:
+        with ObjectLocator(cam_spec, calib=args.calib, seg=args.seg) as locator:
             objs = locator.get_objects()
     elif args.x is not None and args.y is not None:
         table_z = 0.0 if args.table_z is None else args.table_z
@@ -151,10 +160,10 @@ def main() -> None:
         arm.limits.z_min = table_floor + args.table_clearance
 
         gripper = None
-        if args.gripper and not args.dry_run:
-            from robot.halberd_gripper import HalberdFingers
+        if not args.dry_run and (args.sim or args.gripper):
+            from robot.gripper_node import connect_gripper
 
-            gripper = stack.enter_context(HalberdFingers.connect(args.gripper))
+            gripper = stack.enter_context(connect_gripper(args.gripper or "MEGAGRIPPER", sim=args.sim))
 
         def on_at_grasp(_arm, obj):
             try:

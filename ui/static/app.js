@@ -11,6 +11,7 @@ const store = {
 const state = {
   programs: [], prog: null, variant: 0, mode: store.get("mode", "sim"),
   proc: { running: false }, limits: null, extra: store.get("extra", {}), lastPose: null,
+  simObj: store.get("simObj", "onderleggertje"), clickMode: store.get("clickMode", "spawn"),
 };
 
 // ------------------------------------------------------------------------------------------- boot
@@ -142,6 +143,7 @@ function setMode(m) {
   state.mode = m;
   store.set("mode", m);
   document.querySelectorAll("#mode-switch button").forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
+  $("sim-hud")?.classList.toggle("hidden", m !== "sim");
   updateCmd();
 }
 
@@ -445,6 +447,7 @@ function onPose(f) {
   });
   $("f-left").style.width = `${f.fingers?.left ?? 0}%`;
   $("f-right").style.width = `${f.fingers?.right ?? 0}%`;
+  if ($("obj-count")) $("obj-count").textContent = Object.keys(f.objects || {}).length;
   scene3d.update(f);
 }
 
@@ -597,8 +600,55 @@ const scene3d = (() => {
   trailGeo.setDrawRange(0, 0);
   const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: 0xffb020, transparent: true, opacity: 0.55 }));
   scene.add(trail);
-  let trailN = 0, showTrail = store.get("trail", true), tableZ = 0;
+  let trailN = 0, showTrail = store.get("trail", true), showTargets = store.get("targets", true), tableZ = -0.0703;
   trail.visible = showTrail;
+  const targetGroup = new THREE.Group();
+  targetGroup.visible = showTargets;
+  scene.add(targetGroup);
+  const hoverRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.024, 0.030, 32),
+    new THREE.MeshBasicMaterial({ color: 0x39ffa0, transparent: true, opacity: 0.75, side: THREE.DoubleSide })
+  );
+  hoverRing.visible = false;
+  scene.add(hoverRing);
+
+  function buildTargets(targets) {
+    targetGroup.clear();
+    if (!targets?.length) return;
+    const mat = new THREE.LineDashedMaterial({ color: 0x39ffa0, dashSize: 0.015, gapSize: 0.012, transparent: true, opacity: 0.4 });
+    for (const t of targets) {
+      const [len, wid] = t.size;
+      const pts = [];
+      if (t.shape === "cylinder") {
+        const r = len / 2, n = 48;
+        for (let i = 0; i <= n; i++) {
+          const a = (i / n) * Math.PI * 2;
+          pts.push(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, 0));
+        }
+      } else {
+        const hx = len / 2, hy = wid / 2;
+        pts.push(new THREE.Vector3(-hx, -hy, 0), new THREE.Vector3(hx, -hy, 0),
+          new THREE.Vector3(hx, hy, 0), new THREE.Vector3(-hx, hy, 0), new THREE.Vector3(-hx, -hy, 0));
+      }
+      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat);
+      line.computeLineDistances();
+      line.position.set(t.x, t.y, tableZ + (t.label === "paper_plate" ? 0.003 : 0.0015));
+      if (t.yaw != null) line.rotation.z = t.yaw;
+      targetGroup.add(line);
+    }
+  }
+
+  const raycaster = new THREE.Raycaster();
+  function raycastTable(clientX, clientY) {
+    const r = canvas.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -tableZ);
+    const hit = new THREE.Vector3();
+    if (!raycaster.ray.intersectPlane(plane, hit)) return null;
+    if (Math.hypot(hit.x, hit.y) > 0.95) return null;
+    return [hit.x, hit.y];
+  }
 
   function resize() {
     const r = canvas.parentElement.getBoundingClientRect();
@@ -669,6 +719,7 @@ const scene3d = (() => {
       scene.add(pm, pe);
       tableZ = m.table_z;
     }
+    if (m.targets) buildTargets(m.targets);
     return m;
   }
 
@@ -760,6 +811,12 @@ const scene3d = (() => {
     );
     const group = new THREE.Group();
     group.add(new THREE.Mesh(geo, mat), edge);
+    if (spec.shape === "box") {
+      const l = d.length ?? 0.197, h = d.height ?? 0.004;
+      const axisGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(-l * 0.38, 0, h + 0.0015), new THREE.Vector3(l * 0.38, 0, h + 0.0015)]);
+      group.add(new THREE.Line(axisGeo, new THREE.LineBasicMaterial({ color: 0x00e5ff })));
+    }
     sceneObjects.add(group);
     objMeshes.set(id, { group, sig });
     return group;
@@ -837,9 +894,16 @@ const scene3d = (() => {
   }
 
   return {
-    load, update, animate, resize,
+    load, update, animate, resize, raycastTable, setSceneObjects,
+    setHover(xy, isPoint = false) {
+      if (!xy) { hoverRing.visible = false; return; }
+      hoverRing.visible = true;
+      hoverRing.position.set(xy[0], xy[1], tableZ + 0.003);
+      hoverRing.material.color.set(isPoint ? 0xffb020 : 0x39ffa0);
+    },
     resetView() { camera.position.copy(HOME_CAM); controls.target.copy(HOME_TGT); },
     toggleTrail() { showTrail = !showTrail; trail.visible = showTrail; store.set("trail", showTrail); return showTrail; },
+    toggleTargets() { showTargets = !showTargets; targetGroup.visible = showTargets; store.set("targets", showTargets); return showTargets; },
     toggleSolid() { holo = !holo; meshParts.forEach((m) => (m.material = holo ? mats.holo : mats.solid)); return holo; },
     clearTrail() { trailN = 0; trailGeo.setDrawRange(0, 0); },
     look(cam, tgt) { camera.position.fromArray(cam); controls.target.fromArray(tgt); },  // also for tests
@@ -895,13 +959,81 @@ async function init() {
       if (x?.term) refit(x, true); else x?.log?.scrollTo(0, x.log.scrollHeight);
     }, 60);
   });
-  document.querySelectorAll("[data-send]").forEach((b) => b.addEventListener("click", () => sendInput(b.dataset.send)));
+  document.querySelectorAll("[data-send]").forEach((b) => b.addEventListener("click", () => {
+    if (b.dataset.gesture) api("/api/sim/objects", { action: "gesture", pose: b.dataset.gesture }).catch(() => {});
+    if (sessions[activeId]) sendInput(b.dataset.send);
+  }));
   $("stdin-form").addEventListener("submit", (e) => { e.preventDefault(); sendInput($("stdin").value); $("stdin").value = ""; });
   $("view-reset").addEventListener("click", () => scene3d.resetView());
   $("view-trail").classList.toggle("on", store.get("trail", true));
   $("view-trail").addEventListener("click", (e) => e.currentTarget.classList.toggle("on", scene3d.toggleTrail()));
   $("view-trail").addEventListener("dblclick", () => scene3d.clearTrail());
+  $("view-targets").classList.toggle("on", store.get("targets", true));
+  $("view-targets").addEventListener("click", (e) => e.currentTarget.classList.toggle("on", scene3d.toggleTargets()));
   $("view-solid").addEventListener("click", (e) => (e.currentTarget.textContent = scene3d.toggleSolid() ? "HOLO" : "SOLID"));
+
+  const simAct = async (body, msg) => {
+    try {
+      const r = await api("/api/sim/objects", body);
+      if (r.objects) {
+        scene3d.setSceneObjects(r.objects);
+        if ($("obj-count")) $("obj-count").textContent = Object.keys(r.objects).length;
+      }
+      if (msg) toast(msg);
+    } catch (e) { toast(e.message, true); }
+  };
+  api("/api/sim/objects").then((r) => {
+    if (r.objects) {
+      scene3d.setSceneObjects(r.objects);
+      if ($("obj-count")) $("obj-count").textContent = Object.keys(r.objects).length;
+    }
+  }).catch(() => {});
+
+  const syncSimButtons = () => {
+    document.querySelectorAll(".obj-btn").forEach((b) => b.classList.toggle("on", b.dataset.obj === state.simObj));
+    document.querySelectorAll(".click-mode").forEach((b) => b.classList.toggle("on", b.dataset.cmode === state.clickMode));
+    $("sim-xy").textContent = state.clickMode === "off" ? "click: off" : `click: ${state.clickMode}`;
+    if (state.clickMode === "off") scene3d.setHover(null);
+  };
+  syncSimButtons();
+  document.querySelectorAll(".obj-btn").forEach((b) => b.addEventListener("click", () => {
+    state.simObj = b.dataset.obj; store.set("simObj", state.simObj); syncSimButtons();
+  }));
+  document.querySelectorAll(".click-mode").forEach((b) => b.addEventListener("click", () => {
+    state.clickMode = b.dataset.cmode; store.set("clickMode", state.clickMode); syncSimButtons();
+  }));
+  $("sim-preset").addEventListener("click", () => simAct({ action: "preset" }, "spawned 4-object challenge set"));
+  $("sim-scatter").addEventListener("click", () => simAct({ action: "scatter" }, "scattered 4 objects on table"));
+  $("sim-clear").addEventListener("click", () => simAct({ action: "clear" }, "cleared simulated table"));
+
+  const threeCanvas = $("three");
+  let downXY = null;
+  threeCanvas.addEventListener("pointermove", (e) => {
+    if (state.mode !== "sim" || state.clickMode === "off") return;
+    const hit = scene3d.raycastTable(e.clientX, e.clientY);
+    scene3d.setHover(hit, state.clickMode === "point");
+    $("sim-xy").textContent = hit ? `(${hit[0].toFixed(2)}, ${hit[1].toFixed(2)}) m` : `click: ${state.clickMode}`;
+  });
+  threeCanvas.addEventListener("pointerleave", () => scene3d.setHover(null));
+  threeCanvas.addEventListener("pointerdown", (e) => { if (e.button === 0) downXY = [e.clientX, e.clientY]; });
+  threeCanvas.addEventListener("pointerup", (e) => {
+    if (e.button !== 0 || !downXY) return;
+    const moved = Math.hypot(e.clientX - downXY[0], e.clientY - downXY[1]);
+    downXY = null;
+    if (moved > 5 || state.mode !== "sim" || state.clickMode === "off") return;
+    const hit = scene3d.raycastTable(e.clientX, e.clientY);
+    if (!hit) return;
+    if (state.clickMode === "spawn") {
+      const yawDeg = parseFloat($("sim-yaw").value) || 0;
+      simAct({ action: "spawn", label: state.simObj, x: hit[0], y: hit[1], yaw_deg: yawDeg },
+        `spawned ${state.simObj} at (${hit[0].toFixed(2)}, ${hit[1].toFixed(2)}) m`);
+    } else if (state.clickMode === "point") {
+      const cmd = `${hit[0].toFixed(3)} ${hit[1].toFixed(3)}`;
+      api("/api/sim/objects", { action: "gesture", pose: "point", xy: [hit[0], hit[1]] }).catch(() => {});
+      if (sessions[activeId]) sendInput(cmd);
+      toast(`sent POINT (${cmd}) m`);
+    }
+  });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {  // inside a shell (e.g. claude) Esc belongs to the terminal; STOP button still works
       if (e.target.closest?.(".xterm")) return;
