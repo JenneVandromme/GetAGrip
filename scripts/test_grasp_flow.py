@@ -1,0 +1,163 @@
+"""Test a grasp flow step by step: the arm goes into position, then YOU trigger the grip and the release.
+
+    scrape (flat objects): hover -> open fingers -> descend to table -> [y] compensated close -> lift -> [y] release
+    cup:                   hover -> open fingers -> move towards cup -> [y] grab cup        -> lift -> [y] release
+
+Release = open both fingers. --no-lift skips the lift (grip and release at the grasp pose).
+Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
+
+    uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --table-z 0.0
+    uv run python scripts/test_grasp_flow.py --flow scrape --object bord --xy 0.30 -0.40 --table-z 0.0 --hover-mm 20
+    uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
+Without --flow the script asks which flow to run.
+"""
+
+import _common  # noqa: F401
+
+import argparse
+import time
+from types import SimpleNamespace
+
+import numpy as np
+
+from fairino_check import confirm, connect, print_status, read_status
+from fairino_finger_close import armed, preflight, save_log
+from tasks.hard_code_per_object import (
+    CupGraspPlan,
+    ScrapeGraspConfig,
+    _load_target_from_args,
+    _wait_move,
+    approach_cup,
+    check_plan_reachability,
+    compensated_close,
+    descend_to_table,
+    grab_cup,
+    lift,
+    move_to_hover,
+    open_fingers,
+    print_plan,
+)
+
+
+def wait_for_y(what: str) -> None:
+    """Block until the user types y; q aborts (KeyboardInterrupt -> armed() stops the arm)."""
+    while True:
+        ans = input(f"  Type y to {what} (q = stop): ").strip().lower()
+        if ans == "y":
+            return
+        if ans == "q":
+            raise KeyboardInterrupt
+
+
+def run_scrape(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
+    print("  -> hover");                 move_to_hover(robot, plan, cfg, q_hover)
+    print("  -> open fingers");          open_fingers(gripper, plan.comp.start)
+    print("  -> descend to table");      descend_to_table(robot, plan, cfg)
+    wait_for_y("CLOSE (compensated close)")
+    log: list[tuple] = []
+    if args.sim:  # fake SDK has no ServoCart: step straight to the post-close pose
+        _wait_move(robot.move_linear_to_tcp_pose(plan.comp.pose_at(plan.comp.duration),
+                                                 linear_speed=cfg.linear_speed), "sim_close", cfg.move_timeout_s)
+    else:
+        log = compensated_close(robot, gripper, plan, cfg)
+    if not args.no_lift:
+        print("  -> lift");              lift(robot, cfg, rotation=plan.T_touch[:3, :3])
+    wait_for_y("RELEASE (open fingers)")
+    open_fingers(gripper)
+    return log
+
+
+def run_cup(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
+    print("  -> hover");                 move_to_hover(robot, plan, cfg, q_hover)
+    print("  -> open fingers");          open_fingers(gripper)
+    print("  -> move towards cup");      approach_cup(robot, plan, cfg)
+    wait_for_y("GRAB the cup")
+    grab_cup(gripper)
+    if not args.no_lift:
+        print("  -> lift");              lift(robot, cfg, rotation=plan.T_grasp[:3, :3])
+    wait_for_y("RELEASE (open fingers)")
+    open_fingers(gripper)
+    return []
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--flow", choices=("scrape", "cup"), help="which flow to test (asked if omitted)")
+    p.add_argument("--object", default=None, help="scrape: bord / onderlegger / serviette (default bord)")
+    p.add_argument("--xy", type=float, nargs=2, metavar=("X", "Y"), help="object centre in robot base frame [m]")
+    p.add_argument("--table-z", type=float, default=0.0, help="table surface z [m] (default 0.0)")
+    p.add_argument("--yaw-deg", type=float, default=None, help="serviette long-axis yaw [deg]")
+    p.add_argument("--from-json", default=None, help="take the object from logs/objects.json instead of --xy")
+    p.add_argument("--hover-mm", type=float, default=0.0, help="scrape: stop this many mm above the table (first test: 20)")
+    p.add_argument("--no-lift", action="store_true", help="don't lift between grip and release")
+    p.add_argument("--ip", default="192.168.58.2")
+    p.add_argument("--sim", action="store_true", help="simulated arm, no gripper")
+    p.add_argument("--viewer", action="store_true", help="with --sim: MuJoCo viewer")
+    p.add_argument("--no-gripper", action="store_true", help="don't connect to the Halberd")
+    p.add_argument("--gripper-name", default="MEGAGRIPPER")
+    p.add_argument("--speed", type=int, default=30, help="Fairino global speed %% (default 30)")
+    args = p.parse_args()
+
+    while args.flow is None:
+        ans = input("Which flow? [s]crape (flat object) / [c]up: ").strip().lower()
+        args.flow = {"s": "scrape", "scrape": "scrape", "c": "cup", "cup": "cup"}.get(ans)
+    label = "cup" if args.flow == "cup" else (args.object or "bord")
+    if args.flow == "cup" and args.object and args.object not in ("cup", "coffee_cup"):
+        raise SystemExit("--flow cup only grabs a cup: drop --object")
+    if args.xy is None and args.from_json is None:
+        raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)")
+
+    cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0)
+    target_args = SimpleNamespace(camera=None, from_json=args.from_json, object=label, xy=args.xy,
+                                  table_z=args.table_z, yaw_deg=args.yaw_deg)
+
+    with connect(args.ip, args.sim, args.viewer) as robot:
+        sdk = robot.robot
+        time.sleep(0.5)
+        st = read_status(sdk)
+        print_status(st)
+
+        arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
+        plan = _load_target_from_args(target_args, arm_xy=arm_xy, cfg=cfg)
+        if (args.flow == "cup") != isinstance(plan, CupGraspPlan):
+            raise SystemExit(f"Selected object {plan.label!r} does not match --flow {args.flow}")
+        print()
+        print_plan(plan, cfg)
+
+        q_hover, issues = check_plan_reachability(robot, plan)
+        issues += preflight(robot, st)
+        if issues:
+            print("\nNOT moving, because:")
+            for issue in issues:
+                print("  -", issue)
+            return
+
+        print(f"\nAbout to run the {args.flow} flow at {args.speed}% speed; you type y to grip and y to release.")
+        print("Area clear? E-stop in hand? Ctrl+C stops.")
+        if not confirm(args):
+            print("Aborted, nothing was sent.")
+            return
+
+        gripper = None
+        log: list[tuple] = []
+        try:
+            if not args.no_gripper and not args.sim:
+                from robot.halberd_gripper import HalberdFingers
+
+                print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
+                gripper = HalberdFingers.connect(args.gripper_name)
+            run = run_cup if args.flow == "cup" else run_scrape
+            with armed(sdk, args.speed, gripper):
+                log = run(robot, plan, gripper, cfg, args, q_hover)
+            print("Done.")
+        except KeyboardInterrupt:
+            print("Stopped.")
+        finally:
+            if log:
+                save_log(log, SimpleNamespace(period=cfg.period))
+            if gripper is not None:
+                gripper.disconnect()
+
+
+if __name__ == "__main__":
+    main()

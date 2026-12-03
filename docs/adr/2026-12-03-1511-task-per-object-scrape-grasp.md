@@ -62,3 +62,4 @@ Measured object dimensions (cm):
   `SeenObject`, else table_z + 11 cm). `plan_grasp`/`execute_plan` pick the flow by label. Not tested on the real arm;
   sim IK check rejects both the flat and cup plans (pre-existing sim issue, unrelated to the split).
 - 2026-12-03 20:44: cup grasp height hard-coded: fingertips `CUP_GRASP_HEIGHT_M` = 7 cm above table_z (no longer from the vision rim height).
+- 2026-12-03 20:58: `scripts/test_grasp_flow.py` (testing only): choose `--flow scrape|cup`, the arm goes to the grasp pose, then typed y = compensated close / grab_cup, lift, y = release (open fingers). Flow order checked with a fake arm; not run on the real arm.
