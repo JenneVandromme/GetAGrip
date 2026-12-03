@@ -304,3 +304,16 @@ body.console-max { grid-template-rows: 66px minmax(0, 0.85fr) minmax(0, 1.5fr); 
   background: transparent; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .restart:hover { color: var(--cyan); border-color: var(--cyan); }
 .restart.changed { color: var(--amber); border-color: var(--amber); box-shadow: 0 0 12px rgba(255,176,32,.35); animation: pulse 1.4s infinite; }
+.tab .tpop { padding: 0 2px; opacity: .45; font-size: 12px; line-height: 1; }
+.tab .tpop:hover { opacity: 1; color: var(--cyan-2); }
+.tab.popped .tpop { opacity: 1; color: var(--amber); }
+.tab.popped .tname { font-style: italic; }
+.popnote { display: none; position: absolute; inset: 0; z-index: 3; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; text-align: center; color: var(--muted); font-family: var(--mono); font-size: 12px; line-height: 1.6;
+  background: repeating-linear-gradient(135deg, rgba(0,229,255,.03) 0 10px, transparent 10px 20px), #020b12; }
+.popnote b { color: var(--amber); }
+.popnote .pn-icon { font-size: 34px; color: var(--amber); text-shadow: 0 0 14px rgba(255,176,32,.6); }
+.popnote .pn-actions { display: flex; gap: 8px; }
+.pane.popped .popnote { display: flex; }
+.pane.popped .xterm, .pane.popped .log { visibility: hidden; }
+.tab:not(.shell) .tpop { display: none; }  /* pop-out: shells only (they live in the terminal service) */

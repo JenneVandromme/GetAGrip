@@ -61,6 +61,7 @@ function tickClock() {
 
 async function loadInfo() {
   const i = await api("/api/info");
+  if (i.termd_url) termdUrl = i.termd_url;
   const chips = [["OS", i.os], ["PY", i.python], ["BRANCH", `${i.branch}@${i.commit}${i.dirty ? "*" : ""}`],
     ["TWIN", i.model === "ok" ? "ONLINE" : "OFFLINE"]];
   $("sys-chips").innerHTML = chips.map(([k, v]) =>
@@ -227,14 +228,25 @@ function ensureSession(st) {
     x = sessions[st.id] = { st, cur: null, overwrite: false };
     x.tab = document.createElement("button");
     x.tab.className = "tab";
-    x.tab.innerHTML = `<span class="tdot"></span><span class="tname"></span><span class="tclose" title="close">×</span>`;
+    x.tab.innerHTML = `<span class="tdot"></span><span class="tname"></span>` +
+      `<span class="tpop" title="pop out into its own window">⧉</span><span class="tclose" title="close">×</span>`;
     x.tab.addEventListener("click", (e) => {
-      if (e.target.classList.contains("tclose")) { e.stopPropagation(); closeSession(st.id); } else activate(st.id);
+      if (e.target.classList.contains("tclose")) { e.stopPropagation(); closeSession(st.id); }
+      else if (e.target.classList.contains("tpop")) { e.stopPropagation(); x.popped ? popIn(st.id) : popOut(st.id); }
+      else activate(st.id);
     });
     $("tabs").appendChild(x.tab);
     x.pane = document.createElement("div");
     x.pane.className = "pane";
     $("panes").appendChild(x.pane);
+    const note = document.createElement("div");
+    note.className = "popnote";
+    note.innerHTML = `<div class="pn-icon">⧉</div><div>This terminal is <b>popped out</b> into its own window.<br>` +
+      `It keeps running there, even while the UI server is stopped.</div><div class="pn-actions"><button class="mini pn-show">SHOW WINDOW</button>` +
+      `<button class="mini pn-back">⇲ POP BACK IN</button></div>`;
+    note.querySelector(".pn-back").addEventListener("click", () => popIn(st.id));
+    note.querySelector(".pn-show").addEventListener("click", () => popOut(st.id));
+    x.pane.appendChild(note);
     if (st.pty && window.Terminal) {
       x.term = new window.Terminal({ fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace', fontSize: 12.5,
         cursorBlink: true, theme: XTERM_THEME, scrollback: 5000, allowProposedApi: false });
@@ -251,6 +263,8 @@ function ensureSession(st) {
     }
   }
   x.st = st;
+  x.tab.classList.toggle("shell", st.kind === "shell");
+  if ("popped" in st) setPopped(st.id, st.popped);
   x.tab.querySelector(".tname").textContent = st.kind === "shell" ? `⌁ ${st.title}` : `${st.title}${st.mode && st.mode !== "local" ? " · " + st.mode.toUpperCase() : ""}`;
   x.tab.classList.toggle("running", st.running);
   x.tab.classList.toggle("real", st.running && st.mode === "real");
@@ -262,14 +276,53 @@ function ensureSession(st) {
 function activate(id) {
   activeId = id;
   for (const [k, x] of Object.entries(sessions)) {
-    const on = +k === +id;
+    const on = String(k) === String(id);
     x.tab.classList.toggle("on", on);
     x.pane.classList.toggle("on", on);
-    if (on && x.term) setTimeout(() => { try { x.fit.fit(); } catch { /* */ } x.term.focus(); }, 0);
+    if (on && x.term && !x.popped) setTimeout(() => { try { x.fit.fit(); } catch { /* */ } x.term.focus(); }, 0);
   }
   const x = sessions[id];
   $("stdin-form").classList.toggle("hidden", !x || !!x.term);
   refreshStatus();
+}
+
+// ---------------------------------------------------------------------------------- pop-out windows
+// A popped-out terminal is the same server session shown in term.html; this tab shows a placeholder meanwhile
+// (one terminal size: the pop-out owns it). Closing the pop-out window (or ⇲) puts it back in its tab.
+// Shell tabs live in ui/termd.py (outlives this UI server). A pop-out window is loaded from termd itself, so it
+// keeps working while the UI server is down; termd tells us (via the server) which shells are popped out.
+const popWins = {};
+let termdUrl = "http://127.0.0.1:8766";
+function setPopped(id, on) {
+  const x = sessions[id];
+  if (!x || !!x.popped === !!on) return;
+  x.popped = !!on;
+  x.pane.classList.toggle("popped", x.popped);
+  x.tab.classList.toggle("popped", x.popped);
+  if (!x.popped && x.term) {  // back home: take the terminal size back and redraw at our size
+    setTimeout(() => {
+      try { x.fit.fit(); } catch { /* hidden tab */ }
+      api("/api/resize", { id, cols: x.term.cols, rows: x.term.rows }).catch(() => {});
+      if (String(activeId) === String(id)) x.term.focus();
+    }, 50);
+  }
+}
+function popOut(id) {
+  const w = popWins[id] && !popWins[id].closed ? popWins[id]
+    : window.open(`${termdUrl}/term.html?id=${encodeURIComponent(id)}`, `grip-term-${id}`, "popup=yes,width=980,height=640");
+  if (!w) return toast("the browser blocked the pop-up window: allow pop-ups for this page", true);
+  popWins[id] = w;
+  w.focus();
+  setPopped(id, true);
+}
+function popIn(id) {
+  api("/api/recall", { id }).catch(() => {});  // the pop-out closes itself (works in normal browsers) ...
+  try {  // ... and we close it too: we opened it. After a reload of this page, find it again by its window name.
+    const w = popWins[id] && !popWins[id].closed ? popWins[id] : window.open("", `grip-term-${id}`);
+    w?.close();
+  } catch { /* */ }
+  delete popWins[id];
+  setTimeout(() => setPopped(id, false), 400);  // in case the window was already gone
 }
 
 async function closeSession(id) {
@@ -285,7 +338,7 @@ function removeSession(id) {
   x.tab.remove();
   x.pane.remove();
   delete sessions[id];
-  if (+activeId === +id) { activeId = null; const ids = Object.keys(sessions); if (ids.length) activate(ids.at(-1)); }
+  if (String(activeId) === String(id)) { activeId = null; const ids = Object.keys(sessions); if (ids.length) activate(ids.at(-1)); }
   refreshStatus();
 }
 
@@ -406,6 +459,13 @@ function connectEvents() {
   es.addEventListener("session", (e) => { ensureSession(JSON.parse(e.data)); refreshStatus(); });
   es.addEventListener("out", (e) => { const m = JSON.parse(e.data); output(m.id, m.data, m.kind); });
   es.addEventListener("closed", (e) => removeSession(JSON.parse(e.data).id));
+  es.addEventListener("popped", (e) => { const d = JSON.parse(e.data); setPopped(d.id, d.on); });
+  es.addEventListener("shells", (e) => {  // terminal service (re)connected: sync the shell tabs
+    const list = JSON.parse(e.data), ids = new Set(list.map((x) => x.id));
+    Object.values(sessions).filter((x) => x.st.kind === "shell" && !ids.has(x.st.id)).forEach((x) => removeSession(x.st.id));
+    for (const st of list) { const fresh = !sessions[st.id]; ensureSession(st); if (fresh && st.log) output(st.id, st.log); }
+    refreshStatus();
+  });
   es.addEventListener("pose", (e) => onPose(JSON.parse(e.data)));
   es.addEventListener("link", (e) => onLink(JSON.parse(e.data)));
   es.addEventListener("programs", (e) => {  // ui/programs.py edited: new list, keep the selection
