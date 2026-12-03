@@ -79,3 +79,7 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   in `plan`). Team asked 300 mm lift: NOT reachable at touch2 (496 mm from the base axis, gripper straight down,
   210 mm tool): max 125 mm with +/-100 or 175 mm with +/-50; full 300 + 100 needs a touch spot ~300 mm from the
   base axis. Team chose 175 mm / +/-50 (defaults). Arm speed doubled: `--speed 60` (fingers stay 150 %/s).
+- 2026-12-03 15:45: team: down/up too slow (was ~1 cm/s: MoveL 0.02 m/s = 1 % vel x 60 % override). Per-move speeds
+  now as % of the arm's max with global override 100: `--table-speed 50` (MoveL down to / up from the table) and
+  `--move-speed 80` (MoveJ to above, lift, shake). Script warns above 30 % and suggests halving for a first run.
+  Replaces `--joint-speed/--linear-speed` in this script. ServoCart close is unaffected (follows the fingers).
