@@ -15,6 +15,18 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - After changing dependencies, regenerate the pip fallback:
   `uv export --no-hashes --no-dev --no-emit-project -o requirements.txt`.
 
+## Pipeline & IPC bus (`ipc/bus.py`, persistent nodes)
+- Lightweight LCM-style Pub/Sub + RPC broker on `127.0.0.1:7667` (`ipc/bus.py`, stdlib only, auto-spawned on demand).
+- **Persistent nodes** (keep hardware & heavy models warm across task restarts):
+  - `uv run python scripts/perception_node.py --camera zed` (`make perception-node`): opens ZED once, keeps YOLOE + MediaPipe Hands warm, renders one unified HUD window, publishes `vision/gestures` & `vision/hands`, and serves RPC `vision/scan_objects` -> `vision/objects`.
+  - `uv run python scripts/gripper_node.py --name MEGAGRIPPER` (`make gripper-node`): keeps the BLE gripper connected so task scripts attach in < 2 ms via `robot.gripper_node.connect_gripper()` / `BusGripperClient` (`gripper/cmd` RPC + `gripper/state` topic).
+  - `uv run python scripts/bus_monitor.py [--status]` (`make bus-monitor`): live topic + RPC inspector (`lcm-spy` equivalent).
+- **3-layer task pipeline**:
+  - `tasks/perception_client.py` (`BusPerceptionClient`, `VisionGestureSource`, `TerminalGesturePlaceholder`)
+  - `tasks/table_demo.py` (`TableDemoPipeline` state machine, publishes `task/state`; run with `--bus` or standalone)
+  - `tasks/motion_executor.py` (`ObjectPose`, IK reachability, `grab_object`, `drop_held_object`, `move_object`)
+- Legacy Franka-only scripts live in `scripts/legacy_franka/`. ADR: `docs/adr/2026-12-03-2318-infra-pipeline-bus-and-nodes.md`.
+
 ## Halberd gripper (Dwengo nRF52840 wrist board, BLE)
 - Python API for teammates: `robot/halberd_gripper.py` → `HalberdFingers`
   (`open_left/close_left/open_right/close_right`, `set_left/set_right(0..100)`, `set_both`, `open/close`,

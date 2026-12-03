@@ -9,10 +9,12 @@ PROGRAMS = [
     {
         "id": "table_demo", "title": "Full table demo", "category": "Demo", "module": "tasks.table_demo",
         "robot": True, "camera": True, "input": True, "moves": True,
-        "about": "Set table -> interactive gesture pointing to move items -> reverse-order cleanup (optional --handshake).",
+        "about": "Set table -> interactive gesture pointing to move items -> reverse-order cleanup (optional --handshake). "
+                 "Tip: start Perception Node + Gripper Node first and use 'Bus (fast)' for 0.1 s startup.",
         "variants": [
-            {"label": "ZED + terminal", "args": ["--camera", "zed"]},
+            {"label": "Bus (fast, nodes running)", "args": ["--bus"]},
             {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
+            {"label": "ZED + terminal", "args": ["--camera", "zed"]},
         ],
         "placeholder": "--handshake --hover-mm 20",
     },
@@ -36,6 +38,37 @@ PROGRAMS = [
         "about": "Fingertip in ZED 3D / table plane -> the arm hovers above it. Camera must stay put.",
         "variants": [{"label": "Test", "args": ["test"]}, {"label": "Calibrate", "args": ["calibrate"]}],
         "placeholder": "--camera zed --hover 0.05",
+    },
+    {
+        "id": "perception_node", "title": "Perception node (keep warm)", "category": "Nodes",
+        "script": "scripts/perception_node.py", "robot": False, "camera": True,
+        "about": "Persistent ZED + YOLOE + MediaPipe Hands service on the IPC bus with unified HUD overlay. "
+                 "Publishes vision/gestures & vision/hands and serves vision/scan_objects.",
+        "variants": [
+            {"label": "ZED (3D)", "args": ["--camera", "zed"]},
+            {"label": "ZED + scan on start", "args": ["--camera", "zed", "--scan-on-start"]},
+            {"label": "Laptop cam (hands only)", "args": ["--camera", "0", "--no-objects"]},
+        ],
+        "placeholder": "--conf 0.25 --frames 3",
+    },
+    {
+        "id": "gripper_node", "title": "Gripper BLE node (keep warm)", "category": "Nodes",
+        "script": "scripts/gripper_node.py", "robot": False,
+        "about": "Keeps Halberd BLE (MEGAGRIPPER) connected in the background so task restarts don't wait 5 s for BLE scan.",
+        "variants": [
+            {"label": "MEGAGRIPPER (BLE)", "args": ["--name", "MEGAGRIPPER"]},
+            {"label": "Simulated (--sim)", "args": ["--sim"]},
+        ],
+    },
+    {
+        "id": "bus_monitor", "title": "IPC Bus monitor", "category": "Nodes",
+        "script": "scripts/bus_monitor.py", "robot": False,
+        "about": "Live inspector (like lcm-spy / ros2 topic echo) for all Pub/Sub topics and RPC calls on 127.0.0.1:7667.",
+        "variants": [
+            {"label": "Live stream (*)", "args": []},
+            {"label": "Status snapshot", "args": ["--status"]},
+            {"label": "Vision topics only", "args": ["--topic", "vision/*"]},
+        ],
     },
     {
         "id": "check", "title": "Arm status & recovery", "category": "Arm", "script": "scripts/fairino_check.py",
@@ -108,6 +141,6 @@ PROGRAMS = [
         "robot": False,
         "about": "All unit tests (no hardware needed).",
         "variants": [{"label": "All tests", "args": ["-q"]}],
-        "placeholder": "tests/test_gestures.py -k clap",
+        "placeholder": "tests/test_bus_pipeline.py -q",
     },
 ]

@@ -1,5 +1,5 @@
 # Convenience shortcuts for macOS/Linux. Windows: run the `uv run ...` commands from README.md.
-.PHONY: setup test demo view eval cad sheet vision zed-live hands gestures handshake-sim ui compare check firmware flash halberd
+.PHONY: setup test perception-node gripper-node bus-monitor table-demo demo view eval cad sheet vision zed-live hands gestures handshake-sim ui compare check firmware flash halberd
 
 setup:            ## install deps + download MuJoCo models + Halberd toolchain (needs internet)
 	uv sync --extra sim-extra
@@ -9,20 +9,32 @@ setup:            ## install deps + download MuJoCo models + Halberd toolchain (
 test:
 	uv run pytest
 
-demo:             ## sim pick-and-place with viewer
-	uv run python scripts/pick_place.py --object cube --viewer
+perception-node:  ## persistent ZED + YOLOE + MediaPipe Hands node on the IPC bus (override: CAM=zed)
+	uv run python scripts/perception_node.py --camera $(or $(CAM),zed)
+
+gripper-node:     ## persistent Halberd BLE gripper node on the IPC bus (override: NAME=MEGAGRIPPER)
+	uv run python scripts/gripper_node.py --name $(or $(NAME),MEGAGRIPPER)
+
+bus-monitor:      ## live IPC bus topic & RPC monitor (like lcm-spy)
+	uv run python scripts/bus_monitor.py
+
+table-demo:       ## run table_demo attached to persistent bus nodes
+	uv run python -m tasks.table_demo --bus
+
+demo:             ## legacy Franka sim pick-and-place with viewer
+	uv run python scripts/legacy_franka/pick_place.py --object cube --viewer
 
 view:
-	uv run python scripts/view_scene.py --viewer
+	uv run python scripts/legacy_franka/view_scene.py --viewer
 
-eval:             ## batch sim evaluation, all objects
-	uv run python scripts/evaluate.py --trials 10
+eval:             ## legacy Franka batch sim evaluation, all objects
+	uv run python scripts/legacy_franka/evaluate.py --trials 10
 
 cad:              ## export all fingertips to cad/out/
-	uv run python scripts/export_cad.py
+	uv run python scripts/legacy_franka/export_cad.py
 
-vision:           ## sim vision -> grasp demo
-	uv run python scripts/vision_demo.py --execute
+vision:           ## legacy Franka sim vision -> grasp demo
+	uv run python scripts/legacy_franka/vision_demo.py --execute
 
 zed-live:         ## live ZED + YOLOE feed (override: make zed-live CAM=zed)
 	uv run python scripts/zed_live.py --camera $(or $(CAM),zed:wolf.local)
@@ -40,10 +52,10 @@ ui:               ## G.R.I.P. control UI (same as: python3 launch.py)
 	python3 launch.py
 
 compare:
-	uv run python scripts/compare_results.py logs/sim_trials.csv
+	uv run python scripts/legacy_franka/compare_results.py logs/sim_trials.csv
 
-check:            ## robot laptop readiness (IP override: make check IP=172.16.0.2)
-	uv run python scripts/robot_check.py --robot-ip $(or $(IP),172.16.0.2)
+check:            ## Fairino arm readiness check (override: make check IP=192.168.58.2)
+	uv run python scripts/fairino_check.py --ip $(or $(IP),192.168.58.2)
 
 firmware:         ## build Halberd firmware -> firmware/halberd/.pio/build/halberd/firmware.uf2
 	uv run pio run -d firmware/halberd

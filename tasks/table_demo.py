@@ -1,26 +1,22 @@
-"""High-level table-setting, interactive gesture-to-move, and cleanup demo for the Fairino FR3.
+"""High-level table-setting, interactive gesture-to-move, and cleanup pipeline for the Fairino FR3.
 
-Demo sequence:
-  1. Wait for a THUMBS UP gesture (camera via ``--gesture-camera``, else terminal placeholder).
-  2. Detect all objects currently on the table via camera and save their start poses (for cleanup).
-  3. Set the table in order:
-       onderleggertje -> paper_plate (on top of onderleggertje, same center XY)
-       -> paper_napkin (rotated to target yaw) -> coffee_cup (horizontal side grasp)
-  4. Interactive mode (wait for hand gestures):
-       - POINT at (x, y): grab the object closest to (x, y), wait for a second POINT
-         at (x2, y2) (or THUMBS DOWN / OPEN PALM to cancel and put it back), and drop it there.
-       - THUMBS UP: finish interactive mode and start cleanup.
-  5. Clean the table: return every object to its saved start pose in the exact opposite order:
-       coffee_cup -> paper_napkin -> paper_plate -> onderleggertje
+Architecture (3 layers):
+  1. Perception (`tasks/perception_client.py` / `vision/node.py`):
+     `BusPerceptionClient` (talks to persistent `perception_node`), `VisionGestureSource` (in-process),
+     or `TerminalGesturePlaceholder`.
+  2. State Machine (`tasks/table_demo.py` -> `TableDemoPipeline` / `run_demo`):
+     Explicit phases: `wait_start` -> `scan_table` -> `set_table` -> `interactive` -> `cleanup` -> `done`.
+  3. Motion Executor (`tasks/motion_executor.py` / `tasks/hard_code_per_object.py`):
+     Fairino IK + soft-limit validation, compensated scrape grasp, horizontal cup grasp, and placement.
 
-Edit the ``TABLE_SETTING_TARGETS`` magic numbers right below to tune the set-table layout!
+Run with persistent background nodes (recommended — starts in 0.1 s, keeps camera & BLE warm):
+    uv run python scripts/perception_node.py --camera zed          # terminal 1
+    uv run python scripts/gripper_node.py --name MEGAGRIPPER       # terminal 2
+    uv run python -m tasks.table_demo --bus --hover-mm 20          # terminal 3
 
-Run from the repo root:
-    # Dry run (no robot motion; simulates gestures in terminal):
+Or run standalone in a single process:
     uv run python -m tasks.table_demo --from-json logs/objects.json --dry-run
-
-    # Real robot hover test (20 mm above the table) + live hand gestures on webcam:
-    uv run python -m tasks.table_demo --camera zed --gesture-camera 0 --hover-mm 20
+    uv run python -m tasks.table_demo --camera zed --gesture-camera zed --hover-mm 20
 """
 
 from __future__ import annotations
@@ -28,46 +24,36 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Any, Callable
 
 import numpy as np
 
 from tasks.hard_code_per_object import (
     CLOSING_AXES,
-    CupGraspPlan,
     ScrapeGraspConfig,
     canonical_label,
-    check_place_reachability,
-    check_plan_reachability,
-    execute_grasp,
-    execute_place_object,
-    plan_object_grasp,
-    plan_place_object,
-    print_place_plan,
-    print_plan,
+)
+from tasks.motion_executor import (
+    ObjectPose,
+    _check_reachability_if_supported,
+    drop_held_object,
+    grab_object,
+    move_object as _exec_move_object,
+)
+from tasks.perception_client import (
+    BusPerceptionClient,
+    GestureEvent,
+    TerminalGesturePlaceholder,
+    VisionGestureSource,
 )
 
+TOPIC_TASK_STATE = "task/state"
 
 # ===========================================================================
 # MAGIC NUMBERS: Set-table layout (robot base frame, metres & degrees)
 # Edit these coordinates on site after calibrating the table!
 # ===========================================================================
-@dataclass(frozen=True)
-class ObjectPose:
-    """Center XY [m] on the table and optional long-axis orientation [rad] (for serviette)."""
-
-    x: float
-    y: float
-    yaw: float | None = None  # radians; None for round objects
-
-    @property
-    def xy(self) -> np.ndarray:
-        return np.array([self.x, self.y], dtype=float)
-
-
-# Onderlegger and paper_plate share the exact same center point (plate sits on top of onderlegger).
 PLATE_CENTER_XY = (0.05, -0.50)
 
 TABLE_SETTING_TARGETS: dict[str, ObjectPose] = {
@@ -86,311 +72,44 @@ PLATE_ON_ONDERLEGGER_Z_M = 0.002
 
 
 # ===========================================================================
-# GESTURE SOURCES (camera static poses + fingertip homography, or terminal)
+# PIPELINE HELPERS & STATE MACHINE STEPS
 # ===========================================================================
-@dataclass(frozen=True)
-class GestureEvent:
-    """One recognized hand gesture from the gesture detector."""
-
-    kind: Literal["thumbs_up", "point", "triple_tap"]
-    xy: tuple[float, float] | None = None  # table XY [m] in robot base frame (for point / triple_tap)
-
-
-class TerminalGesturePlaceholder:
-    """Terminal input gesture source (used when ``--gesture-camera`` is not supplied).
-
-    Camera gesture sources expose the same methods:
-      - ``wait_for_thumbs_up() -> None``
-      - ``wait_for_gesture() -> GestureEvent``   (returns thumbs_up or point(x, y))
-      - ``wait_for_drop_xy() -> tuple[float, float] | None`` (or ``wait_for_triple_tap``)
-    """
-
-    def wait_for_thumbs_up(self, prompt: str = "Waiting for THUMBS UP [press Enter to trigger]: ") -> None:
-        input(prompt)
-
-    def wait_for_gesture(self) -> GestureEvent:
-        while True:
-            raw = input("Waiting for gesture — enter 't' (thumbs up) or 'x y' (point XY in metres): ").strip().lower()
-            if raw in ("t", "thumbs", "thumbs_up", "up", ""):
-                return GestureEvent(kind="thumbs_up")
-            parts = raw.replace(",", " ").split()
-            if len(parts) == 2:
-                try:
-                    return GestureEvent(kind="point", xy=(float(parts[0]), float(parts[1])))
-                except ValueError:
-                    pass
-            print("  Invalid input. Type 't' for thumbs up, or two numbers like '0.05 -0.50' for a table XY.")
-
-    def wait_for_drop_xy(self, prompt: str = "Waiting for drop POINT — enter 'x y' [m] (or 'c' to cancel): ") -> tuple[float, float] | None:
-        while True:
-            raw = input(prompt).strip().lower()
-            if raw in ("c", "cancel"):
-                return None
-            parts = raw.replace(",", " ").split()
-            if len(parts) == 2:
-                try:
-                    return (float(parts[0]), float(parts[1]))
-                except ValueError:
-                    pass
-            print("  Invalid input. Enter two numbers in metres, e.g. '0.15 -0.45', or 'c' to cancel.")
-
-    def wait_for_triple_tap(self, prompt: str = "Waiting for drop POINT — enter 'x y' [m]: ") -> tuple[float, float] | None:
-        return self.wait_for_drop_xy(prompt)
+def move_object(
+    robot,
+    gripper,
+    label: str,
+    from_pose: ObjectPose,
+    to_pose: ObjectPose,
+    table_z: float,
+    *,
+    pick_stack_z_m: float = 0.0,
+    place_stack_z_m: float = 0.0,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    close_fn: Callable | None = None,
+    dry_run: bool = False,
+) -> bool:
+    """Grab ``label`` at ``from_pose`` and drop it at ``to_pose``. Returns True if moved, False if skipped."""
+    return _exec_move_object(
+        robot,
+        gripper,
+        label,
+        from_pose,
+        to_pose,
+        table_z,
+        pick_stack_z_m=pick_stack_z_m,
+        place_stack_z_m=place_stack_z_m,
+        cfg=cfg,
+        close_fn=close_fn,
+        dry_run=dry_run,
+        grab_fn=grab_object,
+        drop_fn=drop_held_object,
+    )
 
 
-class VisionGestureSource:
-    """Live gesture source using MediaPipe hands, held static poses, and 3D/table-plane pointing.
-
-    Uses ``vision/hands.py`` (``HandDetector``), ``vision/gestures.py`` (``PoseHold``), and either
-    3D ZED depth + ``TableCalibration`` (``vision/calib/table.json``) or ``HandPointCalibration``
-    (``vision/calib/hand_point.json``, calibrated by ``scripts/hand_point.py``).
-    """
-
-    def __init__(
-        self,
-        camera_spec: str = "zed",
-        hand_calib_path: str | Path | None = None,
-        *,
-        table_calib_path: str | Path | None = None,
-        table_calib=None,
-        workspace: tuple[tuple[float, float], tuple[float, float]] | None = ((-0.8, 1.0), (-1.0, 0.8)),
-        mirror: bool = True,
-        hold_time: float = 0.8,
-        show: bool = True,
-        timeout: float = 15.0,
-        cam=None,
-        det=None,
-        calib=None,
-    ) -> None:
-        from vision.calibration import DEFAULT_CALIB as DEFAULT_TABLE_CALIB, TableCalibration
-        from vision.camera import open_camera, supports_depth
-        from vision.gestures import PoseHold
-        from vision.hand_point import DEFAULT_FILE, HandPointCalibration
-        from vision.hands import HandDetector
-
-        self._own_cam = cam is None
-        self._own_det = det is None
-        cam_kw = {"timeout": timeout} if isinstance(camera_spec, str) and camera_spec.startswith("zed:") else {}
-        self.cam = open_camera(camera_spec, **cam_kw) if cam is None else cam
-        self.calib = calib
-        self.table_calib = table_calib
-        self.workspace = workspace
-        try:
-            if self.calib is None and self.table_calib is None:
-                if hand_calib_path is not None:
-                    self.calib = HandPointCalibration.load(hand_calib_path)
-                else:
-                    t_path = Path(table_calib_path or DEFAULT_TABLE_CALIB)
-                    if t_path.exists() and (supports_depth(self.cam) or not DEFAULT_FILE.exists()):
-                        self.table_calib = TableCalibration.load(t_path)
-                    elif DEFAULT_FILE.exists():
-                        self.calib = HandPointCalibration.load(DEFAULT_FILE)
-                    elif t_path.exists():
-                        self.table_calib = TableCalibration.load(t_path)
-                    else:
-                        raise FileNotFoundError(
-                            f"No calibration found at {t_path} or {DEFAULT_FILE}. "
-                            "Run scripts/calibrate_touch.py or scripts/hand_point.py calibrate."
-                        )
-            if self.calib is not None and not self.calib.ready:
-                raise ValueError(
-                    f"Hand-point calibration {hand_calib_path or DEFAULT_FILE} needs >= 4 points. "
-                    "Run: uv run python scripts/hand_point.py calibrate"
-                )
-        except Exception:
-            if self._own_cam:
-                self.cam.close()
-            raise
-        self.det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=mirror) if det is None else det
-        self.hold = PoseHold(hold_time=hold_time)
-        self.mirror = mirror
-        self.show = show
-        self._win = "table_demo gestures (q/Esc to quit)"
-        self._preview_poses: dict[str, ObjectPose] = {}
-        self._preview_footprints: dict[str, np.ndarray] = {}
-        self._preview_table_z: float = 0.0
-
-    def set_objects(
-        self,
-        poses: dict[str, ObjectPose],
-        table_z: float = 0.0,
-        footprints: dict[str, np.ndarray] | None = None,
-    ) -> None:
-        """Update tracked objects for live camera overlay and hovered-target preview."""
-        self._preview_poses = dict(poses)
-        self._preview_table_z = float(table_z)
-        if footprints is not None:
-            self._preview_footprints = {k: np.asarray(v, float).copy() for k, v in footprints.items()}
-
-    def __enter__(self) -> "VisionGestureSource":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
-
-    def close(self) -> None:
-        if self._own_det:
-            self.det.close()
-        if self._own_cam:
-            self.cam.close()
-        if self.show:
-            import cv2
-
-            cv2.destroyAllWindows()
-
-    def _map_tip_to_table_xy(self, tip_uv, img_shape, depth=None) -> tuple[float, float] | None:
-        """Convert (potentially mirrored) fingertip pixel coordinates into calibrated table XY [m]."""
-        u, v = float(tip_uv[0]), float(tip_uv[1])
-        if self.mirror:
-            u = float(img_shape[1] - 1) - u
-        if self.table_calib is not None:
-            from vision.hand_point import pixel_to_robot_3d
-
-            xyz, _ = pixel_to_robot_3d((u, v), depth, getattr(self.cam, "K", None), self.table_calib)
-            if self.workspace is not None:
-                (x0, x1), (y0, y1) = self.workspace
-                if not (x0 <= xyz[0] <= x1 and y0 <= xyz[1] <= y1):
-                    print(f"  [Gesture] Pointed spot ({xyz[0]:+.3f}, {xyz[1]:+.3f}) m is outside workspace — ignored.")
-                    return None
-            return (float(xyz[0]), float(xyz[1]))
-        xy = self.calib.pixel_to_robot((u, v))[:2]
-        if not self.calib.inside(xy):
-            print(f"  [Gesture] Pointed spot ({xy[0]:+.3f}, {xy[1]:+.3f}) m is outside calibrated area — ignored.")
-            return None
-        return (float(xy[0]), float(xy[1]))
-
-    def _wait_pose(self, allowed: set[str], prompt: str):
-        import cv2
-
-        from vision.camera import supports_depth
-        from vision.gestures import classify_pose
-        from vision.hands import draw_hands
-
-        print(f"  [Gesture] {prompt}")
-        while True:
-            try:
-                img = self.cam.read()
-            except Exception as e:
-                print(f"  [Gesture] camera read error: {e}")
-                time.sleep(0.2)
-                continue
-            depth_raw = self.cam.read_depth() if supports_depth(self.cam) else None
-            depth_disp = cv2.flip(depth_raw, 1) if (self.mirror and depth_raw is not None) else depth_raw
-            if self.mirror:
-                img = cv2.flip(img, 1)
-            self.det.mirrored = self.mirror
-            t = time.perf_counter()
-            hands = self.det(img, t)
-            ev = self.hold.update(hands, t)
-
-            if self.show:
-                vis = draw_hands(img, hands, boxes=False, depth=depth_disp, K=getattr(self.cam, "K", None))
-                K_cur = getattr(self.cam, "K", None)
-                if (
-                    self.table_calib is not None
-                    and getattr(self.table_calib, "T_base_cam", None) is not None
-                    and K_cur is not None
-                    and not self.mirror
-                    and self._preview_poses
-                ):
-                    T_cb = np.linalg.inv(np.asarray(self.table_calib.T_base_cam, float))
-                    K_arr = np.asarray(K_cur, float)
-                    for lbl, pose in self._preview_poses.items():
-                        pc = T_cb @ np.array([pose.x, pose.y, self._preview_table_z, 1.0])
-                        if pc[2] > 0.05:
-                            uv = (K_arr @ pc[:3])
-                            u_p, v_p = int(round(uv[0] / uv[2])), int(round(uv[1] / uv[2]))
-                            cv2.circle(vis, (u_p, v_p), 5, (0, 255, 255), -1)
-                            cv2.putText(vis, lbl, (u_p + 8, v_p - 8),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
-                for h in hands:
-                    p = classify_pose(h)
-                    if p:
-                        x0, y0, _, _ = h.bbox
-                        lbl_txt = p.upper()
-                        if p == "point" and self._preview_poses:
-                            hover_xy = self._map_tip_to_table_xy(h.points[8], img.shape, depth=depth_raw)
-                            if hover_xy is not None:
-                                m = find_closest_object(
-                                    hover_xy, self._preview_poses,
-                                    footprints=self._preview_footprints, max_dist_m=0.20,
-                                )
-                                if m is not None:
-                                    lbl_txt += f" -> {m}"
-                        cv2.putText(vis, lbl_txt, (x0, max(24, y0 - 10)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
-                if self.hold.hand is not None and self.hold.progress > 0:
-                    c = tuple(int(v) for v in self.hold.hand.points[[0, 5, 9, 13, 17]].mean(axis=0))
-                    r = int(1.3 * max(abs(self.hold.hand.points[0] - self.hold.hand.points[9]).max(), 20))
-                    col = (0, 255, 0) if self.hold.progress >= 1 else (255, 255, 255)
-                    cv2.ellipse(vis, c, (r, r), -90, 0, 360 * self.hold.progress, col, 6, cv2.LINE_AA)
-                cv2.rectangle(vis, (0, 0), (vis.shape[1], 44), (0, 0, 0), -1)
-                cv2.putText(vis, prompt, (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
-                cv2.imshow(self._win, vis)
-                if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
-                    raise KeyboardInterrupt("Aborted from gesture window.")
-
-            if ev is not None and ev.pose in allowed:
-                return ev, img.shape, depth_raw
-
-    def wait_for_open_palm(self) -> None:
-        self._wait_pose({"open_palm"}, "Show OPEN PALM for handshake")
-
-    def sample_hand_y(self) -> tuple[float, float] | None:
-        """Read one frame and return ``(palm_y_px, hand_size_px)`` for simulated handshake tracking."""
-        import cv2
-
-        try:
-            img = self.cam.read()
-        except Exception:
-            return None
-        if self.mirror:
-            img = cv2.flip(img, 1)
-        self.det.mirrored = self.mirror
-        hands = self.det(img, time.perf_counter())
-        if not hands:
-            return None
-        h = max(hands, key=lambda x: x.score)
-        y = float(h.points[[0, 5, 9, 13, 17], 1].mean())
-        size = max(float(np.linalg.norm(h.points[0] - h.points[9])), 1.0)
-        return y, size
-
-    def wait_for_thumbs_up(self) -> None:
-        self._wait_pose({"thumbs_up"}, "Show THUMBS UP to start demo")
-
-    def wait_for_gesture(self) -> GestureEvent:
-        while True:
-            ev, shape, depth_raw = self._wait_pose({"thumbs_up", "point"}, "POINT at item to move, or THUMBS UP to clean up")
-            if ev.pose == "thumbs_up":
-                return GestureEvent(kind="thumbs_up")
-            xy = self._map_tip_to_table_xy(ev.tip, shape, depth=depth_raw)
-            if xy is not None:
-                return GestureEvent(kind="point", xy=xy)
-
-    def wait_for_drop_xy(self) -> tuple[float, float] | None:
-        while True:
-            ev, shape, depth_raw = self._wait_pose({"point", "thumbs_down", "open_palm"}, "POINT where to drop (or THUMBS DOWN to cancel)")
-            if ev.pose in ("thumbs_down", "open_palm"):
-                return None
-            xy = self._map_tip_to_table_xy(ev.tip, shape, depth=depth_raw)
-            if xy is not None:
-                return xy
-
-    def wait_for_triple_tap(self) -> tuple[float, float] | None:
-        return self.wait_for_drop_xy()
-
-
-# ===========================================================================
-# HIGH-LEVEL DEMO FUNCTIONS
-# ===========================================================================
 def detect_and_save_initial_poses(
     get_objects_fn: Callable[[], list],
 ) -> tuple[dict[str, ObjectPose], float]:
-    """Detect all objects currently on the table and save their initial poses + ``table_z``.
-
-    If multiple detections share a label, keeps the highest-confidence one (``get_objects()``
-    returns detections sorted most-confident first).
-    """
+    """Detect all objects currently on the table and save their initial poses + ``table_z``."""
     objs = get_objects_fn()
     if not objs:
         raise RuntimeError("Camera did not detect any objects on the table.")
@@ -400,7 +119,7 @@ def detect_and_save_initial_poses(
     for obj in objs:
         label = canonical_label(obj.label)
         if label in saved:
-            continue  # already saved the higher-confidence detection for this label
+            continue
         x, y, _ = obj.position
         saved[label] = ObjectPose(x=float(x), y=float(y), yaw=obj.yaw)
         yaw_str = "round" if obj.yaw is None else f"yaw={np.degrees(obj.yaw):.1f} deg"
@@ -419,117 +138,52 @@ def _is_plate_on_onderlegger(current_poses: dict[str, ObjectPose], tol_m: float 
     return dist <= tol_m
 
 
-def _check_reachability_if_supported(robot, plan, *, is_place: bool = False):
-    """Run Fairino IK + soft-limit validation when ``robot`` exposes ``inverse_kinematics`` and Fairino limits."""
-    sdk = getattr(robot, "robot", None)
-    if not (hasattr(robot, "inverse_kinematics") and hasattr(sdk, "GetJointSoftLimitDeg")):
-        return None
-    fn = check_place_reachability if is_place else check_plan_reachability
-    q_first, issues = fn(robot, plan)
-    if issues:
-        raise RuntimeError("Plan failed IK/joint-limit check: " + "; ".join(issues))
-    return q_first
+def _extract_footprints(objs: list) -> dict[str, np.ndarray]:
+    """Keep valid object footprints (area > 1e-6 m²) keyed by canonical label (most confident first)."""
+    import cv2
+
+    out: dict[str, np.ndarray] = {}
+    for obj in objs:
+        label = canonical_label(obj.label)
+        if label in out:
+            continue
+        fp = np.asarray(getattr(obj, "footprint", ()), dtype=float).reshape(-1, 2)
+        if len(fp) >= 3 and cv2.contourArea(fp.astype(np.float32)) > 1e-6:
+            out[label] = fp
+    return out
 
 
-def grab_object(
-    robot,
-    gripper,
-    label: str,
-    from_pose: ObjectPose,
-    table_z: float,
+def find_closest_object(
+    tap_xy: tuple[float, float],
+    current_poses: dict[str, ObjectPose],
     *,
-    stack_z_m: float = 0.0,
-    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-    close_fn: Callable | None = None,
-    dry_run: bool = False,
-):
-    """Grab one object from ``from_pose`` and lift it up (flat scrape or horizontal cup grasp)."""
-    canon = canonical_label(label)
-    if canon == "lid":
-        print(f"  [Placeholder] Grabbing '{canon}' is not implemented yet — skipping.")
+    footprints: dict[str, np.ndarray] | None = None,
+    max_dist_m: float | None = None,
+) -> str | None:
+    """Return the label of the object at/closest to ``tap_xy`` (or None if beyond ``max_dist_m``)."""
+    if not current_poses:
+        raise RuntimeError("No tracked objects on the table.")
+    tap = np.asarray(tap_xy, dtype=float).reshape(2)
+    top_priority = {lbl: idx for idx, lbl in enumerate(CLEANUP_ORDER)}
+    if footprints:
+        import cv2
+
+        pt = (float(tap[0]), float(tap[1]))
+        inside = []
+        for lbl in current_poses:
+            fp = footprints.get(lbl)
+            if fp is not None and len(fp) >= 3 and cv2.contourArea(fp.astype(np.float32)) > 1e-6:
+                if cv2.pointPolygonTest(fp.astype(np.float32), pt, False) >= 0:
+                    inside.append(lbl)
+        if inside:
+            return min(inside, key=lambda lbl: (top_priority.get(lbl, 99), float(np.linalg.norm(current_poses[lbl].xy - tap))))
+    best = min(
+        current_poses,
+        key=lambda lbl: (round(float(np.linalg.norm(current_poses[lbl].xy - tap)), 4), top_priority.get(lbl, 99)),
+    )
+    if max_dist_m is not None and float(np.linalg.norm(current_poses[best].xy - tap)) > max_dist_m:
         return None
-
-    arm_xy = None if dry_run else np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
-    grasp_plan = plan_object_grasp(
-        canon,
-        from_pose.xy,
-        table_z,
-        yaw=from_pose.yaw,
-        arm_xy=arm_xy,
-        stack_z_m=stack_z_m,
-        cfg=cfg,
-    )
-    if dry_run:
-        print(f"  [Dry-run] Grab {canon} from ({from_pose.x:+.3f}, {from_pose.y:+.3f}):")
-        print_plan(grasp_plan, cfg)
-        return grasp_plan
-
-    q_first = _check_reachability_if_supported(robot, grasp_plan, is_place=False)
-    execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first)
-    return grasp_plan
-
-
-def drop_held_object(
-    robot,
-    gripper,
-    grasp_plan,
-    to_pose: ObjectPose,
-    table_z: float,
-    *,
-    stack_z_m: float = 0.0,
-    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-    dry_run: bool = False,
-):
-    """Bring the currently held object to ``to_pose`` (+ target yaw for serviette) and release it."""
-    if grasp_plan is None:
-        return None
-
-    held_dir = grasp_plan.approach_dir if isinstance(grasp_plan, CupGraspPlan) else grasp_plan.closing_dir
-    place_plan = plan_place_object(
-        grasp_plan.label,
-        to_pose.xy,
-        table_z,
-        target_yaw=to_pose.yaw,
-        current_closing_dir=held_dir,
-        stack_z_m=stack_z_m,
-        cfg=cfg,
-    )
-    if dry_run:
-        print(f"  [Dry-run] Drop {grasp_plan.label} at ({to_pose.x:+.3f}, {to_pose.y:+.3f}):")
-        print_place_plan(place_plan)
-        return place_plan
-
-    q_above = _check_reachability_if_supported(robot, place_plan, is_place=True)
-    execute_place_object(robot, place_plan, gripper=gripper, cfg=cfg, q_above=q_above)
-    return place_plan
-
-
-def move_object(
-    robot,
-    gripper,
-    label: str,
-    from_pose: ObjectPose,
-    to_pose: ObjectPose,
-    table_z: float,
-    *,
-    pick_stack_z_m: float = 0.0,
-    place_stack_z_m: float = 0.0,
-    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-    close_fn: Callable | None = None,
-    dry_run: bool = False,
-) -> bool:
-    """Grab ``label`` at ``from_pose`` and drop it at ``to_pose``. Returns True if moved, False if skipped."""
-    grasp_plan = grab_object(
-        robot, gripper, label, from_pose, table_z,
-        stack_z_m=pick_stack_z_m, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-    )
-    if grasp_plan is None:
-        return False
-    drop_held_object(
-        robot, gripper, grasp_plan, to_pose, table_z,
-        stack_z_m=place_stack_z_m, cfg=cfg, dry_run=dry_run,
-    )
-    return True
+    return best
 
 
 def set_the_table(
@@ -567,55 +221,6 @@ def set_the_table(
             current_poses[label] = to_pose
 
     print("\n=== TABLE IS SET ===")
-
-
-def _extract_footprints(objs: list) -> dict[str, np.ndarray]:
-    """Keep valid object footprints (area > 1e-6 m²) keyed by canonical label (most confident first)."""
-    import cv2
-
-    out: dict[str, np.ndarray] = {}
-    for obj in objs:
-        label = canonical_label(obj.label)
-        if label in out:
-            continue
-        fp = np.asarray(getattr(obj, "footprint", ()), dtype=float).reshape(-1, 2)
-        if len(fp) >= 3 and cv2.contourArea(fp.astype(np.float32)) > 1e-6:
-            out[label] = fp
-    return out
-
-
-def find_closest_object(
-    tap_xy: tuple[float, float],
-    current_poses: dict[str, ObjectPose],
-    *,
-    footprints: dict[str, np.ndarray] | None = None,
-    max_dist_m: float | None = None,
-) -> str | None:
-    """Return the label of the object at/closest to ``tap_xy`` (or None if beyond ``max_dist_m``)."""
-    if not current_poses:
-        raise RuntimeError("No tracked objects on the table.")
-    tap = np.asarray(tap_xy, dtype=float).reshape(2)
-    # Tie-break: if paper_plate sits on top of onderleggertje (same XY), pick the top object (paper_plate) first!
-    top_priority = {lbl: idx for idx, lbl in enumerate(CLEANUP_ORDER)}
-    if footprints:
-        import cv2
-
-        pt = (float(tap[0]), float(tap[1]))
-        inside = []
-        for lbl in current_poses:
-            fp = footprints.get(lbl)
-            if fp is not None and len(fp) >= 3 and cv2.contourArea(fp.astype(np.float32)) > 1e-6:
-                if cv2.pointPolygonTest(fp.astype(np.float32), pt, False) >= 0:
-                    inside.append(lbl)
-        if inside:
-            return min(inside, key=lambda lbl: (top_priority.get(lbl, 99), float(np.linalg.norm(current_poses[lbl].xy - tap))))
-    best = min(
-        current_poses,
-        key=lambda lbl: (round(float(np.linalg.norm(current_poses[lbl].xy - tap)), 4), top_priority.get(lbl, 99)),
-    )
-    if max_dist_m is not None and float(np.linalg.norm(current_poses[best].xy - tap)) > max_dist_m:
-        return None
-    return best
 
 
 def handle_interactive_taps(
@@ -661,7 +266,7 @@ def handle_interactive_taps(
                 print(f"  [Error] Grab refused for '{label}': {exc}. Pick another spot.")
                 continue
             if grasp_plan is None:
-                continue  # e.g. lid placeholder skipped
+                continue
 
             while True:
                 drop_xy = gestures.wait_for_drop_xy() if hasattr(gestures, "wait_for_drop_xy") else gestures.wait_for_triple_tap()
@@ -677,7 +282,6 @@ def handle_interactive_taps(
                     break
 
                 print(f"  [Gesture] Drop target at ({drop_xy[0]:+.3f}, {drop_xy[1]:+.3f}) -> dropping '{label}'")
-                # Keep the object's current yaw (e.g. serviette keeps its orientation when moved by gesture)
                 to_pose = ObjectPose(x=float(drop_xy[0]), y=float(drop_xy[1]), yaw=from_pose.yaw)
                 place_stack_z = (
                     PLATE_ON_ONDERLEGGER_Z_M
@@ -740,6 +344,88 @@ def clean_the_table(
     print("\n=== TABLE CLEANUP DONE ===")
 
 
+class TableDemoPipeline:
+    """Explicit state machine driving the full table demo and publishing phase transitions."""
+
+    def __init__(
+        self,
+        robot,
+        gripper,
+        get_objects_fn: Callable[[], list],
+        gestures=None,
+        targets: dict[str, ObjectPose] = TABLE_SETTING_TARGETS,
+        *,
+        cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+        close_fn: Callable | None = None,
+        dry_run: bool = False,
+        bus=None,
+    ) -> None:
+        self.robot = robot
+        self.gripper = gripper
+        self.get_objects_fn = get_objects_fn
+        self.gestures = gestures or TerminalGesturePlaceholder()
+        self.targets = targets
+        self.cfg = cfg
+        self.close_fn = close_fn
+        self.dry_run = dry_run
+        self.bus = bus
+        self.phase = "idle"
+        self.start_poses: dict[str, ObjectPose] = {}
+        self.current_poses: dict[str, ObjectPose] = {}
+        self.table_z: float = 0.0
+
+    def _transition(self, phase: str) -> None:
+        self.phase = phase
+        if self.bus is not None:
+            try:
+                self.bus.publish(TOPIC_TASK_STATE, {
+                    "phase": phase,
+                    "poses": {
+                        k: {"x": float(v.x), "y": float(v.y), "yaw": v.yaw}
+                        for k, v in self.current_poses.items()
+                    },
+                    "table_z": self.table_z,
+                    "ts": time.time(),
+                })
+            except Exception:
+                pass
+
+    def run(self) -> tuple[dict[str, ObjectPose], dict[str, ObjectPose]]:
+        self._transition("wait_start")
+        self.gestures.wait_for_thumbs_up()
+
+        self._transition("scan_table")
+        objs = self.get_objects_fn()
+        footprints = _extract_footprints(objs)
+        self.start_poses, self.table_z = detect_and_save_initial_poses(lambda: objs)
+        self.current_poses = dict(self.start_poses)
+
+        self._transition("set_table")
+        set_the_table(
+            self.robot, self.gripper, self.current_poses, self.table_z, self.targets,
+            cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
+        )
+        if footprints:
+            for lbl, pose in self.current_poses.items():
+                if lbl in footprints and lbl in self.start_poses:
+                    footprints[lbl] = footprints[lbl] + (pose.xy - self.start_poses[lbl].xy)
+
+        self._transition("interactive")
+        handle_interactive_taps(
+            self.robot, self.gripper, self.current_poses, self.table_z, self.gestures,
+            footprints=footprints, cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
+        )
+
+        self._transition("cleanup")
+        clean_the_table(
+            self.robot, self.gripper, self.current_poses, self.start_poses, self.table_z,
+            cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
+        )
+
+        self._transition("done")
+        return self.start_poses, self.current_poses
+
+
 def run_demo(
     robot,
     gripper,
@@ -750,33 +436,21 @@ def run_demo(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    bus=None,
 ) -> tuple[dict[str, ObjectPose], dict[str, ObjectPose]]:
     """Run the complete demo: thumbs up -> detect -> set table -> interactive taps -> thumbs up -> cleanup."""
-    gestures = gestures or TerminalGesturePlaceholder()
-
-    gestures.wait_for_thumbs_up()
-    objs = get_objects_fn()
-    footprints = _extract_footprints(objs)
-    start_poses, table_z = detect_and_save_initial_poses(lambda: objs)
-    current_poses = dict(start_poses)
-
-    set_the_table(
-        robot, gripper, current_poses, table_z, targets,
-        cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+    pipeline = TableDemoPipeline(
+        robot,
+        gripper,
+        get_objects_fn,
+        gestures=gestures,
+        targets=targets,
+        cfg=cfg,
+        close_fn=close_fn,
+        dry_run=dry_run,
+        bus=bus,
     )
-    if footprints:
-        for lbl, pose in current_poses.items():
-            if lbl in footprints and lbl in start_poses:
-                footprints[lbl] = footprints[lbl] + (pose.xy - start_poses[lbl].xy)
-    handle_interactive_taps(
-        robot, gripper, current_poses, table_z, gestures,
-        footprints=footprints, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-    )
-    clean_the_table(
-        robot, gripper, current_poses, start_poses, table_z,
-        cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-    )
-    return start_poses, current_poses
+    return pipeline.run()
 
 
 # ===========================================================================
@@ -784,6 +458,9 @@ def run_demo(
 # ===========================================================================
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--bus", action="store_true",
+                   help="use persistent perception_node / gripper_node over the IPC bus (starts in 0.1 s)")
+    p.add_argument("--bus-addr", default=None, help="IPC bus address host:port (default 127.0.0.1:7667)")
     p.add_argument("--camera", default=None, help="live camera spec (e.g. 'zed' or 'zed:wendyos-hackathon-device-16.local')")
     p.add_argument("--from-json", type=Path, default=None, help="load initial detections from logs/objects.json")
     p.add_argument("--calib", default=None, help="camera calibration file (default: vision/calib/table.json)")
@@ -822,8 +499,24 @@ def main() -> None:
     p.add_argument("--friction", type=float, nargs="+", default=None, help="drag friction compensation 0..1 (1 or 6 values)")
     args = p.parse_args()
 
-    if not args.camera and not args.from_json:
-        raise SystemExit("Provide --camera <spec> (e.g. --camera zed) or --from-json <path>")
+    # Check if a persistent perception_node is already running on the IPC bus
+    from ipc.bus import connect_bus
+    from vision.node import SERVICE_SCAN_OBJECTS
+
+    bus = None
+    bus_perception: BusPerceptionClient | None = None
+    try:
+        bus = connect_bus(args.bus_addr, name="table_demo", auto_start=bool(args.bus))
+        if args.bus or bus.has_service(SERVICE_SCAN_OBJECTS):
+            bus_perception = BusPerceptionClient(bus, frames=args.frames)
+            print("[table_demo] Connected to persistent perception_node on IPC bus.")
+    except Exception:
+        if args.bus:
+            raise
+        bus = None
+
+    if not args.camera and not args.from_json and bus_perception is None:
+        raise SystemExit("Provide --bus, --camera <spec> (e.g. --camera zed), or --from-json <path>")
 
     cfg = ScrapeGraspConfig(
         surface_z_offset_m=args.hover_mm / 1000.0,
@@ -836,32 +529,42 @@ def main() -> None:
         period=args.period,
     )
 
-    gestures_ref = [None]
+    gestures_ref: list[Any] = [None]
+    locator_ref: list[Any] = [None]
 
     def get_objects() -> list:
+        if args.from_json:
+            from vision.api import load_json
+
+            return load_json(args.from_json)
+        if bus_perception is not None and not args.camera:
+            return bus_perception.get_objects(frames=args.frames)
+        if bus_perception is not None and bus.has_service(SERVICE_SCAN_OBJECTS):
+            return bus_perception.get_objects(frames=args.frames)
         if args.camera:
-            from vision.api import ObjectLocator
+            # Keep ObjectLocator warm across calls so YOLOE is only loaded once!
+            if locator_ref[0] is None:
+                from vision.api import ObjectLocator
 
-            seg_kw = {"conf": args.conf} if args.seg == "yoloe" else None
-            x0, x1, y0, y1 = args.workspace
-            cam_or_spec = args.camera
-            g = gestures_ref[0]
-            if g is not None and hasattr(g, "cam") and (
-                args.camera == args.gesture_camera or {args.camera, args.gesture_camera} == {"zed", "zed-uvc"}
-            ):
-                cam_or_spec = g.cam  # share the open ZED stream instead of opening USB twice
-            with ObjectLocator(
-                cam_or_spec, calib=args.calib, seg=args.seg, seg_kw=seg_kw,
-                frames=args.frames, workspace=((x0, x1), (y0, y1)),
-            ) as locator:
-                return locator.get_objects()
-        from vision.api import load_json
-
-        return load_json(args.from_json)
+                seg_kw = {"conf": args.conf} if args.seg == "yoloe" else None
+                x0, x1, y0, y1 = args.workspace
+                cam_or_spec = args.camera
+                g = gestures_ref[0]
+                if g is not None and hasattr(g, "cam") and (
+                    args.camera == args.gesture_camera or {args.camera, args.gesture_camera} == {"zed", "zed-uvc"}
+                ):
+                    cam_or_spec = g.cam
+                locator_ref[0] = ObjectLocator(
+                    cam_or_spec, calib=args.calib, seg=args.seg, seg_kw=seg_kw,
+                    frames=args.frames, workspace=((x0, x1), (y0, y1)),
+                )
+            return locator_ref[0].get_objects(frames=args.frames)
+        raise RuntimeError("No object source configured.")
 
     def _make_gestures():
+        if bus_perception is not None and (args.bus or not args.gesture_camera):
+            return bus_perception
         if args.gesture_camera:
-            # Overhead ZED streams are non-selfie views; laptop webcams default to selfie-mirrored.
             mirror = (not args.no_mirror) and (not args.gesture_camera.startswith("zed"))
             x0, x1, y0, y1 = args.workspace
             g = VisionGestureSource(
@@ -875,13 +578,34 @@ def main() -> None:
             return g
         return TerminalGesturePlaceholder()
 
+    def _cleanup_resources(gestures_obj, gripper_obj) -> None:
+        if locator_ref[0] is not None:
+            try:
+                locator_ref[0].close()
+            except Exception:
+                pass
+        if gestures_obj is not None and hasattr(gestures_obj, "close"):
+            try:
+                gestures_obj.close()
+            except Exception:
+                pass
+        if gripper_obj is not None:
+            try:
+                gripper_obj.disconnect()
+            except Exception:
+                pass
+        if bus is not None:
+            try:
+                bus.close()
+            except Exception:
+                pass
+
     if args.dry_run:
         gestures = _make_gestures()
         try:
-            run_demo(None, None, get_objects, gestures=gestures, cfg=cfg, dry_run=True)
+            run_demo(None, None, get_objects, gestures=gestures, cfg=cfg, dry_run=True, bus=bus)
         finally:
-            if hasattr(gestures, "close"):
-                gestures.close()
+            _cleanup_resources(gestures, None)
         return
 
     scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
@@ -900,6 +624,7 @@ def main() -> None:
             print("\nNOT moving, because:")
             for issue in issues:
                 print("  -", issue)
+            _cleanup_resources(None, None)
             return
 
         print(f"\nAbout to start the table demo (speed {args.speed}%, linear {args.linear_speed:.3f} m/s"
@@ -907,6 +632,7 @@ def main() -> None:
         print("Park the arm out of camera view! Area clear? E-stop in hand? Ctrl+C stops.")
         if not confirm(args):
             print("Aborted, nothing was sent.")
+            _cleanup_resources(None, None)
             return
 
         gripper = None
@@ -914,11 +640,9 @@ def main() -> None:
         try:
             gestures = _make_gestures()
             if not args.no_gripper and not args.sim:
-                from robot.halberd_gripper import HalberdFingers
+                from robot.gripper_node import connect_gripper
 
-                print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
-                gripper = HalberdFingers.connect(args.gripper_name)
-                print(f"gripper {args.gripper_name}: left {gripper.left:.0f} %, right {gripper.right:.0f} %")
+                gripper = connect_gripper(args.gripper_name, bus=bus)
 
             close_fn = None
             if args.sim:
@@ -947,14 +671,11 @@ def main() -> None:
                         cog=args.cog,
                         friction=args.friction,
                     )
-                run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, close_fn=close_fn)
+                run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, close_fn=close_fn, bus=bus)
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
         finally:
-            if gestures is not None and hasattr(gestures, "close"):
-                gestures.close()
-            if gripper is not None:
-                gripper.disconnect()
+            _cleanup_resources(gestures, gripper)
 
 
 if __name__ == "__main__":
