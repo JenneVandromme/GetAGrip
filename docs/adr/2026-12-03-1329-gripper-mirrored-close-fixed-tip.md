@@ -44,3 +44,6 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
 - 2026-12-03 13:46: laptop on 192.168.58.10 (nmcli profile `fairino`), ping 0.2 ms. Read-only check OK (manual,
   fault (0,0)). Controller has **tool 1 active, TCP offset z = 210 mm** (FK vs measured TCP 0.006 mm, so taught
   poses map fine). Arm was standing with the gripper horizontal: plan correctly refused (tilt 93 deg).
+- 2026-12-03 13:58: `poses/touch.json` taught (TCP at [56, -448, -60] mm, tool 1). Read-only plan passes all
+  checks; sideways move with --closing-axis y = base [-0.62, +0.78, 0]. No finger_close log yet = no
+  compensated close streamed so far.
