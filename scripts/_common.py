@@ -32,3 +32,25 @@ def ensure_mjpython() -> None:
     os.environ["GAG_UNDER_MJPYTHON"] = "1"
     print("[macOS] re-launching under mjpython for the viewer ...")
     os.execv(str(mjpython), [str(mjpython), *sys.argv])
+
+
+def show_image(title: str, img, saved_path: str | None = None) -> None:
+    """Show an image and wait for a key, or open it in the OS image viewer under mjpython.
+
+    Under mjpython (macOS + --viewer) the MuJoCo viewer owns the GUI thread and cv2.imshow
+    crashes ("Unknown C++ exception from OpenCV code"), so we hand the saved PNG to Preview.
+    """
+    if sys.platform == "darwin" and os.environ.get("GAG_UNDER_MJPYTHON") == "1":
+        if saved_path:
+            import subprocess
+
+            subprocess.run(["open", str(saved_path)], check=False)
+            print(f"(opened {saved_path} in Preview: OpenCV windows can't run next to the MuJoCo viewer)")
+        return
+    import cv2
+
+    cv2.imshow(title, img)
+    print("Press any key in the image window to continue ...")
+    cv2.waitKey(0)
+    cv2.destroyWindow(title)
+    cv2.waitKey(1)

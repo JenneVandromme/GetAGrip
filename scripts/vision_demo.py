@@ -140,8 +140,7 @@ def main() -> None:
         cv2.imwrite(args.save, vis)
         print(f"Annotated image: {args.save}")
         if args.show:
-            cv2.imshow("detections", vis)
-            cv2.waitKey(0)
+            _common.show_image("detections", vis, args.save)
 
         if args.execute:
             from tasks.pick_place import GraspParams, pick_and_place
