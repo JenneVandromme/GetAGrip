@@ -40,7 +40,8 @@ Parts of the build:
 Notes from the briefing:
 * The kit is controlled over **Bluetooth from a PC using Python**; it mentions integrated sensors
   (their role in the challenge is still to be confirmed).
-* **A provided robot-arm trajectory is planned**, to keep the focus on gripper design and control.
+* The briefing says a provided robot-arm trajectory is planned. **Update from the team (2026-12-03):
+  the arm trajectory is not fixed; teams may program and change the FR3 motion themselves.**
 * Reference designs shown (official Dwengo / Grip-IT renders): a parallelogram gripper, a
   rotational gripper, and the Halberd wrist with its mounting plate. A Dwengo table-mounted
   gripper setup is shown as a reference photo ("event configuration is being finalised").
@@ -63,17 +64,17 @@ Notes from the briefing:
 * Final test object set.
 * Detailed scoring and assessment rules, judging criteria, pitch/demo format.
 * Schedule and deadlines (only "over two days" is known).
-* Exact rules on allowed modifications, safety, and whether teams program the FR3 or only use
-  the provided trajectory.
+* Exact rules on allowed modifications and safety.
 
 ## What this means for this repo
 
 The toolkit in this repo was built assuming the **stock Franka Hand** with custom fingertips
 (`cad/`, `GraspParams`, `robot.gripper_*` via pylibfranka). The briefing instead centres on a
-**kit gripper on the Halberd wrist, driven over Bluetooth from Python**, mounted on the FR3,
-with the arm likely following a provided trajectory. So:
+**kit gripper on the Halberd wrist, driven over Bluetooth from Python**, mounted on the FR3.
+Teams may program the arm motion themselves (trajectory is not fixed). So:
 
-* Still useful: FR3 sim/real arm control (`robot/`, `tasks/`), the vision stack, trial logging
+* Still useful: FR3 sim/real arm control (`robot/`, `tasks/`) for our own approach/grasp/release
+  trajectories, the vision stack, trial logging
   and comparison (`experiments/`), CadQuery workflow for printed finger geometry.
 * Likely needed: a Bluetooth/Python driver for the Halberd wrist gripper (e.g. a new gripper
   backend), finger CAD for the kit's mechanisms/adapters instead of Franka Hand fingertips, and

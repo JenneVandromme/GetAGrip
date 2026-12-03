@@ -11,8 +11,9 @@ gripper finds difficult. Start from the supplied gripper kit (several printable 
 e.g. parallelogram and rotational), design custom fingers or mechanisms, mount it on a
 Franka **FR3** arm via the **Halberd wrist** (microcontroller, Bluetooth, Python control from a
 PC), and tune the control. Mechanics and control together are what is judged. Each team also
-gets an AmazingHand kit and a camera; Hugging Face provides GPUs. A robot-arm trajectory is
-planned to be provided.
+gets an AmazingHand kit and a camera; Hugging Face provides GPUs. The arm trajectory is
+**not fixed**: we may program the FR3 motion ourselves (the briefing's "provided trajectory" is
+outdated).
 
 ## Unknown until the opening briefing
 
