@@ -66,7 +66,9 @@ def test_fingertip_averager_rejects_motion(monkeypatch):
     assert state == "unsteady"
 
 
-def test_hover_move_on_sim_arm():
+@pytest.mark.parametrize("start", [[30, -90, 90, -90, -90, 0],  # pointing straight down
+                                   [60, -80, 100, -120, -60, -40]])  # tilted, like after dragging
+def test_hover_move_on_sim_arm(start):
     pytest.importorskip("mujoco")
     from sim.fairino.model import fetch
 
@@ -82,22 +84,29 @@ def test_hover_move_on_sim_arm():
     from sim.fairino.fake_sdk import FakeFairinoRPC
 
     fake = types.SimpleNamespace(Robot=types.SimpleNamespace(
-        RPC=lambda ip: FakeFairinoRPC(start_joints_deg=[30, -90, 90, -90, -90, 0])))  # pointing down
+        RPC=lambda ip: FakeFairinoRPC(start_joints_deg=start)))
     airo_fairino._import_fairino_api = lambda: fake
     robot = airo_fairino.Fairino("sim")
     try:
-        args = types.SimpleNamespace(sim=True, speed=100, hover=0.05, linear_speed=0.25)
+        args = types.SimpleNamespace(sim=True, speed=100, hover=0.05, linear_speed=0.25, keep_orientation=False)
         arm = script.Arm(robot, args)
         assert arm.arm()
-        R0 = arm.tcp()[:3, :3]
         target = np.array([-0.35, -0.45, 0.02])
         moves = arm.plan_hover_moves(target)
+        assert arm.unreachable(moves) is None
+        assert arm.unreachable([np.eye(4) + _far()]) is not None
         for pose in moves:
             arm.start_linear(pose)
             assert arm.action.wait(timeout=30) == ACTION_STATUS_ENUM.SUCCEEDED
         T = arm.tcp()
         assert np.allclose(T[:3, 3], [-0.35, -0.45, 0.07], atol=0.002)  # above the target at hover height
-        assert np.degrees(np.arccos(np.clip((np.trace(R0.T @ T[:3, :3]) - 1) / 2, -1, 1))) < 0.5  # same orientation
+        assert np.dot(T[:3, 2], [0, 0, -1]) > 0.9999  # gripper points straight down
         arm.close()
     finally:
         robot.close()
+
+
+def _far():
+    T = np.zeros((4, 4))
+    T[:3, 3] = [3.0, 0.0, 0.5]  # 3 m away: out of reach
+    return T
