@@ -59,6 +59,7 @@ class FakeFairinoRPC:
         self.ip = ip
         self.cal = cal or load_calibration()
         self.kin = Kinematics(self.cal)
+        self._init_ik()
         self.model = build_model(self.cal)
         self.data = mujoco.MjData(self.model)
         self.qadr = [self.model.jnt_qposadr[self.model.joint(j).id] for j in JOINTS]
@@ -183,10 +184,12 @@ class FakeFairinoRPC:
         return 0, list(self.robot_state_pkg.flange_cur_pos)
 
     def GetForwardKin(self, joint_pos):
-        return 0, self.kin.fk_pose(joint_pos, "tcp")
+        with self._lock:
+            return 0, self.kin.fk_pose(joint_pos, "tcp")
 
     def GetInverseKinRef(self, type, desc_pos, joint_pos_ref):  # noqa: A002 (SDK name)
-        q = self._ik(pose_to_matrix(desc_pos), np.asarray(joint_pos_ref, float))
+        with self._lock:
+            q = self._ik(pose_to_matrix(desc_pos), np.asarray(joint_pos_ref, float))
         return (0, q.tolist()) if q is not None else (ERR_INTERFACE_FAILED, None)
 
     def GetInverseKin(self, type, desc_pos, config=-1):  # noqa: A002
@@ -313,7 +316,7 @@ class FakeFairinoRPC:
                 T = np.eye(4)
                 T[:3, :3] = slerp([p]).as_matrix()[0]
                 T[:3, 3] = T0[:3, 3] + (T1[:3, 3] - T0[:3, 3]) * p
-                q = self._ik(T, cache["q"])
+                q = self._ik_local(T, cache["q"])
                 if q is not None:
                     cache["q"] = q
                 return cache["q"]
@@ -329,7 +332,8 @@ class FakeFairinoRPC:
         return 0
 
     def MoveCart(self, desc_pos, tool, user, vel=20.0, acc=0.0, ovl=100.0, blendT=-1.0, config=-1, **kwargs):
-        q = self._ik(pose_to_matrix(desc_pos), self._q_deg())
+        with self._lock:
+            q = self._ik(pose_to_matrix(desc_pos), self._q_deg())
         if q is None:
             self.robot_state_pkg.main_code, self.robot_state_pkg.sub_code = (1, 1)
             return 0
@@ -351,27 +355,66 @@ class FakeFairinoRPC:
             return unsupported
         raise AttributeError(name)
 
-    # ------------------------------------------------------------------ IK (damped least squares, on the model)
-    def _ik(self, T_target, q_ref_deg, iters: int = 200) -> np.ndarray | None:
-        m, d = self.kin.model, self.kin.data
-        q = ctrl_to_model(q_ref_deg, self.cal).copy()
-        sid = self.kin.site_tcp
-        jac_p, jac_r = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+    # ------------------------------------------------------------------ IK (mink + soft limits + multi-seed fallback)
+    def _init_ik(self) -> None:
+        import mink
+
+        m = self.kin.model
+        lo_rad = ctrl_to_model([lo for lo, _ in self.cal["soft_limits_deg"]], self.cal)
+        hi_rad = ctrl_to_model([hi for _, hi in self.cal["soft_limits_deg"]], self.cal)
+        for idx, j in enumerate(JOINTS):
+            jid = m.joint(j).id
+            m.jnt_limited[jid] = 1
+            m.jnt_range[jid] = [min(lo_rad[idx], hi_rad[idx]), max(lo_rad[idx], hi_rad[idx])]
+        self._mink = mink
+        self._ik_cfg = mink.Configuration(m)
+        self._ik_task = mink.FrameTask("tcp", "site", position_cost=1.0, orientation_cost=1.0, lm_damping=1e-3)
+        self._ik_posture = mink.PostureTask(m, cost=1e-3)
+        self._ik_limits = [mink.ConfigurationLimit(m)]
+
+    def _ik_local(self, T_target, q_seed_deg, q_posture_deg=None, iters: int = 250) -> np.ndarray | None:
+        mink = self._mink
+        lo_deg = np.array([lo for lo, _ in self.cal["soft_limits_deg"]], float)
+        hi_deg = np.array([hi for _, hi in self.cal["soft_limits_deg"]], float)
+        seed = np.clip(np.asarray(q_seed_deg, float), lo_deg + 0.5, hi_deg - 0.5)
+        post = seed if q_posture_deg is None else np.clip(np.asarray(q_posture_deg, float), lo_deg, hi_deg)
+        self._ik_cfg.update(ctrl_to_model(seed, self.cal))
+        self._ik_task.set_target(mink.SE3.from_matrix(np.asarray(T_target, float)))
+        self._ik_posture.set_target(ctrl_to_model(post, self.cal))
+        tasks = [self._ik_task, self._ik_posture]
+        dt = 0.05
         for _ in range(iters):
-            d.qpos[self.kin.qadr] = q
-            mujoco.mj_kinematics(m, d)
-            mujoco.mj_comPos(m, d)
-            R = d.site_xmat[sid].reshape(3, 3)
-            e_p = T_target[:3, 3] - d.site_xpos[sid]
-            R_err = T_target[:3, :3] @ R.T
-            e_r = 0.5 * np.array([R_err[2, 1] - R_err[1, 2], R_err[0, 2] - R_err[2, 0], R_err[1, 0] - R_err[0, 1]])
-            if np.linalg.norm(e_p) < 1e-5 and np.linalg.norm(e_r) < 1e-4:
-                return model_to_ctrl(q, self.cal)
-            mujoco.mj_jacSite(m, d, jac_p, jac_r, sid)
-            J = np.vstack([jac_p, jac_r])[:, self.kin.qadr]
-            e = np.concatenate([e_p, e_r])
-            q = q + J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), e)
+            err = self._ik_task.compute_error(self._ik_cfg)
+            if np.linalg.norm(err[:3]) < 1e-4 and np.linalg.norm(err[3:]) < 1e-3:
+                q_sol = model_to_ctrl(self._ik_cfg.q[self.kin.qadr], self.cal)
+                if self._in_limits(q_sol):
+                    return q_sol
+            vel = mink.solve_ik(self._ik_cfg, tasks, dt, solver="daqp", damping=1e-3, limits=self._ik_limits)
+            self._ik_cfg.integrate_inplace(vel, dt)
         return None
+
+    def _ik(self, T_target, q_ref_deg, iters: int = 250) -> np.ndarray | None:
+        q_ref = np.asarray(q_ref_deg, float)
+        q = self._ik_local(T_target, q_ref, q_ref, iters=iters)
+        if q is not None:
+            return q
+        xyz = np.asarray(T_target, float)[:3, 3]
+        az = float(np.degrees(np.arctan2(xyz[1], xyz[0])))
+        az_opp = float((az + 360.0) % 360.0 - 180.0)
+        seeds = [
+            [az, -90.0, -90.0, -90.0, 90.0, 0.0],
+            [az, -60.0, -90.0, -120.0, 90.0, 0.0],
+            [az_opp, -90.0, 90.0, -90.0, -90.0, 0.0],
+            [az_opp, -120.0, 90.0, -60.0, -90.0, 0.0],
+        ]
+        best_q, best_cost = None, np.inf
+        for s in seeds:
+            cand = self._ik_local(T_target, s, q_ref, iters=iters)
+            if cand is not None:
+                cost = float(np.linalg.norm(cand - q_ref))
+                if cost < best_cost:
+                    best_q, best_cost = cand, cost
+        return best_q
 
 
 def fake_fairino_module(viewer: bool = False, start_joints_deg=None) -> types.ModuleType:
