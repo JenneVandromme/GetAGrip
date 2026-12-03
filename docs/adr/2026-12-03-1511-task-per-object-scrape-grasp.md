@@ -55,3 +55,9 @@ Measured object dimensions (cm):
   `ParallelogramFinger`) and `scripts/fairino_finger_close.py` (`ServoCart` streaming, `armed`,
   `preflight`, `save_log`, IK/soft-limit pre-check, verified defaults `--closing-axis -x`,
   `--arm-lag 0.085`, `--finger-speed 150`, `--finger-delay 0.01`), plus live `--camera` support.
+- 2026-12-03 20:39: split `execute_scrape_grasp` into step helpers (`move_to_hover`, `open_fingers`,
+  `descend_to_table`, `compensated_close`, `lift`). Added the cup flow `execute_cup_grasp`: hover 10 cm in front
+  of the cup with the hand horizontal (TCP +z = approach, from the arm side), open fingers, MoveL in (`approach_cup`),
+  `HalberdFingers.grab_cup` (open, then both 55 %), lift 10 cm. Fingertips 3 cm below the rim (rim from
+  `SeenObject`, else table_z + 11 cm). `plan_grasp`/`execute_plan` pick the flow by label. Not tested on the real arm;
+  sim IK check rejects both the flat and cup plans (pre-existing sim issue, unrelated to the split).
