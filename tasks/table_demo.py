@@ -27,15 +27,23 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from tasks.hard_code_per_object import (
+    BORD_DIAMETER_M,
     CLOSING_AXES,
+    CUP_DIAMETER_BOTTOM_M,
+    CUP_DIAMETER_TOP_M,
+    ONDERLEGGER_DIAMETER_M,
+    SERVIETTE_LENGTH_M,
+    SERVIETTE_WIDTH_M,
     CupGraspPlan,
     ScrapeGraspConfig,
     canonical_label,
@@ -84,6 +92,130 @@ CLEANUP_ORDER: tuple[str, ...] = tuple(reversed(SET_ORDER))
 
 # Extra Z offset [m] when picking/placing the paper_plate while it sits on top of the onderleggertje.
 PLATE_ON_ONDERLEGGER_Z_M = 0.002
+
+# 3D mesh specs for the G.R.I.P. Control UI digital twin (exact dimensions from hard_code_per_object.py)
+OBJECT_MESH_SPECS: dict[str, dict] = {
+    "onderleggertje": {
+        "shape": "disc",
+        "dims": {"diameter": ONDERLEGGER_DIAMETER_M, "height": 0.002},
+        "color": 0xeef7ff,
+    },
+    "paper_plate": {
+        "shape": "disc",
+        "dims": {"diameter": BORD_DIAMETER_M, "height": 0.006},
+        "color": 0xe2b679,
+    },
+    "paper_napkin": {
+        "shape": "box",
+        "dims": {"length": SERVIETTE_LENGTH_M, "width": SERVIETTE_WIDTH_M, "height": 0.003},
+        "color": 0xfff2b2,
+    },
+    "coffee_cup": {
+        "shape": "cylinder",
+        "dims": {"top_diameter": CUP_DIAMETER_TOP_M, "bottom_diameter": CUP_DIAMETER_BOTTOM_M, "height": 0.110},
+        "color": 0xff9f5a,
+    },
+}
+
+
+def _pose_to_matrix(pose: ObjectPose, z_bottom: float) -> np.ndarray:
+    yaw = 0.0 if pose.yaw is None else float(pose.yaw)
+    T = np.eye(4, dtype=float)
+    T[:3, :3] = [[np.cos(yaw), -np.sin(yaw), 0.0], [np.sin(yaw), np.cos(yaw), 0.0], [0.0, 0.0, 1.0]]
+    T[:3, 3] = [pose.x, pose.y, float(z_bottom)]
+    return T
+
+
+def _matrix_to_pos_quat(T: np.ndarray) -> tuple[list[float], list[float]]:
+    qx, qy, qz, qw = Rotation.from_matrix(T[:3, :3]).as_quat()
+    return [round(float(v), 5) for v in T[:3, 3]], [round(float(v), 5) for v in (qw, qx, qy, qz)]
+
+
+class SceneObjectTracker:
+    """Streams table object 3D poses to the G.R.I.P. UI (no-op outside the UI) and moves held objects with TCP."""
+
+    def __init__(self, robot, table_z: float) -> None:
+        self._robot = robot
+        self._table_z = float(table_z)
+        self._lock = threading.Lock()
+        self._poses: dict[str, np.ndarray] = {}  # label -> 4x4 T_base_obj (origin = bottom center)
+        self._held: tuple[str, np.ndarray] | None = None  # (label, T_tcp_obj)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def set_resting(self, label: str, pose: ObjectPose, stack_z_m: float = 0.0) -> None:
+        canon = canonical_label(label)
+        with self._lock:
+            if self._held is not None and self._held[0] == canon:
+                self._held = None
+            self._poses[canon] = _pose_to_matrix(pose, self._table_z + stack_z_m)
+        self.publish()
+
+    def set_all_resting(self, poses: dict[str, ObjectPose]) -> None:
+        with self._lock:
+            self._held = None
+            for lbl, pose in poses.items():
+                canon = canonical_label(lbl)
+                sz = PLATE_ON_ONDERLEGGER_Z_M if (canon == "paper_plate" and _is_plate_on_onderlegger(poses)) else 0.0
+                self._poses[canon] = _pose_to_matrix(pose, self._table_z + sz)
+        self.publish()
+
+    def attach(self, label: str, pose: ObjectPose, stack_z_m: float = 0.0) -> None:
+        """Attach ``label`` rigidly to the current robot TCP so it rides with the gripper in the 3D UI."""
+        if self._robot is None:
+            return
+        canon = canonical_label(label)
+        T_tcp = np.asarray(self._robot.get_tcp_pose(), dtype=float)
+        T_obj = _pose_to_matrix(pose, self._table_z + stack_z_m)
+        T_tcp_obj = np.linalg.inv(T_tcp) @ T_obj
+        with self._lock:
+            self._poses[canon] = T_obj
+            self._held = (canon, T_tcp_obj)
+        self._ensure_thread()
+        self.publish()
+
+    def detach(self, label: str, to_pose: ObjectPose, stack_z_m: float = 0.0) -> None:
+        """Release ``label`` onto the table at ``to_pose``."""
+        self.set_resting(label, to_pose, stack_z_m=stack_z_m)
+
+    def _ensure_thread(self) -> None:
+        if self._thread is not None or self._robot is None:
+            return
+
+        def _loop() -> None:
+            while not self._stop.wait(1.0 / 30.0):
+                with self._lock:
+                    held = self._held
+                if held is None:
+                    continue
+                lbl, T_tcp_obj = held
+                try:
+                    T_tcp = np.asarray(self._robot.get_tcp_pose(), dtype=float)
+                except Exception:
+                    continue
+                with self._lock:
+                    if self._held is not None and self._held[0] == lbl:
+                        self._poses[lbl] = T_tcp @ T_tcp_obj
+                self.publish()
+
+        self._thread = threading.Thread(target=_loop, daemon=True, name="ui-objects")
+        self._thread.start()
+
+    def publish(self) -> None:
+        from ui.telemetry import send
+
+        with self._lock:
+            payload = {}
+            for lbl, T in self._poses.items():
+                spec = OBJECT_MESH_SPECS.get(lbl)
+                if spec is None:
+                    continue
+                pos, quat = _matrix_to_pos_quat(T)
+                payload[lbl] = {**spec, "pos": pos, "quat": quat}
+        send({"objects": payload})
+
+    def close(self) -> None:
+        self._stop.set()
 
 
 # ===========================================================================
@@ -159,10 +291,12 @@ class VisionGestureSource:
         hold_time: float = 0.8,
         show: bool = True,
         timeout: float = 15.0,
+        allow_uncalibrated: bool = False,
         cam=None,
         det=None,
         calib=None,
     ) -> None:
+        from tasks.gesture_flow import GestureFlow
         from vision.calibration import DEFAULT_CALIB as DEFAULT_TABLE_CALIB, TableCalibration
         from vision.camera import open_camera, supports_depth
         from vision.gestures import PoseHold
@@ -176,6 +310,7 @@ class VisionGestureSource:
         self.calib = calib
         self.table_calib = table_calib
         self.workspace = workspace
+        self._sim_table_bounds = ((-0.25, 0.25), (-0.55, -0.32))
         try:
             if self.calib is None and self.table_calib is None:
                 if hand_calib_path is not None:
@@ -188,6 +323,11 @@ class VisionGestureSource:
                         self.calib = HandPointCalibration.load(DEFAULT_FILE)
                     elif t_path.exists():
                         self.table_calib = TableCalibration.load(t_path)
+                    elif allow_uncalibrated:
+                        print(
+                            "  [Gesture] No table/hand calibration found — mapping webcam fingertip onto "
+                            "simulated table area x=[-0.25..+0.25], y=[-0.55..-0.32] m."
+                        )
                     else:
                         raise FileNotFoundError(
                             f"No calibration found at {t_path} or {DEFAULT_FILE}. "
@@ -204,6 +344,7 @@ class VisionGestureSource:
             raise
         self.det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=mirror) if det is None else det
         self.hold = PoseHold(hold_time=hold_time)
+        self.flow = GestureFlow()
         self.mirror = mirror
         self.show = show
         self._win = "table_demo gestures (q/Esc to quit)"
@@ -239,21 +380,40 @@ class VisionGestureSource:
                     print(f"  [Gesture] Pointed spot ({xyz[0]:+.3f}, {xyz[1]:+.3f}) m is outside workspace — ignored.")
                     return None
             return (float(xyz[0]), float(xyz[1]))
+        if self.calib is None:
+            # Uncalibrated webcam fallback (for SIM testing before table.json / hand_point.json exist)
+            h, w = float(img_shape[0]), float(img_shape[1])
+            nx = float(np.clip(float(tip_uv[0]) / max(w, 1.0), 0.0, 1.0))
+            ny = float(np.clip(float(tip_uv[1]) / max(h, 1.0), 0.0, 1.0))
+            (x0, x1), (y0, y1) = self._sim_table_bounds
+            return (x0 + nx * (x1 - x0), y0 + ny * (y1 - y0))
         xy = self.calib.pixel_to_robot((u, v))[:2]
         if not self.calib.inside(xy):
             print(f"  [Gesture] Pointed spot ({xy[0]:+.3f}, {xy[1]:+.3f}) m is outside calibrated area — ignored.")
             return None
         return (float(xy[0]), float(xy[1]))
 
-    def _wait_pose(self, allowed: set[str], prompt: str):
+    def _step_dialogue(self, want_actions: set[str]):
+        """Drive ``tasks.gesture_flow.GestureFlow`` (OPEN PALM wake -> THUMBS UP / POINT -> confirm)."""
         import cv2
 
         from vision.camera import supports_depth
         from vision.gestures import classify_pose
         from vision.hands import draw_hands
 
-        print(f"  [Gesture] {prompt}")
+        state_colors = {
+            "idle": (160, 160, 160),
+            "listening": (255, 200, 0),
+            "target": (255, 120, 0),
+            "confirm": (0, 200, 255),
+            "busy": (0, 220, 0),
+        }
+        last_prompt = None
         while True:
+            prompt = f"[{self.flow.state.upper()}] {self.flow.prompt}"
+            if prompt != last_prompt:
+                print(f"  [Gesture] {prompt}")
+                last_prompt = prompt
             try:
                 img = self.cam.read()
             except Exception as e:
@@ -268,6 +428,7 @@ class VisionGestureSource:
             t = time.perf_counter()
             hands = self.det(img, t)
             ev = self.hold.update(hands, t)
+            actions = self.flow.update(ev, t)
 
             if self.show:
                 vis = draw_hands(img, hands, boxes=False, depth=depth_disp, K=getattr(self.cam, "K", None))
@@ -282,35 +443,60 @@ class VisionGestureSource:
                     r = int(1.3 * max(abs(self.hold.hand.points[0] - self.hold.hand.points[9]).max(), 20))
                     col = (0, 255, 0) if self.hold.progress >= 1 else (255, 255, 255)
                     cv2.ellipse(vis, c, (r, r), -90, 0, 360 * self.hold.progress, col, 6, cv2.LINE_AA)
-                cv2.rectangle(vis, (0, 0), (vis.shape[1], 44), (0, 0, 0), -1)
-                cv2.putText(vis, prompt, (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+                bar_col = state_colors.get(self.flow.state, (255, 255, 255))
+                cv2.rectangle(vis, (0, 0), (vis.shape[1], 48), (0, 0, 0), -1)
+                cv2.putText(vis, f"[{self.flow.state.upper()}] {self.flow.prompt}", (12, 32),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, bar_col, 2, cv2.LINE_AA)
                 cv2.imshow(self._win, vis)
                 if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
                     raise KeyboardInterrupt("Aborted from gesture window.")
 
-            if ev is not None and ev.pose in allowed:
-                return ev, img.shape, depth_raw
+            for action in actions:
+                if action[0] == "nod":
+                    print("  [Gesture] Awake! Show THUMBS UP or POINT (THUMBS DOWN to cancel).")
+                elif action[0] == "hover":
+                    print(f"  [Gesture] Point locked ({self.flow.state} state).")
+                elif action[0] == "cancel":
+                    print("  [Gesture] Cancelled / timed out -> back to idle (show OPEN PALM to wake).")
+                if action[0] in want_actions:
+                    return action, img.shape, depth_raw
 
     def wait_for_thumbs_up(self) -> None:
-        self._wait_pose({"thumbs_up"}, "Show THUMBS UP to start demo")
+        """Robust wake + confirm: hold OPEN PALM to wake, then THUMBS UP to start setting the table."""
+        self.flow.table_set = False
+        self.flow._go("idle", time.perf_counter())
+        while True:
+            action, _, _ = self._step_dialogue({"set_table", "hover"})
+            if action[0] == "set_table":
+                self.flow.done(time.perf_counter())
+                return
+            # Ignore POINT before the table has been set; return to idle cleanly
+            self.flow._go("idle", time.perf_counter())
 
     def wait_for_gesture(self) -> GestureEvent:
+        """Robust wake + command: hold OPEN PALM to wake, then THUMBS UP (cleanup) or POINT (pick item)."""
+        self.flow.table_set = True
+        self.flow._go("idle", time.perf_counter())
         while True:
-            ev, shape, depth_raw = self._wait_pose({"thumbs_up", "point"}, "POINT at item to move, or THUMBS UP to clean up")
-            if ev.pose == "thumbs_up":
+            action, shape, depth_raw = self._step_dialogue({"clear_table", "hover"})
+            if action[0] == "clear_table":
+                self.flow.done(time.perf_counter())
                 return GestureEvent(kind="thumbs_up")
-            xy = self._map_tip_to_table_xy(ev.tip, shape, depth=depth_raw)
+            xy = self._map_tip_to_table_xy(action[1], shape, depth=depth_raw)
             if xy is not None:
                 return GestureEvent(kind="point", xy=xy)
+            self.flow._go("idle", time.perf_counter())
 
     def wait_for_drop_xy(self) -> tuple[float, float] | None:
+        """After grabbing: POINT destination -> THUMBS UP to confirm (THUMBS DOWN / OPEN PALM / timeout cancels)."""
+        self.flow._go("target", time.perf_counter())
         while True:
-            ev, shape, depth_raw = self._wait_pose({"point", "thumbs_down", "open_palm"}, "POINT where to drop (or THUMBS DOWN to cancel)")
-            if ev.pose in ("thumbs_down", "open_palm"):
+            action, shape, depth_raw = self._step_dialogue({"move", "cancel"})
+            if action[0] == "cancel":
                 return None
-            xy = self._map_tip_to_table_xy(ev.tip, shape, depth=depth_raw)
-            if xy is not None:
-                return xy
+            xy = self._map_tip_to_table_xy(action[2], shape, depth=depth_raw)
+            self.flow.done(time.perf_counter())
+            return xy
 
     def wait_for_triple_tap(self) -> tuple[float, float] | None:
         return self.wait_for_drop_xy()
@@ -378,6 +564,7 @@ def grab_object(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ):
     """Grab one object from ``from_pose`` and lift it up (flat scrape or horizontal cup grasp)."""
     canon = canonical_label(label)
@@ -401,7 +588,8 @@ def grab_object(
         return grasp_plan
 
     q_first = _check_reachability_if_supported(robot, grasp_plan, is_place=False)
-    execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first)
+    on_grasped = (lambda: scene_tracker.attach(canon, from_pose, stack_z_m=stack_z_m)) if scene_tracker is not None else None
+    execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first, on_grasped=on_grasped)
     return grasp_plan
 
 
@@ -415,6 +603,7 @@ def drop_held_object(
     stack_z_m: float = 0.0,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ):
     """Bring the currently held object to ``to_pose`` (+ target yaw for serviette) and release it."""
     if grasp_plan is None:
@@ -436,7 +625,8 @@ def drop_held_object(
         return place_plan
 
     q_above = _check_reachability_if_supported(robot, place_plan, is_place=True)
-    execute_place_object(robot, place_plan, gripper=gripper, cfg=cfg, q_above=q_above)
+    on_released = (lambda: scene_tracker.detach(grasp_plan.label, to_pose, stack_z_m=stack_z_m)) if scene_tracker is not None else None
+    execute_place_object(robot, place_plan, gripper=gripper, cfg=cfg, q_above=q_above, on_released=on_released)
     return place_plan
 
 
@@ -453,17 +643,20 @@ def move_object(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ) -> bool:
     """Grab ``label`` at ``from_pose`` and drop it at ``to_pose``. Returns True if moved, False if skipped."""
     grasp_plan = grab_object(
         robot, gripper, label, from_pose, table_z,
         stack_z_m=pick_stack_z_m, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+        scene_tracker=scene_tracker,
     )
     if grasp_plan is None:
         return False
     drop_held_object(
         robot, gripper, grasp_plan, to_pose, table_z,
         stack_z_m=place_stack_z_m, cfg=cfg, dry_run=dry_run,
+        scene_tracker=scene_tracker,
     )
     return True
 
@@ -478,6 +671,7 @@ def set_the_table(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ) -> None:
     """Move all detected objects into their set-table positions in ``SET_ORDER``."""
     print("\n=== STEP 1: SETTING THE TABLE ===")
@@ -498,6 +692,7 @@ def set_the_table(
         moved = move_object(
             robot, gripper, label, from_pose, to_pose, table_z,
             place_stack_z_m=place_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+            scene_tracker=scene_tracker,
         )
         if moved:
             current_poses[label] = to_pose
@@ -531,6 +726,7 @@ def handle_interactive_taps(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ) -> None:
     """Wait for hand gestures: point moves the closest object to a second point; thumbs up ends."""
     print("\n=== STEP 2: INTERACTIVE MODE (point to move an object, thumbs up to clean up) ===")
@@ -549,6 +745,7 @@ def handle_interactive_taps(
             grasp_plan = grab_object(
                 robot, gripper, label, from_pose, table_z,
                 stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+                scene_tracker=scene_tracker,
             )
             if grasp_plan is None:
                 continue  # e.g. lid placeholder skipped
@@ -559,6 +756,7 @@ def handle_interactive_taps(
                 drop_held_object(
                     robot, gripper, grasp_plan, from_pose, table_z,
                     stack_z_m=pick_stack_z, cfg=cfg, dry_run=dry_run,
+                    scene_tracker=scene_tracker,
                 )
                 continue
 
@@ -577,6 +775,7 @@ def handle_interactive_taps(
             drop_held_object(
                 robot, gripper, grasp_plan, to_pose, table_z,
                 stack_z_m=place_stack_z, cfg=cfg, dry_run=dry_run,
+                scene_tracker=scene_tracker,
             )
             current_poses[label] = to_pose
 
@@ -594,6 +793,7 @@ def clean_the_table(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
     dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
 ) -> None:
     """Return every object to its saved start pose in ``CLEANUP_ORDER`` (opposite of setting order)."""
     print("\n=== STEP 3: CLEANING THE TABLE ===")
@@ -610,6 +810,7 @@ def clean_the_table(
         moved = move_object(
             robot, gripper, label, from_pose, to_pose, table_z,
             pick_stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+            scene_tracker=scene_tracker,
         )
         if moved:
             current_poses[label] = to_pose
@@ -635,19 +836,45 @@ def run_demo(
     start_poses, table_z = detect_and_save_initial_poses(get_objects_fn)
     current_poses = dict(start_poses)
 
-    set_the_table(
-        robot, gripper, current_poses, table_z, targets,
-        cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-    )
-    handle_interactive_taps(
-        robot, gripper, current_poses, table_z, gestures,
-        cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-    )
-    clean_the_table(
-        robot, gripper, current_poses, start_poses, table_z,
-        cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-    )
+    tracker = SceneObjectTracker(robot, table_z) if not dry_run else None
+    try:
+        if tracker is not None:
+            tracker.set_all_resting(current_poses)
+        set_the_table(
+            robot, gripper, current_poses, table_z, targets,
+            cfg=cfg, close_fn=close_fn, dry_run=dry_run, scene_tracker=tracker,
+        )
+        handle_interactive_taps(
+            robot, gripper, current_poses, table_z, gestures,
+            cfg=cfg, close_fn=close_fn, dry_run=dry_run, scene_tracker=tracker,
+        )
+        clean_the_table(
+            robot, gripper, current_poses, start_poses, table_z,
+            cfg=cfg, close_fn=close_fn, dry_run=dry_run, scene_tracker=tracker,
+        )
+    finally:
+        if tracker is not None:
+            tracker.close()
     return start_poses, current_poses
+
+
+def make_fake_detections(table_z: float = -0.0702) -> list:
+    """Synthetic SeenObject detections in Fairino base frame for offline / UI simulation."""
+    from vision.api import SeenObject
+
+    def _mk(label: str, x: float, y: float, h: float, w: float, l: float, yaw: float | None = None):
+        T = np.eye(4, dtype=float)
+        a = 0.0 if yaw is None else yaw
+        T[:3, :3] = [[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]]
+        T[:3, 3] = [x, y, table_z + h]
+        return SeenObject(label, 0.95, T, (l, w, h), yaw, table_z, np.zeros((4, 2)), time.time())
+
+    return [
+        _mk("onderleggertje", 0.20, -0.45, 0.002, 0.188, 0.188),
+        _mk("paper_plate",   -0.20, -0.42, 0.020, 0.181, 0.181),
+        _mk("paper_napkin",   0.18, -0.34, 0.004, 0.103, 0.197, yaw=float(np.radians(11.5))),
+        _mk("coffee_cup",    -0.18, -0.58, 0.110, 0.070, 0.070),
+    ]
 
 
 # ===========================================================================
@@ -657,6 +884,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--camera", default=None, help="live camera spec (e.g. 'zed' or 'zed:wendyos-hackathon-device-16.local')")
     p.add_argument("--from-json", type=Path, default=None, help="load initial detections from logs/objects.json")
+    p.add_argument("--fake-detections", action="store_true",
+                   help="use built-in synthetic object detections (for testing the whole demo in SIM)")
     p.add_argument("--calib", default=None, help="camera calibration file (default: vision/calib/table.json)")
     p.add_argument("--seg", default="yoloe", choices=("yoloe", "background"), help="vision segmenter (default yoloe)")
     p.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold (default 0.25)")
@@ -686,8 +915,8 @@ def main() -> None:
     p.add_argument("--no-mirror", action="store_true", help="disable selfie mirroring on --gesture-camera")
     args = p.parse_args()
 
-    if not args.camera and not args.from_json:
-        raise SystemExit("Provide --camera <spec> (e.g. --camera zed) or --from-json <path>")
+    if not args.camera and not args.from_json and not args.fake_detections:
+        raise SystemExit("Provide --camera <spec>, --from-json <path>, or --fake-detections")
 
     cfg = ScrapeGraspConfig(
         surface_z_offset_m=args.hover_mm / 1000.0,
@@ -703,6 +932,8 @@ def main() -> None:
     gestures_ref = [None]
 
     def get_objects() -> list:
+        if args.fake_detections:
+            return make_fake_detections()
         if args.camera:
             from vision.api import ObjectLocator
 
@@ -734,6 +965,7 @@ def main() -> None:
                 table_calib_path=args.calib,
                 workspace=((x0, x1), (y0, y1)),
                 mirror=mirror,
+                allow_uncalibrated=bool(args.fake_detections or args.sim),
             )
             gestures_ref[0] = g
             return g
@@ -777,27 +1009,28 @@ def main() -> None:
         gestures = None
         try:
             gestures = _make_gestures()
-            if not args.no_gripper and not args.sim:
-                from robot.halberd_gripper import HalberdFingers
+            if not args.no_gripper:
+                if args.sim:
+                    from sim.fairino.fake_gripper import FakeHalberdFingers
 
-                print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
-                gripper = HalberdFingers.connect(args.gripper_name)
-                print(f"gripper {args.gripper_name}: left {gripper.left:.0f} %, right {gripper.right:.0f} %")
+                    gripper = FakeHalberdFingers.connect(args.gripper_name)
+                else:
+                    from robot.halberd_gripper import HalberdFingers
 
-            close_fn = None
-            if args.sim:
-                from tasks.hard_code_per_object import _wait_move
+                    print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
+                    gripper = HalberdFingers.connect(args.gripper_name)
+                    print(f"gripper {args.gripper_name}: left {gripper.left:.0f} %, right {gripper.right:.0f} %")
 
-                def _sim_close(r, g, pl):
-                    _wait_move(
-                        r.move_linear_to_tcp_pose(pl.comp.pose_at(pl.comp.duration), linear_speed=cfg.linear_speed),
-                        "sim_close",
-                        cfg.move_timeout_s,
-                    )
-                close_fn = _sim_close
+            if args.fake_detections:
+                preview_objs = make_fake_detections()
+                preview_poses = {
+                    canonical_label(o.label): ObjectPose(float(o.position[0]), float(o.position[1]), o.yaw)
+                    for o in preview_objs
+                }
+                SceneObjectTracker(None, float(preview_objs[0].table_z)).set_all_resting(preview_poses)
 
             with armed(sdk, args.speed, gripper):
-                run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, close_fn=close_fn)
+                run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg)
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
         finally:

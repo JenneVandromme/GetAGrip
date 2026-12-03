@@ -7,6 +7,24 @@ input=True : the script asks for typed input (e.g. the 'yes' before motion): use
 
 PROGRAMS = [
     {
+        "id": "table_demo", "title": "Table setting demo", "category": "Demo", "module": "tasks.table_demo",
+        "robot": True, "camera": True, "input": True, "moves": True,
+        "about": "Full table-setting -> interactive finger-point to move -> reverse cleanup demo "
+                 "(onderlegger, plate, serviette, horizontal cup). Uses GestureFlow dialogue: "
+                 "hold OPEN PALM to wake -> THUMBS UP (set/clean up) or POINT item -> POINT drop -> THUMBS UP (THUMBS DOWN cancels).",
+        "variants": [
+            {"label": "SIM + webcam finger gestures",
+             "args": ["--fake-detections", "--gesture-camera", "0",
+                      "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
+            {"label": "SIM (terminal input)",
+             "args": ["--fake-detections", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
+            {"label": "ZED + 3D finger gestures (20 mm hover)",
+             "args": ["--camera", "zed", "--gesture-camera", "zed", "--hover-mm", "20"]},
+            {"label": "ZED objects only (20 mm hover)", "args": ["--camera", "zed", "--hover-mm", "20"]},
+        ],
+        "placeholder": "--hover-mm 20 --speed 50 --gesture-camera 0",
+    },
+    {
         "id": "handshake", "title": "Handshake", "category": "Demo", "script": "scripts/handshake.py",
         "robot": True, "camera": True, "input": True, "moves": True,
         "about": "Open palm -> arm offers its hand -> shake (drag mode) -> back to start -> gesture dialogue. "

@@ -125,6 +125,7 @@ class Twin:
         self.arm = None  # last telemetry dict
         self.t_arm = 0.0
         self.fingers = {"left": 0.0, "right": 0.0}
+        self.objects: dict[str, dict] = {}
         self.rate = 0.0
         try:
             import mujoco
@@ -231,7 +232,8 @@ class Twin:
             return {"src": arm.get("source", "idle") if live else "idle", "q": [round(v, 2) for v in q],
                     "tcp": tcp, "mode": arm.get("mode"), "state": arm.get("state"),
                     "fault": arm.get("fault"), "estop": arm.get("estop"), "enabled": arm.get("enabled"),
-                    "hz": round(self.rate if live else 0.0, 1), "bodies": bodies, "fingers": self.fingers}
+                    "hz": round(self.rate if live else 0.0, 1), "bodies": bodies, "fingers": self.fingers,
+                    "objects": dict(self.objects)}
 
 
 twin: Twin | None = None
@@ -248,6 +250,9 @@ def telemetry_listener(sock: socket.socket):
             twin.on_arm(msg["arm"])
         if "fingers" in msg and twin:
             twin.fingers.update(msg["fingers"])
+        if "objects" in msg and twin:
+            with twin.lock:
+                twin.objects = dict(msg["objects"])
 
 
 def pose_broadcaster():
@@ -258,7 +263,9 @@ def pose_broadcaster():
         if twin is None:
             continue
         f = twin.frame()
-        key = (f["src"], tuple(f["q"]), f["fault"] and tuple(f["fault"]), f["state"], tuple(f["fingers"].values()))
+        obj_key = json.dumps(f["objects"], sort_keys=True) if f["objects"] else ""
+        key = (f["src"], tuple(f["q"]), f["fault"] and tuple(f["fault"]), f["state"], tuple(f["fingers"].values()),
+               obj_key)
         if key != last or time.time() - t_last > 1.0:
             hub.send("pose", f)
             last, t_last = key, time.time()

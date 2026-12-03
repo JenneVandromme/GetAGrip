@@ -214,6 +214,17 @@ def test_interactive_point_and_cancel_returns_object():
         pts = np.zeros((21, 2), dtype=float)
         pts[0] = [300.0, 400.0]
         pts[9] = [300.0, 300.0]  # upright palm size = 100 px
+        pts[12] = [300.0, 200.0]  # middle finger pointing up (for open_palm)
+        if pose == "open_palm":
+            w = np.zeros((21, 3), dtype=float)
+            for mcp, pip, tip_i in [(5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)]:
+                w[mcp] = [0.0, 0.08, 0.0]
+                w[pip] = [0.0, 0.12, 0.0]
+                w[tip_i] = [0.0, 0.16, 0.0]
+            w[3] = [0.05, 0.02, 0.0]
+            w[4] = [0.09, 0.05, 0.0]
+            w[17] = [-0.04, 0.08, 0.0]
+            return Hand(pts, np.zeros(21), "Right", 0.99, w)
         if pose == "thumbs_up":
             pts[2] = [300.0, 320.0]
             pts[4] = [300.0, 220.0]  # thumb pointing up
@@ -247,12 +258,19 @@ def test_interactive_point_and_cancel_returns_object():
         w[3], w[4], w[17] = [0.02, 0.02, 0.0], [0.03, 0.02, 0.0], [-0.04, 0.04, 0.0]
         return Hand(pts, np.zeros(21), "Right", 0.99, w)
 
-    # Scripted sequence of hands across frames (hold_time=0.001 so 2 ms sleep fires on second frame)
+    # Scripted GestureFlow dialogue:
+    # 1. stray thumbs_up (must be IGNORED while idle!) -> open_palm (wake) -> thumbs_up (start!)
+    # 2. open_palm (wake) -> point near (0.2, -0.2) -> thumbs_down (cancel drop -> return object)
+    # 3. open_palm (wake) -> thumbs_up (finish interactive mode -> cleanup!)
     seq = [
-        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],               # start
-        [_make_hand("point", (200.0, 200.0))], [_make_hand("point", (200.0, 200.0))],  # pick near (0.2, -0.2)
-        [_make_hand("thumbs_down")], [_make_hand("thumbs_down")],           # cancel drop -> return object to start
-        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],               # finish interactive mode
+        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],
+        [_make_hand("open_palm")], [_make_hand("open_palm")],
+        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],
+        [_make_hand("open_palm")], [_make_hand("open_palm")],
+        [_make_hand("point", (200.0, 200.0))], [_make_hand("point", (200.0, 200.0))],
+        [_make_hand("thumbs_down")], [_make_hand("thumbs_down")],
+        [_make_hand("open_palm")], [_make_hand("open_palm")],
+        [_make_hand("thumbs_up")], [_make_hand("thumbs_up")],
     ]
 
     class _FakeDet:
@@ -343,6 +361,15 @@ def test_vision_gesture_source_3d_table_calib():
         def close(self):
             pass
 
+    # Open palm to wake, then point
+    w_palm = np.zeros((21, 3), dtype=float)
+    for mcp, pip, tip_i in [(5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)]:
+        w_palm[mcp], w_palm[pip], w_palm[tip_i] = [0.0, 0.08, 0.0], [0.0, 0.12, 0.0], [0.0, 0.16, 0.0]
+    w_palm[3], w_palm[4], w_palm[17] = [0.05, 0.02, 0.0], [0.09, 0.05, 0.0], [-0.04, 0.08, 0.0]
+    pts_palm = np.zeros((21, 2), dtype=float)
+    pts_palm[0], pts_palm[9], pts_palm[12] = [320.0, 400.0], [320.0, 300.0], [320.0, 200.0]
+    h_palm = Hand(pts_palm, np.zeros(21), "Right", 0.99, w_palm)
+
     w = np.zeros((21, 3), dtype=float)
     w[5], w[6], w[8] = [0.0, 0.08, 0.0], [0.0, 0.12, 0.0], [0.0, 0.16, 0.0]
     for mcp, pip, tip_i in [(9, 10, 12), (13, 14, 16), (17, 18, 20)]:
@@ -352,13 +379,15 @@ def test_vision_gesture_source_3d_table_calib():
     pts[0], pts[9], pts[8] = [320.0, 400.0], [320.0, 300.0], [370.0, 240.0]
     h = Hand(pts, np.zeros(21), "Right", 0.99, w)
 
+    seq_3d = [[h_palm], [h_palm], [h], [h]]
+
     class _FakeDet:
         mirrored = False
 
         def __call__(self, img, t=None):
             import time
             time.sleep(0.002)
-            return [h]
+            return seq_3d.pop(0) if seq_3d else [h]
 
         def close(self):
             pass

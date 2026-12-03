@@ -648,6 +648,70 @@ const scene3d = (() => {
     }
   }
 
+  // Table objects (napkin rectangle, bord/onderlegger flat circles, tapered cup cylinder)
+  const sceneObjects = new THREE.Group();
+  scene.add(sceneObjects);
+  const objMeshes = new Map();
+  function ensureSceneObject(id, spec) {
+    let entry = objMeshes.get(id);
+    const sig = JSON.stringify([spec.shape, spec.dims, spec.color]);
+    if (entry && entry.sig === sig) return entry.group;
+    if (entry) sceneObjects.remove(entry.group);
+    let geo;
+    const d = spec.dims || {};
+    if (spec.shape === "box") {
+      const l = d.length ?? 0.197, w = d.width ?? 0.103, h = d.height ?? 0.004;
+      geo = new THREE.BoxGeometry(l, w, h);
+      geo.translate(0, 0, h / 2);  // local z=0 sits at the object's bottom
+    } else if (spec.shape === "cylinder") {
+      const rTop = (d.top_diameter ?? d.diameter ?? 0.07) / 2;
+      const rBot = (d.bottom_diameter ?? d.diameter ?? 0.047) / 2;
+      const h = d.height ?? 0.11;
+      geo = new THREE.CylinderGeometry(rTop, rBot, h, 36);
+      geo.rotateX(Math.PI / 2);    // align cylinder axis with Z-up
+      geo.translate(0, 0, h / 2);  // local z=0 sits at the object's bottom
+    } else {
+      const r = (d.diameter ?? 0.18) / 2, h = d.height ?? 0.004;
+      geo = new THREE.CylinderGeometry(r, r, h, 44);
+      geo.rotateX(Math.PI / 2);
+      geo.translate(0, 0, h / 2);
+    }
+    const color = spec.color ?? 0xe8f4f8;
+    const mat = new THREE.MeshStandardMaterial({
+      color, roughness: 0.55, metalness: 0.08, transparent: true, opacity: 0.88,
+    });
+    const edge = new THREE.LineSegments(
+      new THREE.EdgesGeometry(geo, 25),
+      new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55 }),
+    );
+    const group = new THREE.Group();
+    group.add(new THREE.Mesh(geo, mat), edge);
+    sceneObjects.add(group);
+    objMeshes.set(id, { group, sig });
+    return group;
+  }
+  function setSceneObjects(objs) {
+    if (!objs) return;
+    const seen = new Set();
+    for (const [id, spec] of Object.entries(objs)) {
+      if (!spec || !spec.pos) continue;
+      seen.add(id);
+      const grp = ensureSceneObject(id, spec);
+      grp.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+      if (spec.quat) {
+        grp.quaternion.set(spec.quat[1], spec.quat[2], spec.quat[3], spec.quat[0]);
+      } else {
+        grp.rotation.set(0, 0, spec.yaw || 0);
+      }
+    }
+    for (const [id, entry] of objMeshes.entries()) {
+      if (!seen.has(id)) {
+        sceneObjects.remove(entry.group);
+        objMeshes.delete(id);
+      }
+    }
+  }
+
   function update(f) {
     if (f.bodies?.length === bodies.length) {
       f.bodies.forEach((b, i) => {
@@ -661,6 +725,7 @@ const scene3d = (() => {
     mats.edge.color.set(f.src === "real" ? 0xff8f9a : 0x5ff6ff);
     mats.holo.color.set(f.src === "real" ? 0xc0303e : 0x0a9fc0);
     setFingers(f.fingers);
+    setSceneObjects(f.objects);
     if (f.tcp) {
       const p = new THREE.Vector3(f.tcp[0] / 1000, f.tcp[1] / 1000, f.tcp[2] / 1000);
       tcp.position.copy(p);
