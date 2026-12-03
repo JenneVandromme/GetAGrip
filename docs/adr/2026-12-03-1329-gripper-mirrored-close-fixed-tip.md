@@ -61,3 +61,5 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   `--pose`; the team confirmed it is at table height (the first pose `touch`, [56.2, -448.4, -60.5], was slightly
   above the table). Note: touch2 is 4.3 mm higher in base z than touch, so the table is not level between
   the two spots or the base frame is tilted. Run at 14:47 used touch2.
+- 2026-12-03 14:58: team: speed x3 for the test. Defaults now `--speed 30` (was 10; scales MoveJ/MoveL) and
+  `--finger-speed 150` %/s (was 50: close in 0.67 s, arm peak ~72 mm/s during the close, lag compensation unchanged).

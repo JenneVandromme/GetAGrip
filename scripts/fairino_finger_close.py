@@ -313,7 +313,7 @@ def add_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--hover", type=float, default=0.0,
                    help="mm above the taught touch pose (first try: 20; down to -3 to press slightly)")
     p.add_argument("--approach", type=float, default=50.0, help="mm above the touch pose to come from (default 50)")
-    p.add_argument("--finger-speed", type=float, default=50.0, help="finger speed %%/s (default 50 = 2 s close)")
+    p.add_argument("--finger-speed", type=float, default=150.0, help="finger speed %%/s (default 150 = 0.67 s close)")
     p.add_argument("--finger-delay", type=float, default=0.01,
                    help="s between sending the finger command and the fingers moving (BLE + servo; default 0.01)")
     p.add_argument("--arm-lag", type=float, default=0.085,
@@ -325,7 +325,8 @@ def add_args(p: argparse.ArgumentParser) -> None:
                         f"{phi_open_from_firmware():.1f} for its {firmware_servo_span_deg():g} deg servo span)")
     g.add_argument("--phi-closed", type=float, default=65.4, help="link angle at 100 %% (fully closed), deg (default 65.4)")
     p.add_argument("--period", type=float, default=0.008, help="ServoCart period s (0.001..0.016, default 0.008)")
-    p.add_argument("--speed", type=int, default=10, help="global speed override %% (default 10)")
+    p.add_argument("--speed", type=int, default=30,
+                   help="global speed override %%: scales the MoveJ/MoveL to, down and up (default 30)")
     p.add_argument("--joint-speed", type=float, default=0.3, help="MoveJ to above the touch pose, rad/s (default 0.3)")
     p.add_argument("--linear-speed", type=float, default=0.02, help="MoveL down / up, m/s (default 0.02)")
 
