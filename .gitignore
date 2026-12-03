@@ -26,3 +26,6 @@ Thumbs.db
 !.vscode/extensions.json
 .idea/
 vision/.cache/
+
+# CAD source files (SolidWorks/STEP, ~190 MB) — shared outside git
+gripper designs/
