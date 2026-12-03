@@ -32,3 +32,15 @@ Branch: F_RobotArmBasics   Owner: arm session (Jenne)
 ## Log
 - 2026-12-03 13:50: sim built and tested headless + viewer (fairino_check --move, teach play --log);
   `uv run pytest` 60 passed. Real-arm capture pending (robot cable was disconnected).
+- 2026-12-03 14:05: added `scripts/fairino_fingers.py` (fingers horizontal/vertical/manual turn via J6 only;
+  'pointing down' = relative to the robot base, chosen by Jenne). Sim shows stand-in fingers. Tests:
+  `tests/test_fairino_fingers.py`. Real gripper mount angle not calibrated yet.
+- 2026-12-03 14:20: fairino_fingers.py arrow keys: tap = +/-2 deg (MoveJ), hold = J6 jog 30 deg/s (StartJOG, max_dis =
+  distance to limit, self-correcting speed). Sim supports joint jog. Verified in sim via a pty key test; jog in
+  automatic mode untested on the real controller (fallback: retry in manual mode).
+- 2026-12-03 14:40: fairino_fingers.py `d` = drag on/off; h / v in drag = leave drag, turn J6, back into drag.
+  Per-joint drag (J6 held, J1-J5 free) not available in the SDK (DragTeachSwitch is all or nothing; a 'lock
+  freedom' drag feature exists per error 111 but isn't in the SDK, unexplored). Payload still 0 kg on the controller.
+- 2026-12-03 14:45: kinematics VALIDATED on the real arm: 304 controller FK samples (real_20261203-142348.json),
+  position error mean 0.31 / max 0.41 mm, orientation max 0.003 deg; fitting doesn't improve it (defaults kept).
+  Payload on the controller confirmed 0.0 kg. MoveJ timing still uncalibrated (no --log runs yet).
