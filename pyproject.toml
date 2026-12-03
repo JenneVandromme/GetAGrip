@@ -35,6 +35,7 @@ detector = [
 
 [dependency-groups]
 dev = [
+    "platformio>=6.2.0",
     "pytest>=9.2.0",
 ]
 

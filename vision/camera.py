@@ -2,6 +2,7 @@
 
     cam = open_camera("0")            # webcam / MacBook camera (OpenCV)
     cam = open_camera("realsense")    # Intel RealSense colour stream (needs pyrealsense2)
+    cam = open_camera("zed:<host>")   # ZED 2i served by zed_node/ on the Jetson (RGB + depth)
     cam = open_camera("sim", env=env) # rendered MuJoCo "overhead" camera
 
 macOS: the first time, allow camera access for your terminal / VS Code
@@ -96,6 +97,35 @@ class RealSenseCamera(Camera):
         self.pipe.stop()
 
 
+class ZedCamera(Camera):
+    """ZED 2i on a Jetson running ``zed_node/`` (the SDK needs an NVIDIA GPU, so it never runs on the laptop).
+
+    Same surface as RealSenseCamera: ``read()`` (BGR), ``read_depth()`` (metres, NaN = invalid), ``K``.
+    """
+
+    def __init__(self, host: str, port: int = 8554, timeout: float = 5.0):
+        self.url = f"http://{host}:{port}/frame.npz"
+        self.timeout = timeout
+        self._last_depth = None
+        self.K = None
+        self.read()  # fail fast if the node is unreachable; also fills K
+
+    def read(self) -> np.ndarray:
+        import io
+        import urllib.request
+
+        with urllib.request.urlopen(self.url, timeout=self.timeout) as r:
+            f = np.load(io.BytesIO(r.read()))
+        d = f["depth"].astype(np.float32) / 1000.0
+        d[d == 0] = np.nan
+        self._last_depth, self.K = d, f["K"]
+        return f["color"]
+
+    def read_depth(self) -> np.ndarray | None:
+        """Depth image [m] aligned to the last colour frame."""
+        return self._last_depth
+
+
 class SimCamera(Camera):
     def __init__(self, env, camera: str = "overhead", width: int = 1280, height: int = 960):
         self.env, self.camera, self.width, self.height = env, camera, width, height
@@ -112,4 +142,7 @@ def open_camera(spec: str = "0", env=None, **kw) -> Camera:
         return SimCamera(env, **kw)
     if spec == "realsense":
         return RealSenseCamera(**kw)
+    if spec.startswith("zed:"):
+        host, _, port = spec[4:].partition(":")
+        return ZedCamera(host, int(port or 8554), **kw)
     return OpenCVCamera(int(spec), **kw)

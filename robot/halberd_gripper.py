@@ -1,0 +1,145 @@
+"""Two-finger Halberd gripper (MEGAGRIPPER) over Bluetooth LE: per-finger helpers.
+
+    from robot.halberd_gripper import HalberdFingers
+
+    with HalberdFingers.connect("MEGAGRIPPER") as g:
+        g.close_left()            # waits until the finger arrives
+        g.open_right()
+        g.set_left(40)            # 0 = fully open, 100 = fully closed
+        g.set_both(70, 70)        # both fingers at once
+        g.set_speed(50)           # % of full travel per second (both fingers)
+        print(g.left, g.right)    # current positions in %
+
+What "fully open" / "fully closed" means for each finger (servo angles) is calibrated in the
+firmware, firmware/halberd/include/fingers_calibration.h; find the angles with
+scripts/halberd_calibrate.py. Axis 0 = left finger (SERVO_1), axis 1 = right finger (SERVO_2).
+"""
+
+from __future__ import annotations
+
+import time
+
+from airo_robots.grippers import GenericHalberdGripper
+from airo_robots.grippers.hardware.halberd_ble.client import CommandStatus, HalberdConnectionError
+
+DEFAULT_NAME = "MEGAGRIPPER"
+LEFT, RIGHT = 0, 1
+OPEN, CLOSED = 0.0, 100.0
+
+
+class HalberdFingers:
+    """Open/close each finger, or set it to 0-100 % (0 = open, 100 = closed).
+
+    Every move waits until the finger(s) arrive (``wait=True``, default). With ``wait=False``
+    it returns immediately; a newer command then replaces the older one's completion
+    tracking, but both fingers still go to their last targets.
+    """
+
+    def __init__(self, gripper: GenericHalberdGripper, timeout: float = 10.0) -> None:
+        self._g = gripper
+        self.timeout = timeout
+        axes = {a.axis_id: (a.min_value, a.max_value) for a in gripper.axes}
+        if axes.get(LEFT) != (OPEN, CLOSED) or axes.get(RIGHT) != (OPEN, CLOSED):
+            raise HalberdConnectionError(
+                f"This gripper's firmware does not expose two 0-100 % finger axes (got {axes}). "
+                "Flash the two-finger firmware: uv run pio run -d firmware/halberd -t upload"
+            )
+
+    @classmethod
+    def connect(cls, name: str = DEFAULT_NAME, address: str | None = None, timeout: float = 10.0) -> "HalberdFingers":
+        """Scan (~5 s) and connect to the gripper with this firmware name (GRIPPER_NAME)."""
+        return cls(GenericHalberdGripper.connect(name=name, address=address), timeout=timeout)
+
+    # -- context manager: `with HalberdFingers.connect() as g:` disconnects at the end ----------
+    def __enter__(self) -> "HalberdFingers":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.disconnect()
+
+    # -- per-finger open / close -----------------------------------------------------------
+    def open_left(self, wait: bool = True) -> None:
+        self.set_left(OPEN, wait)
+
+    def close_left(self, wait: bool = True) -> None:
+        self.set_left(CLOSED, wait)
+
+    def open_right(self, wait: bool = True) -> None:
+        self.set_right(OPEN, wait)
+
+    def close_right(self, wait: bool = True) -> None:
+        self.set_right(CLOSED, wait)
+
+    # -- both fingers ----------------------------------------------------------------------
+    def open(self, wait: bool = True) -> None:
+        self.set_both(OPEN, OPEN, wait)
+
+    def close(self, wait: bool = True) -> None:
+        self.set_both(CLOSED, CLOSED, wait)
+
+    # -- 0..100 % ---------------------------------------------------------------------------
+    def set_left(self, percent: float, wait: bool = True) -> None:
+        """Left finger to `percent` (0 = fully open, 100 = fully closed)."""
+        self._move({LEFT: _check(percent)}, wait)
+
+    def set_right(self, percent: float, wait: bool = True) -> None:
+        """Right finger to `percent` (0 = fully open, 100 = fully closed)."""
+        self._move({RIGHT: _check(percent)}, wait)
+
+    def set_both(self, left: float, right: float, wait: bool = True) -> None:
+        """Move both fingers at the same time."""
+        self._move({LEFT: _check(left), RIGHT: _check(right)}, wait)
+
+    def set_speed(self, percent_per_s: float, finger: int | None = None) -> None:
+        """Finger speed in % of full travel per second (firmware caps it). Default: both fingers."""
+        if percent_per_s <= 0:
+            raise ValueError("speed must be > 0")
+        for axis in (LEFT, RIGHT) if finger is None else (finger,):
+            self._g.set_speed(axis, float(percent_per_s))
+
+    # -- state ------------------------------------------------------------------------------
+    @property
+    def left(self) -> float:
+        """Current left finger position in % (0 = open, 100 = closed)."""
+        return self._g.positions[LEFT]
+
+    @property
+    def right(self) -> float:
+        """Current right finger position in % (0 = open, 100 = closed)."""
+        return self._g.positions[RIGHT]
+
+    def is_moving(self) -> bool:
+        return self._g.is_moving()
+
+    def stop(self) -> None:
+        """Freeze both fingers where they are."""
+        self._g.stop()
+
+    def identify(self) -> None:
+        """Blink the board LED (~2 s) to see which gripper you are talking to."""
+        self._g.identify()
+
+    def disconnect(self) -> None:
+        self._g.disconnect()
+
+    # -- internals --------------------------------------------------------------------------
+    def _move(self, targets: dict[int, float], wait: bool) -> None:
+        client = self._g.client
+        seq = client.move_axes(targets)
+        if not wait:
+            return
+        deadline = time.monotonic() + self.timeout
+        while not client.is_command_terminal(seq):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Fingers did not reach {targets} within {self.timeout} s")
+            time.sleep(0.01)
+        if client.command_status(seq) != CommandStatus.DONE:
+            if not client.is_connected:
+                raise HalberdConnectionError("Lost the BLE connection to the gripper during the move")
+            raise RuntimeError(f"Gripper move {targets} did not complete ({client.command_status(seq).name})")
+
+
+def _check(percent: float) -> float:
+    if not 0.0 <= percent <= 100.0:
+        raise ValueError(f"finger position must be 0..100 % (0 = open, 100 = closed), got {percent}")
+    return float(percent)

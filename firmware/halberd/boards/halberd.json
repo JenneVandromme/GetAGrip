@@ -1,0 +1,51 @@
+{
+  "build": {
+    "arduino": {
+      "ldscript": "nrf52840_s140_v6.ld"
+    },
+    "core": "nRF5",
+    "cpu": "cortex-m4",
+    "extra_flags": "-DARDUINO_HALBERD_NRF52840 -DNRF52840_XXAA -DBOARD_HALBERD_V2",
+    "f_cpu": "64000000L",
+    "hwids": [
+      ["0xD3E0", "0x0E5B"],
+      ["0xD3E0", "0xA855"],
+      ["0xD3E0", "0x2A3B"],
+      ["0xD3E0", "0x0C17"]
+    ],
+    "usb_product": "Halberd nRF52840",
+    "mcu": "nrf52840",
+    "variant": "halberd",
+    "bsp": {
+      "name": "adafruit"
+    },
+    "softdevice": {
+      "sd_flags": "-DS140",
+      "sd_name": "s140",
+      "sd_version": "6.1.1",
+      "sd_fwid": "0x00B6"
+    },
+    "bootloader": {
+      "settings_addr": "0xFF000"
+    }
+  },
+  "connectivity": ["bluetooth"],
+  "debug": {
+    "jlink_device": "nRF52840_xxAA",
+    "svd_path": "nrf52840.svd"
+  },
+  "frameworks": ["arduino"],
+  "name": "Halberd nRF52840 (Dwengo)",
+  "upload": {
+    "maximum_ram_size": 237568,
+    "maximum_size": 815104,
+    "speed": 115200,
+    "protocol": "nrfutil",
+    "protocols": ["nrfutil", "jlink", "nrfjprog", "cmsis-dap"],
+    "use_1200bps_touch": true,
+    "require_upload_port": true,
+    "wait_for_upload_port": true
+  },
+  "url": "https://github.com/dwengovzw/dwengo_nrf52_core",
+  "vendor": "Dwengo"
+}

@@ -15,10 +15,12 @@ robot/        ONE Robot API: SimBackend + RealBackend (pylibfranka), IK, traject
 tasks/        backend-agnostic behaviours (pick_and_place)
 cad/          parametric fingertips (CadQuery) -> cad/out/*.stl   ⚠ mount dims = placeholders
 vision/       cameras, colour detection, ArUco table calibration, grasp from detection
+firmware/     Halberd gripper-wrist firmware (PlatformIO, nRF52840, BLE)  -> docs/HALBERD.md
+              Python finger control: robot/halberd_gripper.py (HalberdFingers)
 experiments/  trial logger (CSV) + comparison table/heatmap
 scripts/      everything you run (cross-platform entry points)
 tests/        pytest (incl. a fake pylibfranka that checks motion continuity)
-docs/         WORKFLOW.md (network, robot laptop, backups), PRINTING.md (Cura)
+docs/         WORKFLOW.md (network, robot laptop, backups), PRINTING.md (Cura), HALBERD.md (gripper wrist)
 ```
 
 ## Install (< 2 min, once, WITH internet)
@@ -30,6 +32,7 @@ docs/         WORKFLOW.md (network, robot laptop, backups), PRINTING.md (Cura)
 | deps | `uv sync --extra sim-extra` | same | same; **robot laptop:** `uv sync --extra robot --extra sim-extra` |
 | models | `uv run python scripts/fetch_assets.py` | same | same |
 | check | `uv run pytest` (~20 s) | same | same |
+| Halberd | `uv run pio run -d firmware/halberd` (first build downloads the toolchain) | same | same + udev rule, see [docs/HALBERD.md](docs/HALBERD.md) |
 
 uv installs Python 3.12 and the exact versions pinned in `uv.lock` for all three OSes.
 `fetch_assets.py` caches the Menagerie models in `~/.cache/robot_descriptions`. Run it at
@@ -45,6 +48,7 @@ source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements.txt      # pinned, exported from uv.lock
 pip install -e . --no-deps
 pip install pylibfranka              # robot laptop only (Linux x86_64)
+pip install platformio               # Halberd firmware builds
 ```
 (Regenerate with `uv export --no-hashes --no-dev --no-emit-project -o requirements.txt`.)
 
@@ -69,8 +73,10 @@ uv run python scripts/robot_check.py --robot-ip 172.16.0.2          # robot lapt
 uv run python scripts/gripper_test.py --backend real --dry-run      # real gripper, no motion
 uv run python scripts/pick_place.py --backend real --dry-run --x 0.5 --y 0 --width 0.05 --height 0.05
 uv run pytest
+uv run python scripts/halberd_check.py --name MEGAGRIPPER              # Halberd gripper over BLE
+uv run pio run -d firmware/halberd -t upload                        # flash Halberd firmware (USB)
 ```
-macOS/Linux: `make setup | test | demo | eval | cad | vision | compare | check`.
+macOS/Linux: `make setup | test | demo | eval | cad | vision | compare | check | firmware | flash | halberd`.
 
 Every script has `--help`. Every robot script takes
 `--backend sim|real --robot-ip IP --no-rt --dry-run --yes --speed F --viewer`.

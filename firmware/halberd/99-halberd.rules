@@ -1,0 +1,6 @@
+# Dwengo Halberd (nRF52840), USB vendor 0xD3E0: bootloader + application.
+# Lets non-root users flash with PlatformIO and keeps ModemManager off the serial port.
+# Install (Linux):  sudo cp firmware/halberd/99-halberd.rules /etc/udev/rules.d/ \
+#                   && sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="d3e0", MODE:="0666", ENV{ID_MM_DEVICE_IGNORE}="1"
+KERNEL=="ttyACM*", ATTRS{idVendor}=="d3e0", MODE:="0666", ENV{ID_MM_DEVICE_IGNORE}="1"
