@@ -17,7 +17,7 @@ Ctrl+C stops the arm and the fingers. Keep the e-stop in your hand.
   5. real run: the same on the table. Right tip stays on its spot, left tip scrapes toward it.
 
 Teach the touch pose first (gripper straight down, BOTH fingers OPEN, right tip just touching the table):
-    uv run python scripts/fairino_teach.py record touch --drag
+    uv run python scripts/fairino_teach.py record touch2 --drag
 Takes every flag of scripts/fairino_finger_close.py (--closing-axis, --finger-speed, --speed, ...).
 Every arm run writes logs/finger_close_<time>.csv.
 """

@@ -5,7 +5,7 @@ whole time: the arm only translates (sideways + up, then down). Math: tasks/fing
 
 1. Teach the touch pose once: gripper pointing straight down, BOTH fingers OPEN, the right fingertip just
    touching the table. Hand-guide the arm there, press Enter once, then q:
-       uv run python scripts/fairino_teach.py record touch --drag
+       uv run python scripts/fairino_teach.py record touch2 --drag
 2. Then:
        uv run python scripts/fairino_finger_close.py                    # READ ONLY: plan + checks, moves nothing
        uv run python scripts/fairino_finger_close.py --run --hover 20   # first try in the air: WATCH the right tip
@@ -303,7 +303,7 @@ def run(robot, sdk, q_above, T_above, T_retreat, comp, args) -> None:
 def add_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ip", default=DEFAULT_IP)
     p.add_argument("--gripper", default=DEFAULT_NAME, help=f"BLE name (default {DEFAULT_NAME})")
-    p.add_argument("--pose", default="touch", help="pose file with the touch pose as pose 1 (default: touch)")
+    p.add_argument("--pose", default="touch2", help="pose file with the touch pose as pose 1 (default: touch2)")
     p.add_argument("--here", action="store_true", help="use the arm's current pose as the touch pose")
     p.add_argument("--fixed", choices=["right", "left"], default="right", help="fingertip that stays in place")
     p.add_argument("--closing-axis", choices=list(AXES), default="y",

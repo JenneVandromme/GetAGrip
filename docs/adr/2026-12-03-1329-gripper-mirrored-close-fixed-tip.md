@@ -57,3 +57,7 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   (`fingers_calibration.h`, was 144/145; not re-measured). Finger geometry now follows the firmware:
   `ParallelogramFinger` default phi_open = 65.4 + (88.8/144.5) * servo span (157.6 deg at 150), 100 % stays
   tips touching (65.4). Full close now: 40.2 mm sideways, up to +18.6 mm, ends +15.8 mm. `--phi-open` overrides.
+- 2026-12-03 14:50: new touch pose `poses/touch2.json` (fingertip [72.4, -418.4, -56.2] mm) is now the default
+  `--pose`; the team confirmed it is at table height (the first pose `touch`, [56.2, -448.4, -60.5], was slightly
+  above the table). Note: touch2 is 4.3 mm higher in base z than touch, so the table is not level between
+  the two spots or the base frame is tilted. Run at 14:47 used touch2.
