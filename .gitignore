@@ -33,3 +33,6 @@ firmware/*/.dwengo/
 
 # CAD source files (SolidWorks/STEP, ~190 MB) — shared outside git
 gripper designs/
+
+# ZED recordings (scripts/record_zed.py): large, share them outside git
+data/

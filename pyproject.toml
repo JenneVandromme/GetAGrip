@@ -29,8 +29,14 @@ realsense = [
 sim-extra = [
     "coacd>=1.0.14",
 ]
+zed = [
+    # ZED SDK 5.6 Python API; needs the SDK in /usr/local/zed (docs/ZED.md). Linux x86_64, Python 3.12 only.
+    "pyzed @ https://download.stereolabs.com/zedsdk/5.6/whl/linux_x86_64/pyzed-5.6-cp312-cp312-linux_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'",
+]
 detector = [
     "ultralytics>=8.3",
+    "torch>=2.6",  # listed so [tool.uv.sources] can pin the CPU build on Linux
+    "torchvision>=0.21",
 ]
 
 [dependency-groups]
@@ -57,3 +63,17 @@ required-environments = [
     "sys_platform == 'win32' and platform_machine == 'AMD64'",
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
+
+# Linux: CPU-only PyTorch for the detector extra (PyPI's Linux torch pulls ~5 GB of CUDA libs; the
+# laptops have no NVIDIA GPU, the Jetson runs its own container). macOS/Windows PyPI torch is CPU already.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+torchvision = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[tool.hatch.metadata]
+allow-direct-references = true  # pyzed wheel from download.stereolabs.com

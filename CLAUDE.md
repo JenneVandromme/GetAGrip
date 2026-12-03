@@ -34,8 +34,26 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
 - The Franka backend (`robot/real_backend.py`, `pylibfranka`) does not work with it. Use
   `airo_robots.manipulators.hardware.fairino.Fairino` / `scripts/fairino_*.py`.
 - Record & replay poses: `scripts/fairino_teach.py record|show|play <name>` (`poses/<name>.json`, committed).
+- Finger orientation: `scripts/fairino_fingers.py` (horizontal/vertical/rotate, arrow keys, d = drag; J6 only; mount angle
+  `finger_axis_deg` in `sim/fairino/calibration.json`, set with its `calibrate` command).
+- Simulator: every `fairino_*.py` script takes `--sim [--viewer]` (`sim/fairino/`, FAIRINO URDF + fake controller).
+  Calibrate/validate it against the real arm with `fairino_capture.py` + `fairino_compare.py` (docs/FAIRINO.md §8).
 - Motion code must keep the checks in `scripts/fairino_check.py` (`problems_before_moving`, `set_manual`)
   and the typed `yes` before moving. Never command motion without the user's go.
+
+## Vision -> arm (object positions)
+- One interface: `vision/api.py`. `ObjectLocator("zed:<host>").get_objects()` -> `list[SeenObject]`
+  (`"zed"` instead of `"zed:<host>"` = ZED on this laptop's USB, needs an NVIDIA GPU + ZED SDK: `docs/ZED.md`)
+  (label, confidence, `T_base_object` 4x4, size, yaw or None for round objects, table_z, footprint,
+  capture stamp, relabelled). Robot base frame, metres, radians; `T_base_object` origin = top-surface
+  centre, z up, x = long axis. Labels: `coffee_cup`, `paper_plate`, `paper_napkin`, `onderleggertje`.
+- Arm side: `T_base_grasp = obj.T_base_object @ GRASP[label]` (grasp offsets live in the arm code, not
+  in vision) -> airo `move_to_tcp_pose`; or `obj.to_pick_target()` for `tasks/pick_place.py`.
+- Other processes: `scripts/locate_objects.py` writes the same data to `logs/objects.json`
+  (`vision.api.load_json`, schema 1). Take the picture with the arm parked out of view.
+- Needs a camera calibration with the ChArUco board (`scripts/calibrate_camera.py --camera zed`, see its
+  `--help`); raw ZED recordings for offline work: `scripts/record_zed.py` -> `--camera "replay:data/..."`;
+  ADRs `docs/adr/*-vision-*.md`.
 
 ## Working with the hardware
 - Moving fingers, flashing and calibrating act on a physical gripper someone may be holding: ask the user
@@ -76,10 +94,8 @@ thin nodes (camera server, servo/gripper firmware). Keep code runnable without t
 ## Branches / who works where
 
 * `main`: shared base.
-* `vision/localize`: 3D localisation of the test objects (paper plate, napkin, coffee cup,
-  onderleggertje) from the ZED: `vision/locate.py`, `scripts/locate_objects.py`. Checked out in
-  the separate worktree `../GetAGrip-vision`; don't switch branches in the main checkout, other
-  agents share it.
+* Vision (object localisation, ZED on USB): merged into main, vision branches deleted (2026-12-03).
+  Interface: section "Vision -> arm" above.
 
 **Agents always work in a git worktree placed in `.claude/worktrees/`** (e.g.
 `git worktree add .claude/worktrees/<name> -b <branch>`), never directly in the main checkout. This

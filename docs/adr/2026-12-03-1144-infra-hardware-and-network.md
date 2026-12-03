@@ -27,3 +27,5 @@ Facts found on 2026-12-03 that every session needs.
 ## Log
 - 2026-12-03 11:44: written.
 - 2026-12-03 12:47: correction: the arm is a **Fairino FR3**, not a Franka FR3. See `2026-12-03-1247-arm-fairino-fr3-control.md`.
+- 2026-12-03 13:08: worktrees now live in `.claude/worktrees/` (CLAUDE.md); vision is at
+  `.claude/worktrees/vision-localize`.

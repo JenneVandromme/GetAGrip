@@ -11,6 +11,7 @@ and run the same demo scripts on the real robot via `pylibfranka`. No ROS, Docke
 
 ```
 sim/          MuJoCo scene (FR3 + Franka Hand + table + objects), batch evaluation
+  fairino/    simulated FAIRINO FR3 (the venue arm) + fake controller: fairino_*.py --sim  -> sim/fairino/README.md
 robot/        ONE Robot API: SimBackend + RealBackend (pylibfranka), IK, trajectories, safety
 tasks/        backend-agnostic behaviours (pick_and_place)
 cad/          parametric fingertips (CadQuery) -> cad/out/*.stl   ⚠ mount dims = placeholders
@@ -127,6 +128,10 @@ Adding a ROS 2 (`franka_ros2`) backend if required: see `docs/WORKFLOW.md` §5. 
 
 ## Simulation notes (read before trusting numbers)
 
+* **Two sims.** `sim/scene.py` (below) is the **Franka** FR3 + Franka Hand. The venue arm is a
+  **Fairino** FR3: its sim is `sim/fairino/`, used by `scripts/fairino_*.py --sim [--viewer]`
+  (FAIRINO's URDF, kinematics within ~1 mm of the real controller, timing calibrated from real logs).
+  See [docs/FAIRINO.md](docs/FAIRINO.md) section 8 and [sim/fairino/README.md](sim/fairino/README.md).
 * Model: Menagerie **`franka_fr3`** (FR3 arm, no hand) + Menagerie **Franka Hand**
   (`franka_emika_panda/hand.xml`) attached at the flange with −45° (as on the real robot).
 * Fingertips from `cad/out/*.stl` replace the stock finger collision geometry
@@ -142,12 +147,11 @@ Adding a ROS 2 (`franka_ros2`) backend if required: see `docs/WORKFLOW.md` §5. 
 
 ## Vision calibration (real camera)
 
-1. `uv run python scripts/make_marker_sheet.py` → print `vision/markers_A4.pdf` at **100 %**, check the 100 mm bar.
-2. Tape it flat on the table, **top edge pointing away from the robot**; measure where the sheet
-   centre cross is in the robot base frame (or use `--touch`).
-3. `uv run python scripts/calibrate_camera.py --camera 0 --sheet-origin 0.5 0.0 --sheet-yaw -90`
-   → `vision/calib/table.json` (RMS should be < 3 mm; check `vision/calib/table_check.png`).
-4. `uv run python scripts/vision_demo.py --backend real --camera 0 --object-height 0.05 --dry-run --execute`.
+The team's ChArUco board (calib.io 5x7, 40 mm checkers, ArUco 4x4) lies flat on the table, fully in view.
+`uv run python scripts/calibrate_camera.py --camera zed` (no robot: positions relative to the board), or add
+`--board-origin X Y --board-yaw -90` / `--corner ID X Y` (x2+) to place it in the robot frame. Writes
+`vision/calib/table.json`; check `vision/calib/table_check.png`. Details: the script's `--help`.
+Record raw ZED frames to work offline: `scripts/record_zed.py`, replay with `--camera "replay:data/<session>/..."`.
 
 Colour ranges live in `vision/detect.py`. A learned detector plugs in via
 `vision/learned.py` (`uv sync --extra detector`, needs internet for weights).

@@ -42,6 +42,14 @@ class Detection:
     length: float | None = None  # long side [m]
     width: float | None = None  # short side [m]
     closing_yaw: float | None = None  # rad, direction ACROSS the short side (finger closing direction)
+    # filled by vision/locate.py (RGB-D); the arm-facing type is vision.api.SeenObject
+    height: float | None = None  # object top above the table [m]
+    polygon: np.ndarray | None = field(default=None, repr=False)  # footprint hull, Nx2 robot-frame xy [m]
+    area_m2: float | None = None
+    circularity: float | None = None  # 4*pi*A/P^2 of the footprint hull (1 = circle)
+    chroma: float | None = None  # median Lab colourfulness
+    model_label: str | None = None  # label from the segmentation model before the depth check
+    depth_coverage: float | None = None  # fraction of the mask with valid depth
 
 
 class ColorDetector:
