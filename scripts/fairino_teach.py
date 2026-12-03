@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 from airo_robots.awaitable_action import ACTION_STATUS_ENUM
-from fairino_check import (DEFAULT_IP, connect, print_status, problems_before_moving, read_status, set_manual)
+from fairino_check import (add_target_args, confirm, DEFAULT_IP, connect, print_status, problems_before_moving, read_status, set_manual)
 
 POSES_DIR = Path(__file__).resolve().parents[1] / "poses"
 LIMIT_MARGIN_DEG = 2.0
@@ -71,7 +71,7 @@ def cmd_record(robot, sdk, args) -> None:
         if st["fault"] != (0, 0):
             raise SystemExit(f"Controller fault {st['fault']}: clear it first (fairino_check.py --reset --manual).")
         print("Turning drag mode ON. Hold the arm: it can sag if the payload isn't configured.")
-        if input("Type 'yes' to continue: ").strip().lower() != "yes":
+        if not confirm(args):
             return
         if sdk.Mode(1) != 0 or sdk.DragTeachSwitch(1) != 0:
             raise SystemExit("Could not enable drag mode.")
@@ -112,6 +112,56 @@ def cmd_show(sdk, args) -> list[list[float]] | None:
     return poses if print_poses(poses, soft_limits(sdk)) else None
 
 
+REFERENCE_DIR = Path(__file__).resolve().parents[1] / "sim" / "fairino" / "reference"
+
+
+class TrajLogger:
+    """Samples the controller state stream (joints + motion state) every 8 ms in a background thread."""
+
+    def __init__(self, sdk, period: float = 0.008):
+        import threading
+
+        self.sdk, self.period = sdk, period
+        self.samples: list[list[float]] = []
+        self.events: list[dict] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.t0 = time.perf_counter()
+
+    def _run(self):
+        while not self._stop.is_set():
+            pkg = self.sdk.robot_state_pkg
+            self.samples.append([time.perf_counter() - self.t0, *[float(x) for x in pkg.jt_cur_pos],
+                                 float(pkg.robot_state)])
+            time.sleep(self.period)
+
+    def start(self):
+        self.t0 = time.perf_counter()
+        self._thread.start()
+
+    def event(self, kind: str, index: int, target):
+        self.events.append({"t": time.perf_counter() - self.t0, "kind": kind, "pose": index,
+                            "target_deg": [float(x) for x in target]})
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=1)
+
+    def save(self, args, poses) -> Path:
+        REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+        src = "sim" if args.sim else "real"
+        path = REFERENCE_DIR / f"traj_{src}_{Path(args.name).stem}_{time.strftime('%Y%m%d-%H%M%S')}.json"
+        vel_pct = int(np.clip(np.ceil(100.0 * args.joint_speed / np.pi), 1, 100))  # what airo sends as MoveJ vel
+        path.write_text(json.dumps({
+            "source": src, "pose_file": args.name, "poses_deg": poses, "speed_pct": args.speed,
+            "joint_speed_rad_s": args.joint_speed, "movej_vel_pct": vel_pct, "loops": args.loops,
+            "columns": ["t", "j1", "j2", "j3", "j4", "j5", "j6", "robot_state"],
+            "samples": self.samples, "events": self.events,
+            "recorded": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }))
+        return path
+
+
 def cmd_play(robot, sdk, args) -> None:
     poses = cmd_show(sdk, args)
     st = read_status(sdk)
@@ -137,7 +187,7 @@ def cmd_play(robot, sdk, args) -> None:
           f"{' x' + str(args.loops) if args.loops > 1 else ''}.")
     print(f"First move: biggest joint change {first_jump:.0f} deg from where the arm is now.")
     print("Area clear? E-stop in hand? Ctrl+C stops.")
-    if input("Type 'yes' to continue: ").strip().lower() != "yes":
+    if not confirm(args):
         print("Aborted, nothing was sent.")
         return
 
@@ -145,13 +195,20 @@ def cmd_play(robot, sdk, args) -> None:
         raise SystemExit("SetSpeed failed, nothing moved.")
     if st["mode"] != 0 and (err := sdk.Mode(0)) != 0:
         raise SystemExit(f"Switching to automatic mode was refused (error {err}). Nothing moved.")
+    logger = TrajLogger(sdk) if args.log else None
     try:
         if not st["enabled"] and sdk.RobotEnable(1) != 0:
             raise RuntimeError("RobotEnable(1) failed")
+        if logger:
+            logger.start()
         for loop in range(args.loops):
             for i, q in enumerate(poses, 1):
                 print(f"  -> pose {i}/{len(poses)}" + (f" (loop {loop + 1})" if args.loops > 1 else ""))
+                if logger:
+                    logger.event("move_start", i, q)
                 status = robot.move_to_joint_configuration(np.radians(q), joint_speed=args.joint_speed).wait(timeout=60)
+                if logger:
+                    logger.event("move_done", i, q)
                 if status != ACTION_STATUS_ENUM.SUCCEEDED:
                     raise RuntimeError(f"pose {i} not reached ({status}); fault {read_status(sdk)['fault']}")
         print("Done.")
@@ -162,6 +219,10 @@ def cmd_play(robot, sdk, args) -> None:
         sdk.StopMotion()
         raise
     finally:
+        if logger:
+            logger.stop()
+            path = logger.save(args, poses)
+            print(f"Logged {len(logger.samples)} samples to {path}")
         fault = read_status(sdk)["fault"]
         if fault != (0, 0):
             print(f"Controller fault {fault}: clear it with `uv run python scripts/fairino_check.py --reset --manual`")
@@ -172,13 +233,16 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("action", choices=["record", "show", "play"])
     p.add_argument("name", help="pose set name, stored as poses/<name>.json")
-    p.add_argument("--ip", default=DEFAULT_IP)
+    add_target_args(p)
     p.add_argument("--drag", action="store_true", help="record: switch drag (hand-guiding) mode on while recording")
     p.add_argument("--append", action="store_true", help="record: add to an existing pose file")
     p.add_argument("--speed", type=int, default=10, help="play: global speed override %% (default 10, 1..100)")
     p.add_argument("--joint-speed", type=float, default=0.3,
                    help="play: joint speed rad/s (default 0.3, robot max ~3.14)")
     p.add_argument("--loops", type=int, default=1, help="play: repeat the sequence N times (default 1)")
+    p.add_argument("--log", action="store_true",
+                   help="play: log joints every 8 ms to sim/fairino/reference/traj_<real|sim>_<name>_*.json "
+                        "(compare real vs sim with scripts/fairino_compare.py traj)")
     args = p.parse_args()
     if not 1 <= args.speed <= 100:
         raise SystemExit("--speed must be between 1 and 100 %")
@@ -188,7 +252,7 @@ def main() -> None:
     if effective > 10:
         print(f"WARNING: fast motion (~{effective:.0f}% of max joint speed). Keep the area clear, e-stop in hand.")
 
-    with connect(args.ip) as robot:
+    with connect(args.ip, args.sim, args.viewer) as robot:
         sdk = robot.robot
         time.sleep(0.5)
         if args.action == "record":

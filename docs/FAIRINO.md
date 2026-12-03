@@ -4,7 +4,8 @@
 > FAIRINO), **not** a Franka Research 3. Both are called "FR3". The Franka code in
 > `robot/real_backend.py` (`pylibfranka`) does **not** work with this arm. Everything in this
 > file uses the Fairino Python SDK through [`airo-robots`](https://github.com/airo-ugent/airo-mono)
-> (`airo_robots.manipulators.hardware.fairino.Fairino`). The MuJoCo sim still models a Franka.
+> (`airo_robots.manipulators.hardware.fairino.Fairino`). A simulated Fairino FR3 runs the same
+> scripts with `--sim` (section 8); the older Franka scene in `sim/scene.py` is a different arm.
 
 Verified on 2026-12-03 from a MacBook (Apple Silicon, macOS, Python 3.12), direct Ethernet
 cable to the controller. Controller reports `Robot:V4.0.2` (web app shows V3.9.5), SDK `V2.3.2`.
@@ -185,10 +186,54 @@ J5 ±175, J6 ±175.
 
 ---
 
-## 8. Not done yet
+## 8. Simulator: the same scripts on a simulated Fairino FR3 (`--sim`)
+
+Every `fairino_*.py` script takes `--sim` (and `--viewer` to watch it in MuJoCo). The real airo
+`Fairino` driver then talks to `sim/fairino/fake_sdk.py` instead of the robot, so the code path,
+units, pre-move checks and output are the same as on the real arm. In sim the `yes` prompt is
+auto-confirmed.
+
+```bash
+uv run python scripts/fetch_assets.py                                   # once, with internet: downloads the FR3 model
+uv run python scripts/fairino_check.py --sim --move --viewer
+uv run python scripts/fairino_teach.py play demo --sim --viewer --speed 30 --joint-speed 1.0
+```
+
+| part | what it is | how accurate (and how we know) |
+|---|---|---|
+| Model | FAIRINO's own `fairino3_v6.urdf` + meshes (github FAIR-INNOVATION/frcobot_ros2, pinned commit). Not committed (no license): cached in `~/.cache/getagrip/` | joint limits identical to the controller's; flange 100 mm + tool 210 mm |
+| Kinematics | `sim/fairino/model.py`, calibrated by `sim/fairino/calibration.json` | < 1 mm vs 3 TCP readings from the real controller (test `tests/test_fairino_sim.py`); fit + validate on 300 points with the capture below |
+| MoveJ timing | `sim/fairino/planner.py`: synchronous trapezoid, `vel% × SetSpeed%` | defaults are guesses until fitted from a real `--log` (below) |
+| Controller behaviour | `sim/fairino/fake_sdk.py`: modes, enable, speed, state stream, faults `(1,17)` / 14 / 123 as observed | no Lua, teach points, ServoJ, force sensing, hand guiding, collision detection |
+
+The arm is moved **kinematically** (it follows the planned path exactly, like the controller's
+tracking); objects added to the scene still collide with it.
+
+### Calibrating the sim against the real arm (do this whenever you have the arm)
+
+```bash
+# 1. kinematics: read-only, nothing moves (~10 s). The controller computes FK for ~300 joint sets.
+uv run python scripts/fairino_capture.py
+uv run python scripts/fairino_compare.py fk sim/fairino/reference/real_<ts>.json          # how good is it?
+uv run python scripts/fairino_compare.py fk sim/fairino/reference/real_<ts>.json --fit    # fit + save calibration
+
+# 2. timing: the arm MOVES (same safety as `play`). Log at 3 speeds so the speed scaling is identifiable.
+for s in 10 30 60; do uv run python scripts/fairino_teach.py play demo --log --speed $s --joint-speed 1.0; done
+uv run python scripts/fairino_compare.py traj sim/fairino/reference/traj_real_demo_*.json          # compare
+uv run python scripts/fairino_compare.py traj sim/fairino/reference/traj_real_demo_*.json --fit    # fit + save
+
+# 3. side by side: the same poses in sim, logged the same way
+uv run python scripts/fairino_teach.py play demo --sim --log --speed 30 --joint-speed 1.0
+```
+`fk` reports position error (mm) and orientation error (deg) over all samples; `traj` reports per move
+the real vs sim duration and the joint-path RMS. Commit the `reference/*.json` captures and
+`calibration.json` so the whole team gets the calibrated sim.
+
+## 9. Not done yet
 
 * `--backend fairino` in `robot/factory.py`, so `pick_place.py` and the other demos can use this arm
   (wrap `airo_robots...Fairino` behind the existing `Robot` API, keep `--dry-run` and the `yes` prompt).
 * Halberd gripper over BLE: `uv` already installs `airo-robots[halberd]`; see airo-mono's
   `airo-robots/airo_robots/grippers/hardware/halberd_ble.md`.
-* The MuJoCo sim models a Franka FR3, not the Fairino FR3.
+* The Fairino sim (`sim/fairino/`) is separate from the Franka scene in `sim/scene.py`: no Halberd gripper or
+  test objects on it yet, and `tasks/` / `pick_place.py` don't use it yet.
