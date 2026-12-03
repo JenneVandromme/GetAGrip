@@ -484,11 +484,15 @@ def open_fingers(gripper, percent: float = 0.0) -> None:
 
 
 def release_left_then_right(gripper) -> None:
-    """Release: left finger fully open first, then the right finger (each waits until it is there)."""
+    """Release: left finger fully open first, then the right finger (each waits until it is there).
+
+    Left/right as the user sees the gripper, which is mirrored vs the firmware axes: the finger the
+    user calls "left" is ``HalberdFingers`` right (axis 1), so that one opens first (tested 2026-12-03).
+    """
     if gripper is not None:
         gripper.set_speed(100)
-        gripper.open_left()
         gripper.open_right()
+        gripper.open_left()
 
 
 def descend_to_table(robot, plan: ScrapeGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
