@@ -24,6 +24,19 @@ tests/        pytest (incl. a fake pylibfranka that checks motion continuity)
 docs/         WORKFLOW.md (network, robot laptop, backups), PRINTING.md (Cura), HALBERD.md (gripper wrist)
 ```
 
+## Control UI (start here)
+
+```bash
+python3 launch.py        # Windows: py launch.py   (any Python 3.8+; sets up uv + .venv by itself)
+```
+Opens **G.R.I.P.** in the browser: pick a protocol (handshake, gestures, pointing, arm recovery, teach,
+gripper, tests), choose **SIMULATION** or **LIVE ROBOT**, press **ENGAGE** (Ctrl+Enter); **STOP** = Esc.
+The 3D hologram is the MuJoCo twin, live from the sim or the real arm. Type answers (e.g. `yes`) in the
+terminal panel. Every run gets its own tab (one arm program at a time); **+ SHELL** opens a real terminal
+in the repo (venv active): run `claude`, `git`, `python scripts/...` there.
+Editing code while it runs: scripts and `ui/programs.py` need nothing, UI files reload the page by themselves,
+server code: click **⟳ SERVER** (turns amber when needed): it restarts in place and keeps your shells/programs. `--skip-sync` for a faster start, `--no-browser`, `--port`. Details: `docs/adr/*-infra-control-ui.md`.
+
 ## Install (< 2 min, once, WITH internet)
 
 | | macOS (Apple Silicon) | Windows 10/11 (PowerShell) | Ubuntu |
@@ -155,6 +168,31 @@ Record raw ZED frames to work offline: `scripts/record_zed.py`, replay with `--c
 
 Colour ranges live in `vision/detect.py`. A learned detector plugs in via
 `vision/learned.py` (`uv sync --extra detector`, needs internet for weights).
+
+## Hand gestures (talk to the robot)
+
+`make gestures` (= `uv run python scripts/gesture_live.py`, laptop webcam; `make gestures CAM=zed-uvc` for the ZED).
+Hold a pose still ~0.8 s (a ring around the hand fills up):
+
+| Step | Gesture -> result |
+|---|---|
+| idle | open palm, fingers up -> robot nods, *listening* (6 s) |
+| listening | thumbs up -> set the table (or clear it when set) / point at an item, then at where it goes / thumbs down -> cancel |
+| confirm | thumbs up -> move it / thumbs down or open palm -> cancel |
+| busy | open palm -> STOP |
+
+Each step ignores all other gestures (no false triggers while eating). Arm is simulated for now; actions are
+printed in the terminal. Keys: `m` mirror, `s` sound, `q` quit. Code: `vision/gestures.py` (poses),
+`tasks/gesture_flow.py` (dialogue). Needs `uv sync --extra hands` + `scripts/fetch_assets.py` (hand model).
+
+## Handshake (start of the demo)
+
+`make handshake-sim` (= `uv run python scripts/handshake.py --sim`): show an open palm, the arm offers its hand,
+**shake by moving your palm up and down in front of the webcam** (in sim that plays the person), hold still =
+let go, the arm returns and the gesture dialogue starts. Real arm: first find a light drag feel with
+`scripts/fairino_drag_feel.py --payload <kg> --cog x y z`, record the pose with
+`scripts/fairino_teach.py record handshake --drag`, then `scripts/handshake.py --payload .. --cog .. --friction ..`.
+Checklist: `docs/adr/*-arm-handshake.md`.
 
 ## Troubleshooting
 

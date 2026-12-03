@@ -1,37 +1,55 @@
-"""Per-object hard-coded grasp strategies for the Fairino FR3 + Halberd two-finger gripper.
+"""Per-object hard-coded grasp & place strategies for the Fairino FR3 + Halberd two-finger gripper.
 
 Flat objects (``bord``/``paper_plate``, ``onderlegger``/``onderleggertje``, ``serviette``/``paper_napkin``)
 use a perpendicular-to-surface scrape grasp integrated with ``tasks/finger_compensation.py``:
-  1. Move the hand perpendicular to the table, hovering 5 cm above ``table_z``, with:
-       - right finger placed ``right_finger_inset_m`` (4 cm) inside the object border,
-       - left finger pointing outward from the center (open span from ``ParallelogramFinger`` ~7.9 cm
-         -> ~3.9 cm outside the border).
-     For round objects (bord, onderlegger) the approach angle is chosen as the border point closest
-     to the current arm position. For the rectangular serviette, both fingers align along the short
-     (width) axis on whichever side is closest to the arm.
-  2. Open both fingers completely (0 %).
-  3. Descend vertically (MoveL) until both fingertips touch ``table_z`` (plus optional ``--hover-mm``).
-  4. Close both fingers mirrored (0 -> 100 %) while streaming ``FingerCompensation`` poses via
-     ``ServoCart`` so the right fingertip stays fixed on the table and the left fingertip scrapes
-     along the table toward it.
-  5. Lift straight up (MoveL) from the post-close TCP pose, keeping the hand perpendicular to the table.
+  Pick:
+    1. Move hand perpendicular to the table, hovering 5 cm above ``table_z``, with:
+         - right finger placed ``right_finger_inset_m`` (4 cm) inside the object border,
+         - left finger pointing outward from the center (open span from ``ParallelogramFinger`` ~8 cm).
+       Round objects approach from the border point closest to the arm; serviette aligns along its
+       short (width) axis on whichever side is closer to the arm.
+    2. Open both fingers completely (0 %).
+    3. Descend vertically (MoveL) until both fingertips touch ``table_z``.
+    4. Close both fingers mirrored (0 -> 100 %) while streaming ``FingerCompensation`` poses via
+       ``ServoCart`` so the right fingertip stays fixed on the table and the left scrapes inward.
+    5. Lift straight up (MoveL) from the post-close TCP pose, keeping the hand perpendicular.
 
-``cup``/``coffee_cup`` uses a side grasp with the hand parallel to the table (``plan_cup_grasp``):
-  hover ``CUP_STANDOFF_M`` in front of the cup -> open fingers -> move straight towards the cup ->
-  ``HalberdFingers.grab_cup`` (50 %) -> lift. ``lid`` is still a placeholder.
+  Place / Drop (flat objects):
+    1. Compute closed TCP XY = ``target_center_xy - (half_extent - inset) * target_closing_dir``
+       (rotating the wrist for ``serviette`` so its long axis matches ``target_yaw``).
+    2. MoveJ above ``place_tcp_xy``, MoveL down to ``closed_table_z + 5 mm``, open fingers, MoveL up.
+
+Cup (``cup``/``coffee_cup``) uses a horizontal-wrist side grasp:
+  Pick:
+    1. Move next to the cup with the wrist strictly HORIZONTAL (TCP +z pointing toward the cup,
+       closing axis horizontal so fingers are side-by-side), ``cup_grasp_height_m`` (7 cm) above ``table_z``.
+    2. Open both fingers completely (0 %).
+    3. Move linearly forward (MoveL) so the fingertips are 5 cm past the cup center (the region
+       5 cm behind the fingertips embraces the cup).
+    4. Squeeze both fingers until their spacing equals ``CUP_DIAMETER_BOTTOM_M`` (4.7 cm).
+    5. Lift straight up (MoveL), keeping the wrist horizontal at all times.
+  Place / Drop (cup):
+    1. Translate linearly (MoveL) while lifted, keeping the wrist HORIZONTAL at all times, to
+       above ``target_center_xy + 5 cm * approach_dir``.
+    2. Lower vertically (MoveL) to ``cup_grasp_height_m`` above ``table_z`` (+ release clearance), open fingers,
+       and retreat horizontally backwards away from the cup (MoveL).
+
+``lid`` is still a placeholder (``NotImplementedError``) on the arm; its finger steps are tested by
+hand with ``scripts/test_grasp_flow.py --flow lid|lid2 --no-arm``.
 
 Step helpers: ``move_to_hover``, ``open_fingers``, ``descend_to_table``, ``compensated_close``,
-``approach_cup``, ``grab_cup``, ``lift``; flows: ``execute_scrape_grasp``, ``execute_cup_grasp``.
+``approach_cup``, ``grab_cup``, ``lift``, ``release_left_then_right``, ``release_lid``, ``release_both_fast``.
 
 Run from the repo root:
-    uv run python -m tasks.hard_code_per_object --object bord --xy 0.30 -0.40 --table-z 0.0 --dry-run
-    uv run python -m tasks.hard_code_per_object --from-json logs/objects.json --hover-mm 20
+    uv run python -m tasks.hard_code_per_object --object bord --xy 0.09 -0.49 --table-z -0.0702 --dry-run
+    uv run python -m tasks.hard_code_per_object --object cup --xy 0.22 -0.36 --table-z -0.0702 --dry-run
     uv run python -m tasks.hard_code_per_object --camera zed --object bord --hover-mm 20
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from dataclasses import dataclass, field
@@ -55,6 +73,12 @@ LID_DIAMETER_M = 7.5 * CM
 SERVIETTE_LENGTH_M = 19.7 * CM
 SERVIETTE_WIDTH_M = 10.3 * CM
 
+LID_CLOSE_PCT = 52.0                # lid: both fingers close to this % (not fully closed)
+LID2_CLOSE_SPEED = 20.0             # lid v2: closing speed [%/s] (slow grab)
+
+# Fairino workspace default (covers touch2 at x=+0.093, y=-0.487 and real Fairino readings)
+DEFAULT_FAIRINO_WORKSPACE: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-1.0, 0.8))
+
 # Accept both Dutch shorthand names and vision.api.LABELS
 LABEL_ALIASES: dict[str, str] = {
     "bord": "paper_plate",
@@ -74,6 +98,7 @@ ROUND_SCRAPE_DIAMETERS_M: dict[str, float] = {
 }
 
 SUPPORTED_SCRAPE_LABELS: tuple[str, ...] = ("paper_plate", "onderleggertje", "paper_napkin")
+SUPPORTED_LABELS: tuple[str, ...] = ("paper_plate", "onderleggertje", "paper_napkin", "coffee_cup")
 
 # Tool-frame unit vector pointing from LEFT finger -> RIGHT finger (matches scripts/fairino_finger_close.py)
 CLOSING_AXES: dict[str, tuple[float, float, float]] = {
@@ -93,9 +118,36 @@ _CLOSING_AXIS_TO_Y_OFFSET: dict[str, float] = {
 
 
 def default_open_span_m(finger: ParallelogramFinger | None = None) -> float:
-    """Full opening distance between left and right fingertips at 0 % [m] (~0.079 m)."""
+    """Full opening distance between left and right fingertips at 0 % [m] (~0.080 m)."""
     f = finger or ParallelogramFinger()
     return 2.0 * float(f.tip(0.0)[0])
+
+
+def finger_pct_for_width(width_m: float, finger: ParallelogramFinger | None = None) -> float:
+    """Both-finger percentage (0 = open, 100 = closed) that gives fingertip spacing ``width_m`` [m].
+
+    Inverts ``opening(pct) = 2 * L * (cos(phi_closed) - cos(phi(pct)))`` from ``ParallelogramFinger``.
+    """
+    f = finger or ParallelogramFinger()
+    if width_m < 0.0:
+        raise ValueError(f"width_m must be >= 0, got {width_m}")
+    cos_phi_closed = float(np.cos(np.radians(f.phi_closed_deg)))
+    cos_phi = float(np.clip(cos_phi_closed - float(width_m) / (2.0 * f.link_length), -1.0, 1.0))
+    phi_deg = float(np.degrees(np.arccos(cos_phi)))
+    pct = 100.0 * (f.phi_open_deg - phi_deg) / (f.phi_open_deg - f.phi_closed_deg)
+    return float(np.clip(pct, 0.0, 100.0))
+
+
+def closed_z_offset_m(finger: ParallelogramFinger | None = None, start_pct: float = 0.0, end_pct: float = 100.0) -> float:
+    """How much higher the TCP must be at ``end_pct`` (closed) than ``start_pct`` (open) for the same tip height.
+
+    Positive (~+0.0158 m): closed fingertips reach further down than open ones, so the closed TCP
+    sits ~15.8 mm higher than ``table_z`` when the fingertips touch the table.
+    """
+    f = finger or ParallelogramFinger()
+    _, down_start = f.tip(start_pct)
+    _, down_end = f.tip(end_pct)
+    return float(down_end - down_start)
 
 
 def canonical_label(label: str) -> str:
@@ -106,20 +158,43 @@ def canonical_label(label: str) -> str:
     return LABEL_ALIASES[key]
 
 
+def object_half_extent_m(label: str) -> float:
+    """Distance from object center to the grasped border [m] (radius for round, width/2 for serviette)."""
+    canon = canonical_label(label)
+    if canon in ROUND_SCRAPE_DIAMETERS_M:
+        return 0.5 * ROUND_SCRAPE_DIAMETERS_M[canon]
+    if canon == "paper_napkin":
+        return 0.5 * SERVIETTE_WIDTH_M
+    if canon == "lid":
+        raise NotImplementedError("Grasp/place for 'lid' is not implemented yet.")
+    if canon == "coffee_cup":
+        return 0.5 * CUP_DIAMETER_BOTTOM_M
+    raise ValueError(f"Unsupported object label: {canon!r}")
+
+
 @dataclass(frozen=True)
 class ScrapeGraspConfig:
-    """Geometry, timing, and motion parameters for the perpendicular-to-surface scrape grasp.
+    """Geometry, timing, and motion parameters for flat scrape grasps and horizontal cup grasps.
 
     Defaults for ``closing_axis``, ``finger_speed``, ``finger_delay``, ``arm_lag``, ``period``,
     and ``linear_speed`` match the hardware-verified values in ``scripts/fairino_finger_close.py``.
     """
 
+    # Flat scrape grasp (bord, onderlegger, serviette)
     right_finger_inset_m: float = 4.0 * CM  # right finger placed this far INSIDE the object border
-    open_finger_span_m: float = field(default_factory=default_open_span_m)  # ~7.9 cm from firmware calib
+    open_finger_span_m: float = field(default_factory=default_open_span_m)  # ~8.0 cm from firmware calib
     hover_height_m: float = 5.0 * CM        # hover height above touch_z before descending
-    lift_height_m: float = 10.0 * CM        # vertical lift distance after closing
+    lift_height_m: float = 10.0 * CM        # vertical lift distance after closing / before placing
+    release_clearance_m: float = 0.5 * CM   # 5 mm above table on release (clears 2.7 mm mid-open finger dip)
     surface_z_offset_m: float = 0.0         # extra z offset above table_z (e.g. 0.020 for 20 mm hover test)
     tcp_to_fingertip_z_m: float = 0.0       # vertical distance from TCP to fingertips (0 if TCP is at tips)
+
+    # Horizontal side grasp (coffee_cup)
+    cup_grasp_height_m: float = 7.0 * CM         # wrist/fingertip height above table_z when grasping cup (7 cm, decided 2026-12-03)
+    cup_overshoot_m: float = 5.0 * CM            # fingertips 5 cm past cup center (grasp 5 cm behind tips)
+    cup_approach_standoff_m: float = 10.0 * CM   # pre-grasp / post-release distance before cup center
+    cup_squeeze_width_m: float = CUP_DIAMETER_BOTTOM_M  # squeeze until finger gap == bottom diameter (4.7 cm)
+
     # Verified 2026-12-03 15:17 on the real arm (see scripts/fairino_finger_close.py --closing-axis)
     closing_axis: str = "-x"
     finger_start_pct: float = 0.0           # 0 % = fully open
@@ -129,8 +204,8 @@ class ScrapeGraspConfig:
     arm_lag: float = 0.085                  # s arm lags behind ServoCart stream (measured 84-88 ms)
     period: float = 0.008                   # s ServoCart streaming period (0.001..0.016)
     finger: ParallelogramFinger = field(default_factory=ParallelogramFinger)
-    joint_speed: float = 0.3                # rad/s for move_to_tcp_pose / move_to_joint_configuration
-    linear_speed: float = 0.02              # m/s for vertical descend / lift (MoveL)
+    joint_speed: float = 0.3                # rad/s for move_to_joint_configuration (MoveJ)
+    linear_speed: float = 0.02              # m/s for linear moves (MoveL)
     move_timeout_s: float = 60.0            # seconds per arm motion
 
 
@@ -142,12 +217,93 @@ class ScrapeGraspPlan:
     center_xy: np.ndarray        # (2,) object center in robot base frame [m]
     table_z: float               # table surface height [m]
     outward_dir: np.ndarray      # (2,) unit vector from center toward border (right -> left finger)
+    closing_dir: np.ndarray      # (2,) unit vector from left -> right finger (= -outward_dir, toward center)
+    center_offset_m: float       # distance from closed pinch point to object center along +closing_dir [m]
     right_finger_xy: np.ndarray  # (2,) target right fingertip XY [m]
     left_finger_xy: np.ndarray   # (2,) target left fingertip XY [m]
     T_hover: np.ndarray          # (4, 4) TCP pose hovering above touch_z
     T_touch: np.ndarray          # (4, 4) TCP pose with fingertips at touch_z
     T_lift: np.ndarray           # (4, 4) TCP pose lifted vertically from post-close pose
     comp: FingerCompensation     # mirrored-close arm compensation trajectory starting at T_touch
+
+
+@dataclass(frozen=True)
+class PlacePlan:
+    """Planned poses to bring a held flat object to a target center (+ optional yaw) and release it."""
+
+    label: str
+    target_center_xy: np.ndarray  # (2,) desired object center on the table [m]
+    table_z: float                # base table surface z [m]
+    closing_dir: np.ndarray       # (2,) world direction left -> right finger (object sticks out this way)
+    center_offset_m: float        # distance from closed pinch point to object center along +closing_dir [m]
+    place_tcp_xy: np.ndarray      # (2,) closed TCP XY that puts the object center at target_center_xy [m]
+    T_above: np.ndarray           # (4, 4) TCP pose hovering above place_tcp_xy (rotated to target orientation)
+    T_release: np.ndarray         # (4, 4) TCP pose just above surface where fingers open to release
+    T_retreat: np.ndarray         # (4, 4) TCP pose straight up after opening
+
+
+@dataclass(frozen=True)
+class CupGraspPlan:
+    """Planned horizontal-wrist side grasp for ``coffee_cup`` (wrist stays horizontal throughout)."""
+
+    label: str
+    center_xy: np.ndarray         # (2,) cup center in robot base frame [m]
+    table_z: float                # table surface height [m]
+    approach_dir: np.ndarray      # (2,) horizontal unit vector pointing into the cup
+    squeeze_pct: float            # finger % giving CUP_DIAMETER_BOTTOM_M spacing
+    T_pregrasp: np.ndarray        # (4, 4) next to the cup, wrist horizontal, cup_grasp_height_m above table
+    T_grasp: np.ndarray           # (4, 4) fingertips 5 cm past cup center, wrist horizontal
+    T_lift: np.ndarray            # (4, 4) lifted straight up, wrist still horizontal
+
+
+@dataclass(frozen=True)
+class CupPlacePlan:
+    """Planned horizontal-wrist transport & drop for ``coffee_cup`` (wrist stays horizontal at all times)."""
+
+    label: str
+    target_center_xy: np.ndarray  # (2,) desired cup center on the table [m]
+    table_z: float                # table surface height [m]
+    approach_dir: np.ndarray      # (2,) horizontal unit vector (matches grasp wrist direction)
+    T_above: np.ndarray           # (4, 4) lifted pose above drop point, wrist horizontal
+    T_release: np.ndarray         # (4, 4) lowered to 10 cm (+ clearance) above table, wrist horizontal
+    T_retreat: np.ndarray         # (4, 4) backed away horizontally from the cup after opening
+
+
+# ---------------------------------------------------------------------------
+# TCP pose builders (vertical top-down & horizontal side-grasp)
+# ---------------------------------------------------------------------------
+def tcp_pose_from_closing_dir(
+    tcp_xy: np.ndarray,
+    closing_dir: np.ndarray,
+    tcp_z: float,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+) -> np.ndarray:
+    """Build a 4x4 top-down TCP pose (hand perpendicular to table) from TCP XY, Z, and ``closing_dir``.
+
+    ``closing_dir`` is the desired world XY direction pointing from LEFT finger -> RIGHT finger,
+    aligned with ``cfg.closing_axis`` in the tool frame.
+    """
+    if cfg.closing_axis not in _CLOSING_AXIS_TO_Y_OFFSET:
+        raise ValueError(f"closing_axis must be one of {tuple(_CLOSING_AXIS_TO_Y_OFFSET)}, got {cfg.closing_axis!r}")
+
+    c_xy = np.asarray(tcp_xy, dtype=float).reshape(2)
+    d = np.asarray(closing_dir, dtype=float).reshape(2)
+    norm = float(np.linalg.norm(d))
+    if norm < 1e-6:
+        raise ValueError("closing_dir must be a non-zero 2D vector")
+    d = d / norm
+
+    yaw_y = float(np.arctan2(d[1], d[0])) + _CLOSING_AXIS_TO_Y_OFFSET[cfg.closing_axis]
+    y_axis = np.array([np.cos(yaw_y), np.sin(yaw_y), 0.0], dtype=float)
+    z_axis = np.array([0.0, 0.0, -1.0], dtype=float)
+    x_axis = np.cross(y_axis, z_axis)  # right-handed: det([x, y, z]) == +1
+
+    T = np.eye(4, dtype=float)
+    T[:3, 0] = x_axis
+    T[:3, 1] = y_axis
+    T[:3, 2] = z_axis
+    T[:3, 3] = [c_xy[0], c_xy[1], float(tcp_z)]
+    return T
 
 
 def tcp_pose_from_fingers(
@@ -164,27 +320,59 @@ def tcp_pose_from_fingers(
         ``left_finger_xy`` toward ``right_finger_xy``.
       - TCP origin sits at the midpoint of the two fingertips, ``cfg.tcp_to_fingertip_z_m`` above ``tip_z``.
     """
-    if cfg.closing_axis not in _CLOSING_AXIS_TO_Y_OFFSET:
-        raise ValueError(f"closing_axis must be one of {tuple(_CLOSING_AXIS_TO_Y_OFFSET)}, got {cfg.closing_axis!r}")
-
     r_xy = np.asarray(right_finger_xy, dtype=float).reshape(2)
     l_xy = np.asarray(left_finger_xy, dtype=float).reshape(2)
     left_to_right = r_xy - l_xy
-    span = float(np.linalg.norm(left_to_right))
-    if span < 1e-6:
+    if float(np.linalg.norm(left_to_right)) < 1e-6:
         raise ValueError("right_finger_xy and left_finger_xy must be distinct points")
-
-    yaw_y = float(np.arctan2(left_to_right[1], left_to_right[0])) + _CLOSING_AXIS_TO_Y_OFFSET[cfg.closing_axis]
-    y_axis = np.array([np.cos(yaw_y), np.sin(yaw_y), 0.0], dtype=float)
-    z_axis = np.array([0.0, 0.0, -1.0], dtype=float)
-    x_axis = np.cross(y_axis, z_axis)  # right-handed: det([x, y, z]) == +1
-
     mid_xy = 0.5 * (r_xy + l_xy)
+    return tcp_pose_from_closing_dir(mid_xy, left_to_right, float(tip_z) + cfg.tcp_to_fingertip_z_m, cfg)
+
+
+def tcp_pose_horizontal(
+    tcp_xy: np.ndarray,
+    approach_dir: np.ndarray,
+    tcp_z: float,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+) -> np.ndarray:
+    """Build a 4x4 horizontal-wrist TCP pose pointing along ``approach_dir`` with fingers side-by-side.
+
+    Matches the ``horizontal`` finger convention in ``scripts/fairino_fingers.py``:
+      - TCP +z points horizontally along ``approach_dir`` (parallel to the table, z == 0).
+      - ``cfg.closing_axis`` (left finger -> right finger) points horizontally along
+        ``cross(z_tcp, [0, 0, 1])``, so both fingers sit at the exact same height ``tcp_z``.
+    """
+    if cfg.closing_axis not in CLOSING_AXES:
+        raise ValueError(f"closing_axis must be one of {tuple(CLOSING_AXES)}, got {cfg.closing_axis!r}")
+
+    c_xy = np.asarray(tcp_xy, dtype=float).reshape(2)
+    a2 = np.asarray(approach_dir, dtype=float).reshape(2)
+    norm = float(np.linalg.norm(a2))
+    if norm < 1e-6:
+        raise ValueError("approach_dir must be a non-zero 2D vector")
+    a2 = a2 / norm
+
+    z_axis = np.array([a2[0], a2[1], 0.0], dtype=float)
+    right_horiz = np.cross(z_axis, np.array([0.0, 0.0, 1.0]))  # [a2[1], -a2[0], 0], horizontal left -> right
+
+    if cfg.closing_axis == "x":
+        x_axis = right_horiz
+        y_axis = np.cross(z_axis, x_axis)
+    elif cfg.closing_axis == "-x":
+        x_axis = -right_horiz
+        y_axis = np.cross(z_axis, x_axis)
+    elif cfg.closing_axis == "y":
+        y_axis = right_horiz
+        x_axis = np.cross(y_axis, z_axis)
+    else:  # "-y"
+        y_axis = -right_horiz
+        x_axis = np.cross(y_axis, z_axis)
+
     T = np.eye(4, dtype=float)
     T[:3, 0] = x_axis
     T[:3, 1] = y_axis
     T[:3, 2] = z_axis
-    T[:3, 3] = [mid_xy[0], mid_xy[1], float(tip_z) + cfg.tcp_to_fingertip_z_m]
+    T[:3, 3] = [c_xy[0], c_xy[1], float(tcp_z)]
     return T
 
 
@@ -196,6 +384,18 @@ def _choose_round_outward_dir(center_xy: np.ndarray, arm_xy: np.ndarray | None) 
         if norm > 1e-6:
             return vec / norm
     return np.array([-1.0, 0.0], dtype=float)
+
+
+def _choose_cup_approach_dir(center_xy: np.ndarray, approach_dir=None) -> np.ndarray:
+    """Horizontal approach unit vector pointing into the cup (defaults to radially outward from robot base)."""
+    if approach_dir is not None:
+        v = np.asarray(approach_dir, dtype=float).reshape(2)
+        if float(np.linalg.norm(v)) > 1e-6:
+            return v / float(np.linalg.norm(v))
+    norm = float(np.linalg.norm(center_xy))
+    if norm > 1e-6:
+        return center_xy / norm
+    return np.array([0.0, -1.0], dtype=float)
 
 
 def _choose_short_axis_outward_dir(
@@ -213,40 +413,110 @@ def _choose_short_axis_outward_dir(
     return short_dir
 
 
+# ---------------------------------------------------------------------------
+# Planning: flat scrape objects & horizontal cup
+# ---------------------------------------------------------------------------
+def plan_cup_grasp(
+    center_xy,
+    table_z: float,
+    approach_dir=None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+) -> CupGraspPlan:
+    """Plan horizontal-wrist side grasp for ``coffee_cup``:
+      - Pre-grasp next to cup (``cup_approach_standoff_m`` before center), ``cup_grasp_height_m`` above table.
+      - Move linearly so fingertips are 5 cm past the cup center (grasping 5 cm behind tips).
+      - Squeeze to ``CUP_DIAMETER_BOTTOM_M`` (4.7 cm) spacing and lift straight up horizontally.
+    """
+    c_xy = np.asarray(center_xy, dtype=float).reshape(2)
+    a_dir = _choose_cup_approach_dir(c_xy, approach_dir)
+    grasp_z = float(table_z) + cfg.surface_z_offset_m + cfg.cup_grasp_height_m
+
+    pregrasp_xy = c_xy - cfg.cup_approach_standoff_m * a_dir
+    grasp_xy = c_xy + cfg.cup_overshoot_m * a_dir
+
+    T_pregrasp = tcp_pose_horizontal(pregrasp_xy, a_dir, grasp_z, cfg)
+    T_grasp = tcp_pose_horizontal(grasp_xy, a_dir, grasp_z, cfg)
+    T_lift = tcp_pose_horizontal(grasp_xy, a_dir, grasp_z + cfg.lift_height_m, cfg)
+    squeeze_pct = finger_pct_for_width(cfg.cup_squeeze_width_m, cfg.finger)
+
+    return CupGraspPlan(
+        label="coffee_cup",
+        center_xy=c_xy,
+        table_z=float(table_z),
+        approach_dir=a_dir,
+        squeeze_pct=squeeze_pct,
+        T_pregrasp=T_pregrasp,
+        T_grasp=T_grasp,
+        T_lift=T_lift,
+    )
+
+
+def plan_place_cup(
+    target_center_xy,
+    table_z: float,
+    approach_dir=None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+) -> CupPlacePlan:
+    """Plan horizontal-wrist transport & drop for a held ``coffee_cup``.
+
+    Because the fingertips are ``cup_overshoot_m`` (5 cm) past the cup center along ``approach_dir``,
+    placing the fingertips at ``target_center_xy + cup_overshoot_m * approach_dir`` sets the cup
+    center right on ``target_center_xy``. Keeps the wrist horizontal during transit, drop, and retreat.
+    """
+    t_xy = np.asarray(target_center_xy, dtype=float).reshape(2)
+    a_dir = _choose_cup_approach_dir(t_xy, approach_dir)
+    release_z = float(table_z) + cfg.surface_z_offset_m + cfg.cup_grasp_height_m + cfg.release_clearance_m
+
+    place_xy = t_xy + cfg.cup_overshoot_m * a_dir
+    retreat_xy = t_xy - cfg.cup_approach_standoff_m * a_dir
+
+    T_above = tcp_pose_horizontal(place_xy, a_dir, release_z + cfg.lift_height_m, cfg)
+    T_release = tcp_pose_horizontal(place_xy, a_dir, release_z, cfg)
+    T_retreat = tcp_pose_horizontal(retreat_xy, a_dir, release_z, cfg)
+
+    return CupPlacePlan(
+        label="coffee_cup",
+        target_center_xy=t_xy,
+        table_z=float(table_z),
+        approach_dir=a_dir,
+        T_above=T_above,
+        T_release=T_release,
+        T_retreat=T_retreat,
+    )
+
+
 def plan_scrape_grasp(
     label: str,
     center_xy,
     table_z: float,
     yaw: float | None = None,
     arm_xy=None,
+    stack_z_m: float = 0.0,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
 ) -> ScrapeGraspPlan:
-    """Plan hover, touch, compensated-close, and lift poses for a detected object in robot base frame."""
+    """Plan hover, touch, compensated-close, and lift poses for a flat object in robot base frame."""
     canon = canonical_label(label)
+    if canon == "coffee_cup":
+        raise ValueError("coffee_cup uses horizontal side grasp: call plan_cup_grasp() or plan_object_grasp()")
     c_xy = np.asarray(center_xy, dtype=float).reshape(2)
     a_xy = None if arm_xy is None else np.asarray(arm_xy, dtype=float).reshape(2)
+    half_extent = object_half_extent_m(canon)
 
     if canon in ROUND_SCRAPE_DIAMETERS_M:
-        half_extent = 0.5 * ROUND_SCRAPE_DIAMETERS_M[canon]
         outward_dir = _choose_round_outward_dir(c_xy, a_xy)
     elif canon == "paper_napkin":
         if yaw is None:
             raise ValueError("serviette / paper_napkin requires `yaw` (orientation of its long side in radians)")
-        half_extent = 0.5 * SERVIETTE_WIDTH_M
         outward_dir = _choose_short_axis_outward_dir(c_xy, float(yaw), a_xy)
-    elif canon in ("lid", "coffee_cup"):
-        raise NotImplementedError(
-            f"Parallel-to-surface grasp for {canon!r} is not implemented yet."
-        )
     else:
         raise ValueError(f"Unsupported object label: {canon!r}")
 
-    # Right finger sits `right_finger_inset_m` inside the border; left finger is `open_finger_span_m`
-    # further outward along `outward_dir` (outside the object border).
-    right_finger_xy = c_xy + (half_extent - cfg.right_finger_inset_m) * outward_dir
+    center_offset_m = half_extent - cfg.right_finger_inset_m
+    closing_dir = -outward_dir  # left -> right finger (direction the object sticks out from closed pinch)
+    right_finger_xy = c_xy + center_offset_m * outward_dir
     left_finger_xy = right_finger_xy + cfg.open_finger_span_m * outward_dir
 
-    touch_z = float(table_z) + cfg.surface_z_offset_m
+    touch_z = float(table_z) + cfg.surface_z_offset_m + float(stack_z_m)
     T_hover = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z + cfg.hover_height_m, cfg)
     T_touch = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z, cfg)
 
@@ -267,6 +537,8 @@ def plan_scrape_grasp(
         center_xy=c_xy,
         table_z=float(table_z),
         outward_dir=outward_dir,
+        closing_dir=closing_dir,
+        center_offset_m=center_offset_m,
         right_finger_xy=right_finger_xy,
         left_finger_xy=left_finger_xy,
         T_hover=T_hover,
@@ -276,124 +548,190 @@ def plan_scrape_grasp(
     )
 
 
-# ---------------------------------------------------------------------------
-# Cup: side grasp, hand parallel to the table
-# ---------------------------------------------------------------------------
-CUP_GRASP_HEIGHT_M = 7.0 * CM       # fingertips this far above table_z (hard-coded, not from vision)
-CUP_STANDOFF_M = 10.0 * CM          # hover this far back from the cup, at grasp height
-LID_CLOSE_PCT = 52.0                # lid: both fingers close to this % (not fully closed)
-LID2_CLOSE_SPEED = 20.0             # lid v2: closing speed [%/s] (slow grab)
-
-
-@dataclass(frozen=True)
-class CupGraspPlan:
-    """Side grasp of a cup: hover in front of it, move straight in, close, lift (base frame, m)."""
-
-    label: str
-    center_xy: np.ndarray        # (2,) cup centre [m]
-    table_z: float               # table surface height [m]
-    approach_dir: np.ndarray     # (2,) unit vector from hover pose toward the cup
-    T_hover: np.ndarray          # (4, 4) TCP pose CUP_STANDOFF_M back from the cup, at grasp height
-    T_grasp: np.ndarray          # (4, 4) TCP pose with the fingertips around the cup
-    T_lift: np.ndarray           # (4, 4) T_grasp lifted by cfg.lift_height_m
-
-
-def side_tcp_pose(center_xy, z: float, approach_dir, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> np.ndarray:
-    """4x4 TCP pose with the hand horizontal: TCP +z along ``approach_dir``, fingers closing sideways.
-
-    ``cfg.closing_axis`` (tool frame) is put horizontal, perpendicular to the approach. The fingertips
-    (``cfg.tcp_to_fingertip_z_m`` beyond the TCP along +z) end up at ``center_xy``, height ``z``.
-    """
-    a = np.asarray(approach_dir, dtype=float).reshape(2)
-    a = a / np.linalg.norm(a)
-    z_axis = np.array([a[0], a[1], 0.0])
-    side = np.array([-a[1], a[0], 0.0])
-    axis = cfg.closing_axis
-    if axis not in CLOSING_AXES:
-        raise ValueError(f"closing_axis must be one of {tuple(CLOSING_AXES)}, got {axis!r}")
-    sign = -1.0 if axis.startswith("-") else 1.0
-    if axis.endswith("x"):
-        x_axis = sign * side
-        y_axis = np.cross(z_axis, x_axis)
-    else:
-        y_axis = sign * side
-        x_axis = np.cross(y_axis, z_axis)
-    T = np.eye(4)
-    T[:3, 0], T[:3, 1], T[:3, 2] = x_axis, y_axis, z_axis
-    c = np.asarray(center_xy, dtype=float).reshape(2)
-    T[:3, 3] = [c[0], c[1], float(z)] - cfg.tcp_to_fingertip_z_m * z_axis
-    return T
-
-
-def plan_cup_grasp(
+def plan_object_grasp(
+    label: str,
     center_xy,
     table_z: float,
+    yaw: float | None = None,
     arm_xy=None,
+    stack_z_m: float = 0.0,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-) -> CupGraspPlan:
-    """Plan a side grasp: approach horizontally from the arm side, fingertips ``CUP_GRASP_HEIGHT_M`` above the table."""
-    c_xy = np.asarray(center_xy, dtype=float).reshape(2)
-    # approach from the side facing the arm (default: from robot -x, like the flat objects)
-    approach = -_choose_round_outward_dir(c_xy, None if arm_xy is None else np.asarray(arm_xy, float))
-    grasp_z = float(table_z) + CUP_GRASP_HEIGHT_M
-    T_grasp = side_tcp_pose(c_xy, grasp_z, approach, cfg)
-    T_hover = side_tcp_pose(c_xy - CUP_STANDOFF_M * approach, grasp_z, approach, cfg)
-    T_lift = T_grasp.copy()
-    T_lift[2, 3] += cfg.lift_height_m
-    return CupGraspPlan("coffee_cup", c_xy, float(table_z), approach, T_hover, T_grasp, T_lift)
+) -> ScrapeGraspPlan | CupGraspPlan:
+    """Dispatch to ``plan_cup_grasp`` for ``coffee_cup`` or ``plan_scrape_grasp`` for flat objects."""
+    canon = canonical_label(label)
+    if canon == "coffee_cup":
+        return plan_cup_grasp(center_xy, table_z, cfg=cfg)
+    return plan_scrape_grasp(canon, center_xy, table_z, yaw=yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg)
 
 
-def plan_grasp(label: str, center_xy, table_z: float, yaw: float | None = None, arm_xy=None,
-               cfg: ScrapeGraspConfig = ScrapeGraspConfig()):
-    """Cup -> ``plan_cup_grasp``; flat objects -> ``plan_scrape_grasp``."""
-    if canonical_label(label) == "coffee_cup":
-        return plan_cup_grasp(center_xy, table_z, arm_xy, cfg)
-    return plan_scrape_grasp(label, center_xy, table_z, yaw=yaw, arm_xy=arm_xy, cfg=cfg)
+def plan_place_object(
+    label: str,
+    target_center_xy,
+    table_z: float,
+    target_yaw: float | None = None,
+    current_closing_dir=None,
+    stack_z_m: float = 0.0,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+) -> PlacePlan | CupPlacePlan:
+    """Plan poses to bring an already-grasped object to ``target_center_xy`` (+ ``target_yaw``) and drop it.
+
+    For ``coffee_cup``, delegates to ``plan_place_cup`` (keeping the wrist horizontal, using
+    ``current_closing_dir`` as the held ``approach_dir`` if provided).
+    For flat objects, places the closed TCP at ``target_center_xy - (half_extent - inset) * closing_dir``.
+    """
+    canon = canonical_label(label)
+    if canon == "coffee_cup":
+        return plan_place_cup(target_center_xy, table_z, approach_dir=current_closing_dir, cfg=cfg)
+
+    t_xy = np.asarray(target_center_xy, dtype=float).reshape(2)
+    half_extent = object_half_extent_m(canon)
+    center_offset_m = half_extent - cfg.right_finger_inset_m
+
+    cur_dir = None
+    if current_closing_dir is not None:
+        v = np.asarray(current_closing_dir, dtype=float).reshape(2)
+        if float(np.linalg.norm(v)) > 1e-6:
+            cur_dir = v / float(np.linalg.norm(v))
+
+    if canon == "paper_napkin":
+        if target_yaw is None:
+            closing_dir = cur_dir if cur_dir is not None else np.array([1.0, 0.0], dtype=float)
+        else:
+            cand = np.array([-np.sin(float(target_yaw)), np.cos(float(target_yaw))], dtype=float)
+            if cur_dir is not None and float(np.dot(cand, cur_dir)) < 0.0:
+                cand = -cand
+            closing_dir = cand
+    else:
+        closing_dir = cur_dir if cur_dir is not None else np.array([1.0, 0.0], dtype=float)
+
+    place_tcp_xy = t_xy - center_offset_m * closing_dir
+
+    dz_closed = closed_z_offset_m(cfg.finger, cfg.finger_start_pct, cfg.finger_end_pct)
+    release_tcp_z = (
+        float(table_z)
+        + cfg.surface_z_offset_m
+        + float(stack_z_m)
+        + cfg.tcp_to_fingertip_z_m
+        + dz_closed
+        + cfg.release_clearance_m
+    )
+
+    T_above = tcp_pose_from_closing_dir(place_tcp_xy, closing_dir, release_tcp_z + cfg.lift_height_m, cfg)
+    T_release = tcp_pose_from_closing_dir(place_tcp_xy, closing_dir, release_tcp_z, cfg)
+    T_retreat = tcp_pose_from_closing_dir(place_tcp_xy, closing_dir, release_tcp_z + cfg.lift_height_m, cfg)
+
+    return PlacePlan(
+        label=canon,
+        target_center_xy=t_xy,
+        table_z=float(table_z),
+        closing_dir=closing_dir,
+        center_offset_m=center_offset_m,
+        place_tcp_xy=place_tcp_xy,
+        T_above=T_above,
+        T_release=T_release,
+        T_retreat=T_retreat,
+    )
 
 
 def plan_from_seen_object(
     obj,
     arm_xy=None,
+    stack_z_m: float = 0.0,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-) -> ScrapeGraspPlan:
-    """Plan a grasp (cup or flat object) directly from a ``vision.api.SeenObject``."""
-    return plan_grasp(obj.label, obj.position[:2], obj.table_z, yaw=obj.yaw, arm_xy=arm_xy, cfg=cfg)
+) -> ScrapeGraspPlan | CupGraspPlan:
+    """Plan a grasp directly from a ``vision.api.SeenObject`` (flat scrape or horizontal cup)."""
+    return plan_object_grasp(
+        label=obj.label,
+        center_xy=obj.position[:2],
+        table_z=obj.table_z,
+        yaw=obj.yaw,
+        arm_xy=arm_xy,
+        stack_z_m=stack_z_m,
+        cfg=cfg,
+    )
 
 
-def check_plan_reachability(robot, plan) -> tuple[np.ndarray | None, list[str]]:
-    """Verify IK + joint soft limits for hover, the full compensated close, and lift (read-only).
+# ---------------------------------------------------------------------------
+# IK / joint-limit reachability checks
+# ---------------------------------------------------------------------------
+def _ik_seed(robot) -> np.ndarray:
+    """Prefer poses/touch2.json (known-good top-down Fairino pose) as IK seed; else current joints."""
+    touch2 = Path(__file__).resolve().parents[1] / "poses" / "touch2.json"
+    if touch2.exists():
+        try:
+            return np.radians(json.loads(touch2.read_text())["joints_deg"][0])
+        except Exception:
+            pass
+    return robot.get_joint_configuration()
 
-    Returns ``(q_hover, problems)``. Mirrors the reachability check in ``scripts/fairino_finger_close.py``.
-    """
+
+def check_plan_reachability(robot, plan: ScrapeGraspPlan | CupGraspPlan) -> tuple[np.ndarray | None, list[str]]:
+    """Verify IK + joint soft limits for every waypoint of a flat scrape or cup grasp (read-only)."""
     scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     from fairino_teach import limit_problems, soft_limits
 
     problems: list[str] = []
-    q_ref = robot.get_joint_configuration()
+    q_now = robot.get_joint_configuration()
+    q_seed = q_now if isinstance(plan, CupGraspPlan) else _ik_seed(robot)
     limits = soft_limits(robot.robot)
     if limits is None:
         problems.append("could not read the joint soft limits")
 
-    q = q_hover = robot.inverse_kinematics(plan.T_hover, q_ref)
     if isinstance(plan, CupGraspPlan):
-        checks = [("hover", plan.T_hover), ("grasp", plan.T_grasp), ("lift", plan.T_lift)]
+        first_T = plan.T_pregrasp
+        checks = [("cup_pregrasp", plan.T_pregrasp), ("cup_grasp", plan.T_grasp), ("cup_lift", plan.T_lift)]
     else:
+        first_T = plan.T_hover
         checks = (
             [("hover", plan.T_hover)]
             + [(f"close t={t:.2f}s", plan.comp.pose_at(t)) for t in np.linspace(0.0, plan.comp.duration, 11)]
             + [("lift", plan.T_lift)]
         )
+
+    q = q_first = robot.inverse_kinematics(first_T, q_seed)
+    if q_first is None:
+        q = q_first = robot.inverse_kinematics(first_T, q_now)
     for name, T in checks:
-        q = robot.inverse_kinematics(T, q if q is not None else q_ref)
+        q = robot.inverse_kinematics(T, q if q is not None else q_seed)
         if q is None:
             problems.append(f"{name}: no IK solution")
         elif limits:
             problems += [f"{name}: {p}" for p in limit_problems(np.degrees(q), limits)]
-    return q_hover, problems
+    return q_first, problems
 
 
+def check_place_reachability(robot, place_plan: PlacePlan | CupPlacePlan) -> tuple[np.ndarray | None, list[str]]:
+    """Verify IK + joint soft limits for place above, release, and retreat (read-only)."""
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from fairino_teach import limit_problems, soft_limits
+
+    problems: list[str] = []
+    q_now = robot.get_joint_configuration()
+    q_seed = q_now if isinstance(place_plan, CupPlacePlan) else _ik_seed(robot)
+    limits = soft_limits(robot.robot)
+    if limits is None:
+        problems.append("could not read the joint soft limits")
+
+    q = q_above = robot.inverse_kinematics(place_plan.T_above, q_now)
+    if q_above is None:
+        q = q_above = robot.inverse_kinematics(place_plan.T_above, q_seed)
+    for name, T in [("place_above", place_plan.T_above), ("place_release", place_plan.T_release),
+                    ("place_retreat", place_plan.T_retreat)]:
+        q = robot.inverse_kinematics(T, q if q is not None else q_seed)
+        if q is None:
+            problems.append(f"{name}: no IK solution")
+        elif limits:
+            problems += [f"{name}: {p}" for p in limit_problems(np.degrees(q), limits)]
+    return q_above, problems
+
+
+# ---------------------------------------------------------------------------
+# Execution: arm + Halberd gripper
+# ---------------------------------------------------------------------------
 def _wait_move(action, step_name: str, timeout_s: float) -> None:
     """Wait for an airo-robots AwaitableAction and raise if it did not succeed."""
     status = action.wait(timeout=timeout_s)
@@ -407,23 +745,40 @@ def _check_sdk(err, what: str) -> None:
         raise RuntimeError(f"{what} returned error code {err}")
 
 
+def _move_to_pose_via_ik(
+    robot,
+    T: np.ndarray,
+    step_name: str,
+    cfg: ScrapeGraspConfig,
+    q_target=None,
+    prefer_current_seed: bool = False,
+) -> None:
+    """MoveJ to TCP pose ``T`` using Fairino-verified ``inverse_kinematics`` + ``move_to_joint_configuration``."""
+    if q_target is None and hasattr(robot, "inverse_kinematics") and hasattr(robot, "move_to_joint_configuration"):
+        primary = robot.get_joint_configuration() if prefer_current_seed else _ik_seed(robot)
+        fallback = _ik_seed(robot) if prefer_current_seed else robot.get_joint_configuration()
+        q_target = robot.inverse_kinematics(T, primary)
+        if q_target is None:
+            q_target = robot.inverse_kinematics(T, fallback)
+        if q_target is None:
+            raise RuntimeError(f"No IK solution for {step_name!r}")
+    if q_target is not None:
+        _wait_move(robot.move_to_joint_configuration(q_target, joint_speed=cfg.joint_speed), step_name, cfg.move_timeout_s)
+    else:
+        _wait_move(robot.move_to_tcp_pose(T, joint_speed=cfg.joint_speed), step_name, cfg.move_timeout_s)
+
+
 def compensated_close(
     robot,
     gripper,
     plan: ScrapeGraspPlan,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
 ) -> list[tuple]:
-    """Close both fingers mirrored while streaming ``plan.comp`` via Fairino ``ServoCart``.
-
-    Uses the exact timing logic from ``scripts/fairino_finger_close.py:stream`` so the right
-    fingertip stays fixed on the table and the left fingertip scrapes inward along the table.
-    Returns the timestamped log rows ``(t, planned_pct, left_pct, right_pct, cmd_xyz_mm, tcp_xyz_mm)``.
-    """
+    """Close both fingers mirrored while streaming ``plan.comp`` via Fairino ``ServoCart``."""
     comp = plan.comp
     sdk = robot.robot
     to_fairino = robot._convert_homogeneous_pose_to_fairino_pose  # [x, y, z, rx, ry, rz] mm / deg
 
-    # Guard: make sure the arm actually reached T_touch before streaming ServoCart
     off_mm = float(np.linalg.norm(np.asarray(robot.get_tcp_pose(), float)[:3, 3] - comp.T_start[:3, 3]) * 1000.0)
     if off_mm > 1.0:
         raise RuntimeError(f"Arm is {off_mm:.1f} mm from T_touch before streaming: aborting close")
@@ -467,22 +822,64 @@ def compensated_close(
 
 
 # ---------------------------------------------------------------------------
-# Step helpers (each does one part of a grasp)
+# Step helpers (each does one part of a grasp / release)
 # ---------------------------------------------------------------------------
 def move_to_hover(robot, plan, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), q_hover: np.ndarray | None = None) -> None:
-    """Joint move to ``plan.T_hover`` (or to ``q_hover`` if the IK solution is already known)."""
-    if q_hover is not None:
-        action = robot.move_to_joint_configuration(q_hover, joint_speed=cfg.joint_speed)
+    """MoveJ (via IK) to the first pose: ``T_hover`` (flat) or ``T_pregrasp`` (cup, wrist horizontal)."""
+    if isinstance(plan, CupGraspPlan):
+        _move_to_pose_via_ik(robot, plan.T_pregrasp, "cup_pregrasp", cfg, q_target=q_hover, prefer_current_seed=True)
     else:
-        action = robot.move_to_tcp_pose(plan.T_hover, joint_speed=cfg.joint_speed)
-    _wait_move(action, "hover", cfg.move_timeout_s)
+        _move_to_pose_via_ik(robot, plan.T_hover, "hover", cfg, q_target=q_hover)
 
 
 def open_fingers(gripper, percent: float = 0.0) -> None:
-    """Open both fingers (0 % = fully open) at full speed and wait until they are there."""
+    """Open both fingers (0 % = fully open) at 100 %/s and wait until they are there."""
     if gripper is not None:
         gripper.set_speed(100)
         gripper.set_both(percent, percent)
+
+
+def descend_to_table(robot, plan: ScrapeGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
+    """Straight down (MoveL) from hover until both fingertips touch the table (``plan.T_touch``)."""
+    _wait_move(
+        robot.move_linear_to_tcp_pose(plan.T_touch, linear_speed=cfg.linear_speed),
+        "touch_surface",
+        cfg.move_timeout_s,
+    )
+    time.sleep(0.3)
+
+
+def approach_cup(robot, plan: CupGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
+    """Horizontal MoveL from the pre-grasp pose until the fingertips are ``cup_overshoot_m`` past the cup centre."""
+    _wait_move(
+        robot.move_linear_to_tcp_pose(plan.T_grasp, linear_speed=cfg.linear_speed),
+        "cup_grasp",
+        cfg.move_timeout_s,
+    )
+
+
+def grab_cup(gripper, pct: float | None = None, speed: float | None = None) -> None:
+    """Close both fingers around the cup: to ``pct`` (e.g. ``plan.squeeze_pct``), or ``HalberdFingers.grab_cup``."""
+    if gripper is None:
+        return
+    if pct is None:
+        gripper.grab_cup()
+        return
+    if speed is not None:
+        gripper.set_speed(speed)
+    gripper.set_both(pct, pct)
+
+
+def lift(robot, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), rotation: np.ndarray | None = None) -> None:
+    """Lift ``cfg.lift_height_m`` straight up (MoveL) from where the TCP is now.
+
+    ``rotation`` (3x3) overrides the hand orientation, e.g. to stay exactly perpendicular to the table.
+    """
+    T = np.asarray(robot.get_tcp_pose(), dtype=float).copy()
+    if rotation is not None:
+        T[:3, :3] = rotation
+    T[2, 3] += cfg.lift_height_m
+    _wait_move(robot.move_linear_to_tcp_pose(T, linear_speed=cfg.linear_speed), "lift", cfg.move_timeout_s)
 
 
 def release_left_then_right(gripper) -> None:
@@ -516,43 +913,6 @@ def release_both_fast(gripper) -> None:
         gripper.set_speed(100)
 
 
-def descend_to_table(robot, plan: ScrapeGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
-    """Straight down (MoveL) from hover until both fingertips touch the table (``plan.T_touch``)."""
-    _wait_move(
-        robot.move_linear_to_tcp_pose(plan.T_touch, linear_speed=cfg.linear_speed),
-        "touch_surface",
-        cfg.move_timeout_s,
-    )
-    time.sleep(0.3)
-
-
-def approach_cup(robot, plan: "CupGraspPlan", cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
-    """Horizontal straight move (MoveL) from the hover pose until the open fingers surround the cup."""
-    _wait_move(
-        robot.move_linear_to_tcp_pose(plan.T_grasp, linear_speed=cfg.linear_speed),
-        "approach_cup",
-        cfg.move_timeout_s,
-    )
-
-
-def grab_cup(gripper) -> None:
-    """Close the fingers around the cup (``HalberdFingers.grab_cup``)."""
-    if gripper is not None:
-        gripper.grab_cup()
-
-
-def lift(robot, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), rotation: np.ndarray | None = None) -> None:
-    """Lift ``cfg.lift_height_m`` straight up (MoveL) from where the TCP is now.
-
-    ``rotation`` (3x3) overrides the hand orientation, e.g. to stay exactly perpendicular to the table.
-    """
-    T = np.asarray(robot.get_tcp_pose(), dtype=float).copy()
-    if rotation is not None:
-        T[:3, :3] = rotation
-    T[2, 3] += cfg.lift_height_m
-    _wait_move(robot.move_linear_to_tcp_pose(T, linear_speed=cfg.linear_speed), "lift", cfg.move_timeout_s)
-
-
 # ---------------------------------------------------------------------------
 # Full flows
 # ---------------------------------------------------------------------------
@@ -582,26 +942,95 @@ def execute_scrape_grasp(
 
 def execute_cup_grasp(
     robot,
-    plan: "CupGraspPlan",
+    plan: CupGraspPlan,
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-    q_hover: np.ndarray | None = None,
-) -> list[tuple]:
-    """Cup: hover -> open fingers -> move towards cup -> grab cup -> lift."""
-    move_to_hover(robot, plan, cfg, q_hover)
-    open_fingers(gripper)
+    q_pregrasp: np.ndarray | None = None,
+) -> None:
+    """Cup (wrist horizontal throughout): hover (pre-grasp) -> open fingers -> move towards cup
+    -> grab cup (squeeze to ``plan.squeeze_pct``) -> lift straight up."""
+    move_to_hover(robot, plan, cfg, q_pregrasp)
+    open_fingers(gripper, cfg.finger_start_pct)
     approach_cup(robot, plan, cfg)
-    grab_cup(gripper)
-    lift(robot, cfg, rotation=plan.T_grasp[:3, :3])
-    return []
+    grab_cup(gripper, plan.squeeze_pct, speed=cfg.finger_speed)
+    _wait_move(robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.linear_speed), "cup_lift", cfg.move_timeout_s)
 
 
-def execute_plan(robot, plan, gripper=None, cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
-                 close_fn: Callable | None = None, q_hover: np.ndarray | None = None) -> list[tuple]:
-    """Run the right flow for ``plan`` (cup or flat object)."""
+def execute_place_cup(
+    robot,
+    place_plan: CupPlacePlan,
+    gripper=None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+) -> None:
+    """Transport held cup with MoveL (wrist horizontal at ALL times!), lower, open, and back away."""
+    # 1. Move linearly while lifted so the wrist NEVER tilts during transit (no spilling/tipping).
+    _wait_move(
+        robot.move_linear_to_tcp_pose(place_plan.T_above, linear_speed=cfg.linear_speed),
+        "cup_place_above",
+        cfg.move_timeout_s,
+    )
+
+    # 2. Lower vertically to table height + cup_grasp_height_m (+ release clearance), wrist horizontal.
+    _wait_move(
+        robot.move_linear_to_tcp_pose(place_plan.T_release, linear_speed=cfg.linear_speed),
+        "cup_place_release",
+        cfg.move_timeout_s,
+    )
+
+    # 3. Open fingers to release the cup.
+    if gripper is not None:
+        gripper.set_speed(100)
+        gripper.set_both(cfg.finger_start_pct, cfg.finger_start_pct)
+
+    # 4. Back away horizontally so the open fingers clear the side of the cup cleanly.
+    _wait_move(
+        robot.move_linear_to_tcp_pose(place_plan.T_retreat, linear_speed=cfg.linear_speed),
+        "cup_place_retreat",
+        cfg.move_timeout_s,
+    )
+
+
+def execute_place_object(
+    robot,
+    place_plan: PlacePlan | CupPlacePlan,
+    gripper=None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    q_above: np.ndarray | None = None,
+) -> None:
+    """Bring the currently held object to ``target_center_xy``, lower it, open to release, and retreat."""
+    if isinstance(place_plan, CupPlacePlan):
+        execute_place_cup(robot, place_plan, gripper=gripper, cfg=cfg)
+        return
+
+    _move_to_pose_via_ik(robot, place_plan.T_above, "place_above", cfg, q_target=q_above)
+    _wait_move(
+        robot.move_linear_to_tcp_pose(place_plan.T_release, linear_speed=cfg.linear_speed),
+        "place_release",
+        cfg.move_timeout_s,
+    )
+    if gripper is not None:
+        gripper.set_speed(100)
+        gripper.set_both(cfg.finger_start_pct, cfg.finger_start_pct)
+    _wait_move(
+        robot.move_linear_to_tcp_pose(place_plan.T_retreat, linear_speed=cfg.linear_speed),
+        "place_retreat",
+        cfg.move_timeout_s,
+    )
+
+
+def execute_grasp(
+    robot,
+    plan: ScrapeGraspPlan | CupGraspPlan,
+    gripper=None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    close_fn: Callable | None = None,
+    q_first: np.ndarray | None = None,
+) -> list[tuple]:
+    """Execute either a flat ``ScrapeGraspPlan`` or a horizontal ``CupGraspPlan``."""
     if isinstance(plan, CupGraspPlan):
-        return execute_cup_grasp(robot, plan, gripper, cfg, q_hover)
-    return execute_scrape_grasp(robot, plan, gripper, cfg, close_fn, q_hover)
+        execute_cup_grasp(robot, plan, gripper=gripper, cfg=cfg, q_pregrasp=q_first)
+        return []
+    return execute_scrape_grasp(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first)
 
 
 def pick_object(
@@ -610,33 +1039,107 @@ def pick_object(
     center_xy=None,
     table_z: float | None = None,
     yaw: float | None = None,
+    stack_z_m: float = 0.0,
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
-):
-    """Read current arm XY, plan the per-object grasp (cup or flat), and execute it."""
+) -> ScrapeGraspPlan | CupGraspPlan:
+    """Read current arm XY, plan the per-object grasp (flat scrape or horizontal cup), and execute it."""
     arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
     if isinstance(obj_or_label, str):
         if center_xy is None or table_z is None:
             raise ValueError("center_xy and table_z are required when passing a label string")
-        plan = plan_grasp(obj_or_label, center_xy, table_z, yaw=yaw, arm_xy=arm_xy, cfg=cfg)
+        plan = plan_object_grasp(
+            obj_or_label, center_xy, table_z, yaw=yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg
+        )
     else:
-        plan = plan_from_seen_object(obj_or_label, arm_xy=arm_xy, cfg=cfg)
+        plan = plan_from_seen_object(obj_or_label, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg)
 
-    execute_plan(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn)
+    execute_grasp(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn)
     return plan
 
 
-def print_plan(plan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
-    """Human-readable summary of a ScrapeGraspPlan (incl. FingerCompensation profile) or CupGraspPlan."""
+def place_object(
+    robot,
+    label: str,
+    target_center_xy,
+    table_z: float,
+    target_yaw: float | None = None,
+    current_closing_dir=None,
+    stack_z_m: float = 0.0,
+    gripper=None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+) -> PlacePlan | CupPlacePlan:
+    """Plan and execute placing an already-held object at ``target_center_xy`` (+ optional ``target_yaw``)."""
+    place_plan = plan_place_object(
+        label,
+        target_center_xy,
+        table_z,
+        target_yaw=target_yaw,
+        current_closing_dir=current_closing_dir,
+        stack_z_m=stack_z_m,
+        cfg=cfg,
+    )
+    execute_place_object(robot, place_plan, gripper=gripper, cfg=cfg)
+    return place_plan
+
+
+def pick_and_place_object(
+    robot,
+    label: str,
+    pick_center_xy,
+    place_center_xy,
+    table_z: float,
+    pick_yaw: float | None = None,
+    place_yaw: float | None = None,
+    pick_stack_z_m: float = 0.0,
+    place_stack_z_m: float = 0.0,
+    gripper=None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    close_fn: Callable | None = None,
+) -> tuple[ScrapeGraspPlan | CupGraspPlan, PlacePlan | CupPlacePlan]:
+    """Pick an object from ``pick_center_xy`` and drop it cleanly at ``place_center_xy``."""
+    grasp_plan = pick_object(
+        robot,
+        label,
+        center_xy=pick_center_xy,
+        table_z=table_z,
+        yaw=pick_yaw,
+        stack_z_m=pick_stack_z_m,
+        gripper=gripper,
+        cfg=cfg,
+        close_fn=close_fn,
+    )
+    held_dir = grasp_plan.approach_dir if isinstance(grasp_plan, CupGraspPlan) else grasp_plan.closing_dir
+    drop_plan = place_object(
+        robot,
+        label,
+        target_center_xy=place_center_xy,
+        table_z=table_z,
+        target_yaw=place_yaw,
+        current_closing_dir=held_dir,
+        stack_z_m=place_stack_z_m,
+        gripper=gripper,
+        cfg=cfg,
+    )
+    return grasp_plan, drop_plan
+
+
+# ---------------------------------------------------------------------------
+# Human-readable plan printers
+# ---------------------------------------------------------------------------
+def print_plan(plan: ScrapeGraspPlan | CupGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
+    """Human-readable summary of a ScrapeGraspPlan or CupGraspPlan."""
     if isinstance(plan, CupGraspPlan):
-        print(f"Object:       {plan.label}")
-        print(f"Center XY:    {np.round(plan.center_xy, 4)} m   (table_z={plan.table_z:.4f} m, grasp {CUP_GRASP_HEIGHT_M * 100:g} cm above)")
-        print(f"Approach dir: {np.round(plan.approach_dir, 4)}   (closing_axis={cfg.closing_axis})")
-        print(f"TCP hover:    {np.round(plan.T_hover[:3, 3] * 1000, 1)} mm")
-        print(f"TCP grasp:    {np.round(plan.T_grasp[:3, 3] * 1000, 1)} mm")
+        print(f"Object:       {plan.label}  (horizontal side grasp)")
+        print(f"Center XY:    {np.round(plan.center_xy, 4)} m   (table_z={plan.table_z:.4f} m)")
+        print(f"Approach dir: {np.round(plan.approach_dir, 4)}   (closing_axis={cfg.closing_axis}, fingers horizontal)")
+        print(f"Squeeze to:   {plan.squeeze_pct:.1f} %   (finger gap = {cfg.cup_squeeze_width_m * 100:.1f} cm)")
+        print(f"TCP pregrasp: {np.round(plan.T_pregrasp[:3, 3] * 1000, 1)} mm")
+        print(f"TCP grasp:    {np.round(plan.T_grasp[:3, 3] * 1000, 1)} mm  (5 cm past cup center)")
         print(f"TCP lift:     {np.round(plan.T_lift[:3, 3] * 1000, 1)} mm")
         return
+
     ts = np.linspace(0.0, plan.comp.duration, 401)
     off_mm = plan.comp.offset_at(ts) * 1000.0
     side = plan.comp.sideways_dir
@@ -654,12 +1157,33 @@ def print_plan(plan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
     print(f"TCP lift:     {np.round(plan.T_lift[:3, 3] * 1000, 1)} mm")
 
 
+def print_place_plan(place_plan: PlacePlan | CupPlacePlan) -> None:
+    """Human-readable summary of a PlacePlan or CupPlacePlan."""
+    if isinstance(place_plan, CupPlacePlan):
+        print(f"Place {place_plan.label} (wrist horizontal at all times):")
+        print(f"  Target center: {np.round(place_plan.target_center_xy, 4)} m")
+        print(f"  Approach dir:  {np.round(place_plan.approach_dir, 4)}")
+        print(f"  TCP above:     {np.round(place_plan.T_above[:3, 3] * 1000, 1)} mm")
+        print(f"  TCP release:   {np.round(place_plan.T_release[:3, 3] * 1000, 1)} mm")
+        print(f"  TCP retreat:   {np.round(place_plan.T_retreat[:3, 3] * 1000, 1)} mm")
+        return
+
+    print(f"Place {place_plan.label}:")
+    print(f"  Target center: {np.round(place_plan.target_center_xy, 4)} m  (offset {place_plan.center_offset_m * 100:.2f} cm)")
+    print(f"  Closing dir:   {np.round(place_plan.closing_dir, 4)}")
+    print(f"  TCP above:     {np.round(place_plan.T_above[:3, 3] * 1000, 1)} mm")
+    print(f"  TCP release:   {np.round(place_plan.T_release[:3, 3] * 1000, 1)} mm")
+
+
+# ---------------------------------------------------------------------------
+# Vision selection & CLI
+# ---------------------------------------------------------------------------
 def _select_object(objs: list, want_label: str | None):
     if want_label:
         want = canonical_label(want_label)
         matches = [o for o in objs if canonical_label(o.label) == want]
     else:
-        matches = [o for o in objs if canonical_label(o.label) in SUPPORTED_SCRAPE_LABELS]
+        matches = [o for o in objs if canonical_label(o.label) in SUPPORTED_LABELS]
     if not matches:
         seen = [f"{o.label} ({o.confidence:.2f})" for o in objs]
         raise RuntimeError(f"No matching graspable object found (filter={want_label!r}, camera saw={seen})")
@@ -673,7 +1197,7 @@ def pick_from_camera(
     label: str | None = None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     close_fn: Callable | None = None,
-) -> ScrapeGraspPlan:
+) -> ScrapeGraspPlan | CupGraspPlan:
     """Grab one live frame from ``vision.api.ObjectLocator``, select the target, and execute the grasp.
 
     Keep the arm parked out of the camera's view before calling this.
@@ -688,15 +1212,19 @@ def _print_detections(objs: list) -> None:
     for i, o in enumerate(objs):
         x, y, z = o.position
         yaw_s = "round" if o.yaw is None else f"yaw={np.degrees(o.yaw):.0f}deg"
-        print(f"  [{i}] {o.label:15s} conf={o.confidence:.2f}  pos=({x:.3f}, {y:.3f}, {z:.3f}) m  {yaw_s}")
+        relab = f"  (relabelled from {o.model_label})" if getattr(o, "relabelled", False) else ""
+        print(f"  [{i}] {o.label:15s} conf={o.confidence:.2f}  pos=({x:.3f}, {y:.3f}, {z:.3f}) m  {yaw_s}{relab}")
 
 
-def _load_target_from_args(args, arm_xy=None, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> ScrapeGraspPlan:
+def _load_target_from_args(args, arm_xy=None, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> ScrapeGraspPlan | CupGraspPlan:
     if args.camera:
         from vision.api import ObjectLocator
 
         seg_kw = {"conf": args.conf} if args.seg == "yoloe" else None
-        with ObjectLocator(args.camera, calib=args.calib, seg=args.seg, seg_kw=seg_kw) as locator:
+        x0, x1, y0, y1 = args.workspace
+        with ObjectLocator(
+            args.camera, calib=args.calib, seg=args.seg, seg_kw=seg_kw, workspace=((x0, x1), (y0, y1))
+        ) as locator:
             objs = locator.get_objects()
         _print_detections(objs)
         obj = _select_object(objs, args.object)
@@ -713,23 +1241,28 @@ def _load_target_from_args(args, arm_xy=None, cfg: ScrapeGraspConfig = ScrapeGra
     if not args.object or args.xy is None:
         raise SystemExit("Provide --camera <spec>, --from-json <path>, or --object <name> --xy <x> <y>")
     yaw = None if args.yaw_deg is None else float(np.radians(args.yaw_deg))
-    return plan_grasp(args.object, args.xy, args.table_z, yaw=yaw, arm_xy=arm_xy, cfg=cfg)
+    return plan_object_grasp(args.object, args.xy, args.table_z, yaw=yaw, arm_xy=arm_xy, cfg=cfg)
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--object", help="object label (bord/paper_plate, onderlegger/onderleggertje, serviette/paper_napkin)")
+    p.add_argument("--object", help="object label (bord/paper_plate, onderlegger/onderleggertje, serviette/paper_napkin, cup/coffee_cup)")
     p.add_argument("--xy", type=float, nargs=2, metavar=("X", "Y"), help="object center XY in robot base frame [m]")
+    p.add_argument("--place-xy", type=float, nargs=2, metavar=("X", "Y"), default=None,
+                   help="optional drop center XY in robot base frame [m]")
+    p.add_argument("--place-yaw-deg", type=float, default=None, help="optional drop long-axis yaw [deg] (serviette)")
     p.add_argument("--table-z", type=float, default=0.0, help="table surface z [m] (default 0.0)")
     p.add_argument("--yaw-deg", type=float, default=None, help="long-axis yaw [deg] (required for serviette)")
     p.add_argument("--from-json", type=Path, default=None, help="load SeenObject from logs/objects.json")
     p.add_argument("--camera", default=None, help="live camera spec (e.g. 'zed' or 'zed:wendyos-hackathon-device-16.local')")
     p.add_argument("--calib", default=None, help="camera calibration file (default: vision/calib/table.json)")
     p.add_argument("--seg", default="yoloe", choices=("yoloe", "background"), help="vision segmenter (default yoloe)")
-    p.add_argument("--conf", type=float, default=0.15, help="YOLOE confidence threshold (default 0.15)")
+    p.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold (default 0.25)")
+    p.add_argument("--workspace", type=float, nargs=4, default=[-0.8, 0.8, -1.0, 0.8], metavar=("X0", "X1", "Y0", "Y1"),
+                   help="table XY bounds in Fairino base frame [m] (default: -0.8 0.8 -1.0 0.8)")
     p.add_argument("--dry-run", action="store_true", help="print the planned poses and exit without connecting")
     p.add_argument("--hover-mm", type=float, default=0.0,
-                   help="extra mm above table_z for touch pose (first test on real arm: 20)")
+                   help="extra mm above table_z for touch/release pose (first test on real arm: 20)")
     p.add_argument("--closing-axis", default="-x", choices=tuple(CLOSING_AXES),
                    help="tool-frame axis from left finger to right finger (default -x, verified 2026-12-03 15:17)")
     p.add_argument("--ip", default="192.168.58.2", help="Fairino controller IP (default 192.168.58.2)")
@@ -760,6 +1293,15 @@ def main() -> None:
     if args.dry_run:
         plan = _load_target_from_args(args, arm_xy=None, cfg=cfg)
         print_plan(plan, cfg)
+        if args.place_xy is not None:
+            place_yaw = None if args.place_yaw_deg is None else float(np.radians(args.place_yaw_deg))
+            held_dir = plan.approach_dir if isinstance(plan, CupGraspPlan) else plan.closing_dir
+            drop = plan_place_object(
+                plan.label, args.place_xy, plan.table_z,
+                target_yaw=place_yaw, current_closing_dir=held_dir, cfg=cfg,
+            )
+            print()
+            print_place_plan(drop)
         return
 
     scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
@@ -779,7 +1321,22 @@ def main() -> None:
         print()
         print_plan(plan, cfg)
 
-        q_hover, issues = check_plan_reachability(robot, plan)
+        drop_plan = None
+        if args.place_xy is not None:
+            place_yaw = None if args.place_yaw_deg is None else float(np.radians(args.place_yaw_deg))
+            held_dir = plan.approach_dir if isinstance(plan, CupGraspPlan) else plan.closing_dir
+            drop_plan = plan_place_object(
+                plan.label, args.place_xy, plan.table_z,
+                target_yaw=place_yaw, current_closing_dir=held_dir, cfg=cfg,
+            )
+            print()
+            print_place_plan(drop_plan)
+
+        q_first, issues = check_plan_reachability(robot, plan)
+        q_place_above = None
+        if drop_plan is not None:
+            q_place_above, place_issues = check_place_reachability(robot, drop_plan)
+            issues += place_issues
         issues += preflight(robot, st)
         if issues:
             print("\nNOT moving, because:")
@@ -787,13 +1344,11 @@ def main() -> None:
                 print("  -", issue)
             return
 
-        if isinstance(plan, CupGraspPlan):
-            print(f"\nAbout to: set speed {args.speed}%, automatic mode, move in front of the cup (hand horizontal),")
-            print("open fingers, move straight towards the cup, grab cup (50 %), and lift straight up.")
-        else:
-            print(f"\nAbout to: set speed {args.speed}%, automatic mode, move above {plan.label}, open fingers,")
-            print(f"descend to table_z{f' (+{args.hover_mm:g} mm hover)' if args.hover_mm else ''}, "
-                  f"compensated mirrored close, and lift straight up.")
+        first_jump = float(np.degrees(np.abs(q_first - robot.get_joint_configuration())).max()) if q_first is not None else 0.0
+        kind = "horizontal cup grasp" if isinstance(plan, CupGraspPlan) else "compensated scrape grasp"
+        print(f"\nAbout to: set speed {args.speed}%, automatic mode, move to {plan.label} "
+              f"(biggest joint change {first_jump:.0f} deg), run {kind}"
+              + (", then bring and drop at --place-xy." if drop_plan else " and lift."))
         print("Area clear? E-stop in hand? Ctrl+C stops.")
         if not confirm(args):
             print("Aborted, nothing was sent.")
@@ -810,8 +1365,7 @@ def main() -> None:
                 print(f"gripper {args.gripper_name}: left {gripper.left:.0f} %, right {gripper.right:.0f} %")
 
             close_fn = None
-            if args.sim:
-                # sim/fairino/fake_sdk.py does not simulate ServoCart: step linearly to the post-close pose.
+            if args.sim and isinstance(plan, ScrapeGraspPlan):
                 def _sim_close(r, g, pl):
                     _wait_move(
                         r.move_linear_to_tcp_pose(pl.comp.pose_at(pl.comp.duration), linear_speed=cfg.linear_speed),
@@ -821,8 +1375,10 @@ def main() -> None:
                 close_fn = _sim_close
 
             with armed(sdk, args.speed, gripper):
-                log = execute_plan(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_hover)
-            print("Scrape grasp done.")
+                log = execute_grasp(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first)
+                if drop_plan is not None:
+                    execute_place_object(robot, drop_plan, gripper=gripper, cfg=cfg, q_above=q_place_above)
+            print("Done.")
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
         finally:

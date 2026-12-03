@@ -63,3 +63,23 @@ Measured object dimensions (cm):
   sim IK check rejects both the flat and cup plans (pre-existing sim issue, unrelated to the split).
 - 2026-12-03 20:44: cup grasp height hard-coded: fingertips `CUP_GRASP_HEIGHT_M` = 7 cm above table_z (no longer from the vision rim height).
 - 2026-12-03 20:58: `scripts/test_grasp_flow.py` (testing only): choose `--flow scrape|cup`, the arm goes to the grasp pose, then typed y = compensated close / grab_cup, lift, y = release (open fingers). Flow order checked with a fake arm; not run on the real arm.
+- 2026-12-03 21:15: re-applied audit fixes (`--workspace -0.8 0.8 -1.0 0.8` for Fairino table,
+  `poses/touch2.json` IK seed, verified `move_to_joint_configuration` via IK); added drop/place
+  planning & execution (`plan_place_object`, `execute_place_object`, `pick_and_place_object`) with
+  `place_tcp_xy = target_center_xy - (half_extent - inset) * closing_dir` and 5 mm release clearance
+  above closed tip height; built high-level demo in `tasks/table_demo.py` (set table -> interactive
+  triple-tap move -> reverse-order cleanup, gesture & cup placeholders); 24 tests passing.
+- 2026-12-03 21:29: implemented horizontal-wrist side grasp & place for `coffee_cup`
+  (`tcp_pose_horizontal`, `finger_pct_for_width`, `plan_cup_grasp`, `execute_cup_grasp`,
+  `plan_place_cup`, `execute_place_cup`): approaches 10 cm above `table_z`, moves linearly 5 cm
+  past cup center, squeezes to `CUP_DIAMETER_BOTTOM_M` (4.7 cm -> 50.0 %), keeps wrist strictly
+  horizontal via `MoveL` throughout lift/transit/drop/retreat; enabled in `tasks/table_demo.py`
+  (`lid` remains `NotImplementedError`); 29 tests passing.
+- 2026-12-03 22:48: merged origin/main into `gripper/grab-cup`. Main's `tasks/hard_code_per_object.py`
+  (place, cup side grasp, IK-seeded MoveJ) and its tests are the base; the branch's own cup planner
+  (`side_tcp_pose`, `plan_grasp`, `execute_plan`, `CUP_GRASP_HEIGHT_M`) is dropped for main's
+  (`tcp_pose_horizontal`, `plan_object_grasp`, `execute_grasp`). Kept from the branch: step helpers
+  (`move_to_hover`, `open_fingers`, `descend_to_table`, `approach_cup`, `grab_cup`, `lift`), release helpers
+  (`release_left_then_right`, `release_lid`, `release_both_fast`), `LID_CLOSE_PCT`, `LID2_CLOSE_SPEED`; the
+  scrape and cup flows now call these helpers. Cup: `cup_grasp_height_m` 10 -> 7 cm (branch decision), order
+  hover -> open -> approach -> squeeze (`squeeze_pct` = 50 %) -> lift (main opened before the pre-grasp move).

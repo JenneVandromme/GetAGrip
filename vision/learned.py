@@ -76,7 +76,7 @@ class YoloeSegmenter:
     """
 
     def __init__(self, weights: str = "yoloe-26s-seg.pt", prompts: dict[str, list[str]] | None = None,
-                 conf: float = 0.15, imgsz: int = 640, device: str | None = None):
+                 conf: float = 0.25, imgsz: int = 640, device: str | None = None):
         try:
             import torch
             from ultralytics import YOLOE

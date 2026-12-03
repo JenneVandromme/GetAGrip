@@ -7,16 +7,27 @@ import pytest
 
 from tasks.hard_code_per_object import (
     BORD_DIAMETER_M,
+    CUP_DIAMETER_BOTTOM_M,
     ONDERLEGGER_DIAMETER_M,
     SERVIETTE_WIDTH_M,
+    CupGraspPlan,
+    CupPlacePlan,
     ScrapeGraspConfig,
     canonical_label,
+    closed_z_offset_m,
     compensated_close,
+    finger_pct_for_width,
+    pick_and_place_object,
     pick_from_camera,
     pick_object,
+    plan_cup_grasp,
     plan_from_seen_object,
+    plan_object_grasp,
+    plan_place_cup,
+    plan_place_object,
     plan_scrape_grasp,
     tcp_pose_from_fingers,
+    tcp_pose_horizontal,
 )
 from vision.api import SeenObject
 
@@ -117,10 +128,105 @@ def test_serviette_requires_yaw():
         plan_scrape_grasp("serviette", [0.3, -0.2], table_z=0.0, yaw=None)
 
 
-@pytest.mark.parametrize("label", ["lid", "cup", "coffee_cup"])
-def test_lid_and_cup_not_implemented_yet(label):
+def test_lid_not_implemented_yet():
     with pytest.raises(NotImplementedError):
-        plan_scrape_grasp(label, [0.3, -0.2], table_z=0.0)
+        plan_object_grasp("lid", [0.3, -0.2], table_z=0.0)
+
+
+def test_finger_pct_for_width_matches_parallelogram_kinematics():
+    cfg = ScrapeGraspConfig()
+    pct = finger_pct_for_width(CUP_DIAMETER_BOTTOM_M, cfg.finger)
+    assert 0.0 < pct < 100.0
+    opening_m = 2.0 * float(cfg.finger.tip(pct)[0])
+    assert np.isclose(opening_m, CUP_DIAMETER_BOTTOM_M, atol=1e-4)
+
+
+@pytest.mark.parametrize("axis,col,sign", [
+    ("y", 1, 1.0),
+    ("-y", 1, -1.0),
+    ("x", 0, 1.0),
+    ("-x", 0, -1.0),
+])
+def test_tcp_pose_horizontal_all_closing_axes(axis, col, sign):
+    approach = np.array([0.0, -1.0])  # pointing along -y (horizontal)
+    T = tcp_pose_horizontal([0.20, -0.40], approach, tcp_z=0.03, cfg=ScrapeGraspConfig(closing_axis=axis))
+    # TCP +z points horizontally along approach_dir
+    assert np.allclose(T[:3, 2], [0.0, -1.0, 0.0])
+    # Closing axis is strictly horizontal (z == 0) and points left -> right == cross(z_tcp, [0,0,1]) == [-1, 0, 0]
+    closing_world = sign * T[:3, col]
+    assert np.allclose(closing_world, [-1.0, 0.0, 0.0])
+    assert np.isclose(closing_world[2], 0.0)
+    # Proper right-handed rotation matrix
+    assert np.isclose(np.linalg.det(T[:3, :3]), 1.0)
+    assert np.allclose(T[:3, :3].T @ T[:3, :3], np.eye(3))
+
+
+def test_plan_cup_grasp_and_place_geometry():
+    cfg = ScrapeGraspConfig()
+    cup_xy = np.array([0.0, -0.50])
+    table_z = -0.07
+    plan = plan_cup_grasp(cup_xy, table_z, cfg=cfg)
+    assert isinstance(plan, CupGraspPlan)
+    # Approaches radially from base along [0, -1]
+    assert np.allclose(plan.approach_dir, [0.0, -1.0])
+    h = cfg.cup_grasp_height_m  # 7 cm
+    # Pre-grasp is 10 cm before cup center, cup_grasp_height_m above table_z
+    assert np.allclose(plan.T_pregrasp[:3, 3], [0.0, -0.40, table_z + h])
+    # Grasp is 5 cm PAST cup center, cup_grasp_height_m above table_z
+    assert np.allclose(plan.T_grasp[:3, 3], [0.0, -0.55, table_z + h])
+    # Lift is 10 cm higher than grasp, wrist stays strictly horizontal (TCP z[2] == 0)
+    assert np.allclose(plan.T_lift[:3, 3], [0.0, -0.55, table_z + h + cfg.lift_height_m])
+    for T in (plan.T_pregrasp, plan.T_grasp, plan.T_lift):
+        assert np.isclose(T[2, 2], 0.0)
+
+    # Place cup at [0.20, -0.40] keeping same horizontal wrist orientation
+    drop = plan_place_cup([0.20, -0.40], table_z, approach_dir=plan.approach_dir, cfg=cfg)
+    assert isinstance(drop, CupPlacePlan)
+    # Fingertips are 5 cm past target cup center along approach_dir ([0, -1]) -> y = -0.45
+    assert np.allclose(drop.T_release[:2, 3], [0.20, -0.45])
+    # Release Z is cup_grasp_height_m + release_clearance above table_z
+    assert np.isclose(drop.T_release[2, 3], table_z + h + cfg.release_clearance_m)
+    # Retreat backs away horizontally (along -approach_dir = +y) to 10 cm before cup center
+    assert np.allclose(drop.T_retreat[:2, 3], [0.20, -0.30])
+    assert np.isclose(drop.T_retreat[2, 3], drop.T_release[2, 3])
+
+
+def test_pick_and_place_cup_keeps_wrist_horizontal_throughout():
+    robot = _FakeRobot(arm_xy=(0.0, 0.0))
+    gripper = _FakeGripper(robot.events)
+    cfg = ScrapeGraspConfig()
+
+    grasp, place = pick_and_place_object(
+        robot, "cup",
+        pick_center_xy=[0.0, -0.50],
+        place_center_xy=[0.20, -0.40],
+        table_z=-0.07,
+        gripper=gripper,
+        cfg=cfg,
+    )
+    assert isinstance(grasp, CupGraspPlan)
+    assert isinstance(place, CupPlacePlan)
+
+    # After pre-grasp, ALL arm moves (forward into cup, lift, transit to drop, lower, retreat) are MoveL
+    # with wrist strictly horizontal (T[2, 2] == 0)!
+    arm_moves = [e for e in robot.events if e[0].startswith("move_")]
+    assert [e[0] for e in arm_moves] == [
+        "move_to_tcp_pose",         # pre-grasp next to cup
+        "move_linear_to_tcp_pose",  # forward 5 cm past cup center
+        "move_linear_to_tcp_pose",  # lift straight up
+        "move_linear_to_tcp_pose",  # horizontal transit to above drop point
+        "move_linear_to_tcp_pose",  # lower to table
+        "move_linear_to_tcp_pose",  # retreat horizontally backwards
+    ]
+    for _, pose, _ in arm_moves:
+        assert np.isclose(pose[2, 2], 0.0)
+
+    # Gripper sequence: open (0%) -> squeeze to bottom diameter (~50%) -> open (0%)
+    grip_cmds = [(e[1], e[2]) for e in robot.events if e[0] == "gripper_set_both"]
+    assert grip_cmds[0] == (0.0, 0.0)
+    assert np.isclose(grip_cmds[1][0], grasp.squeeze_pct)
+    assert np.isclose(grip_cmds[1][1], grasp.squeeze_pct)
+    assert grip_cmds[2] == (0.0, 0.0)
 
 
 def test_plan_from_seen_object():
@@ -251,15 +357,15 @@ def test_compensated_close_refuses_if_not_at_touch():
         compensated_close(robot, None, plan)
 
 
-def test_pick_from_camera_skips_unsupported_and_picks_live_detection():
+def test_pick_from_camera_skips_lid_and_picks_live_detection():
     class _FakeLocator:
         def get_objects(self):
-            T_cup = np.eye(4)
-            T_cup[:3, 3] = [0.30, 0.10, 0.09]
+            T_lid = np.eye(4)
+            T_lid[:3, 3] = [0.30, 0.10, 0.02]
             T_plate = np.eye(4)
             T_plate[:3, 3] = [0.40, -0.10, 0.01]
             return [
-                SeenObject("coffee_cup", 0.95, T_cup, (0.07, 0.07, 0.09), None, 0.0, np.zeros((4, 2)), 0.0),
+                SeenObject("lid", 0.95, T_lid, (0.075, 0.075, 0.02), None, 0.0, np.zeros((4, 2)), 0.0),
                 SeenObject("paper_plate", 0.88, T_plate, (0.181, 0.181, 0.01), None, 0.0, np.zeros((4, 2)), 0.0),
             ]
 
@@ -271,6 +377,67 @@ def test_pick_from_camera_skips_unsupported_and_picks_live_detection():
     assert plan.label == "paper_plate"
     assert np.allclose(plan.center_xy, [0.40, -0.10])
     assert robot.robot.started and robot.robot.ended
+
+
+def test_plan_place_object_round_center_offset_and_z_clearance():
+    cfg = ScrapeGraspConfig()
+    # Picked bord from center [0.40, 0.0] with arm at [0.0, 0.0] -> closing_dir = [+1, 0]
+    grasp = plan_scrape_grasp("bord", [0.40, 0.0], table_z=-0.07, arm_xy=[0.0, 0.0], cfg=cfg)
+    assert np.allclose(grasp.closing_dir, [1.0, 0.0])
+    expected_offset = BORD_DIAMETER_M / 2.0 - cfg.right_finger_inset_m
+    assert np.isclose(grasp.center_offset_m, expected_offset)
+
+    # Drop at target center [0.10, -0.50]: object sticks out +expected_offset along closing_dir (+x),
+    # so closed TCP must go to target_center - expected_offset * [+1, 0]
+    place = plan_place_object("bord", [0.10, -0.50], table_z=-0.07, current_closing_dir=grasp.closing_dir, cfg=cfg)
+    assert np.allclose(place.place_tcp_xy, [0.10 - expected_offset, -0.50])
+    # Object center = place_tcp_xy + center_offset_m * closing_dir == target_center_xy
+    assert np.allclose(place.place_tcp_xy + place.center_offset_m * place.closing_dir, [0.10, -0.50])
+    # Release Z sits above table_z by closed_z_offset + release_clearance_m (5 mm clears 2.7 mm mid-open dip)
+    dz = closed_z_offset_m(cfg.finger)
+    assert np.isclose(place.T_release[2, 3], -0.07 + dz + cfg.release_clearance_m)
+    assert np.isclose(place.T_above[2, 3], place.T_release[2, 3] + cfg.lift_height_m)
+    # Hand stays perpendicular to table
+    assert np.allclose(place.T_release[:3, 2], [0.0, 0.0, -1.0])
+
+
+def test_plan_place_serviette_rotates_wrist_to_target_yaw():
+    cfg = ScrapeGraspConfig()
+    # Pick serviette with long axis along +x (yaw = 0) -> grasped along y
+    grasp = plan_scrape_grasp("serviette", [0.30, -0.20], table_z=0.0, yaw=0.0, arm_xy=[0.30, 0.0], cfg=cfg)
+    # Place serviette rotated 90 deg (long axis along +y, yaw = pi/2) -> closing_dir must align along +/-x
+    place = plan_place_object(
+        "serviette", [0.0, -0.50], table_z=0.0, target_yaw=np.pi / 2, current_closing_dir=grasp.closing_dir, cfg=cfg
+    )
+    # closing_dir is perpendicular to target long axis (y) -> must be [+/-1, 0]
+    assert np.isclose(abs(place.closing_dir[0]), 1.0)
+    assert np.isclose(place.closing_dir[1], 0.0)
+    # TCP closing_axis (-x) in world frame must equal place.closing_dir
+    assert np.allclose(-place.T_release[:2, 0], place.closing_dir)
+    # Reconstructed object center lands on target [0.0, -0.50]
+    assert np.allclose(place.place_tcp_xy + place.center_offset_m * place.closing_dir, [0.0, -0.50])
+
+
+def test_pick_and_place_object_full_sequence():
+    robot = _FakeRobot(arm_xy=(0.0, 0.0))
+    gripper = _FakeGripper(robot.events)
+    cfg = ScrapeGraspConfig(finger_speed=1000.0, arm_lag=0.0, finger_delay=0.0, period=0.008)
+
+    grasp, place = pick_and_place_object(
+        robot, "onderlegger",
+        pick_center_xy=[0.35, -0.30],
+        place_center_xy=[0.05, -0.50],
+        table_z=-0.07,
+        gripper=gripper,
+        cfg=cfg,
+    )
+    assert grasp.label == "onderleggertje"
+    assert place.label == "onderleggertje"
+    # Last gripper command opened the fingers back to 0 % to release
+    gripper_cmds = [e for e in robot.events if e[0] == "gripper_set_both"]
+    assert gripper_cmds[-1] == ("gripper_set_both", 0.0, 0.0, True)
+    # Final arm pose is place.T_retreat
+    assert np.allclose(robot.events[-1][1], place.T_retreat)
 
 
 def test_canonical_label():

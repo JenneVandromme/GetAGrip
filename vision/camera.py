@@ -105,7 +105,7 @@ class ZedCamera(Camera):
     Same surface as RealSenseCamera: ``read()`` (BGR), ``read_depth()`` (metres, NaN = invalid), ``K``.
     """
 
-    def __init__(self, host: str, port: int = 8554, timeout: float = 5.0):
+    def __init__(self, host: str, port: int = 8554, timeout: float = 10.0):
         self.url = f"http://{host}:{port}/frame.npz"
         self.timeout = timeout
         self._last_depth = None
@@ -179,6 +179,53 @@ class LocalZedCamera(Camera):
         self.zed.close()
 
 
+class ZedUvcCamera(Camera):
+    """ZED / ZED 2i as a plain USB (UVC) webcam: no ZED SDK, no CUDA, works on macOS.
+
+    The ZED streams the left and right images side by side in one frame (e.g. 2560x720 for HD720).
+    ``read()`` returns the LEFT image (BGR), ``read_pair()`` both. The images are NOT rectified and there
+    is no depth (that needs the ZED SDK + an NVIDIA GPU: ``LocalZedCamera`` / ``zed:<host>``).
+    ``index=None`` picks the first camera whose frame is at least 3x wider than high (side by side).
+    """
+
+    MODES = {"VGA": (672, 376), "HD720": (1280, 720), "HD1080": (1920, 1080), "2K": (2208, 1242)}
+
+    def __init__(self, index: int | None = None, resolution: str = "HD720", fps: int = 30, warmup_frames: int = 5):
+        w, h = self.MODES[resolution]
+        indices = [index] if index is not None else range(6)
+        self.cap = None
+        for i in indices:
+            cap = cv2.VideoCapture(i)
+            if not cap.isOpened():
+                continue
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 2 * w)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+            cap.set(cv2.CAP_PROP_FPS, fps)
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.shape[1] >= 3 * frame.shape[0]:
+                self.cap, self.index = cap, i
+                break
+            cap.release()
+        if self.cap is None:
+            raise RuntimeError("No ZED found as a USB camera (looked for a side-by-side frame at least 3x wider "
+                               "than high). Is it plugged in, and does the terminal have camera permission?")
+        for _ in range(warmup_frames):
+            self.cap.read()
+
+    def read_pair(self) -> tuple[np.ndarray, np.ndarray]:
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+            raise RuntimeError("ZED (USB) frame grab failed")
+        half = frame.shape[1] // 2
+        return frame[:, :half], frame[:, half:]
+
+    def read(self) -> np.ndarray:
+        return self.read_pair()[0]
+
+    def close(self) -> None:
+        self.cap.release()
+
+
 class SimCamera(Camera):
     def __init__(self, env, camera: str = "overhead", width: int = 1280, height: int = 960):
         self.env, self.camera, self.width, self.height = env, camera, width, height
@@ -242,6 +289,11 @@ class ReplayCamera(Camera):
         return self._last_depth
 
 
+def supports_depth(cam) -> bool:
+    """True when ``cam`` provides aligned depth (metres) and intrinsics ``K``."""
+    return hasattr(cam, "read_depth") and getattr(cam, "K", None) is not None
+
+
 def open_camera(spec: str = "0", env=None, **kw) -> Camera:
     if spec == "sim":
         if env is None:
@@ -251,6 +303,9 @@ def open_camera(spec: str = "0", env=None, **kw) -> Camera:
         return RealSenseCamera(**kw)
     if spec == "zed":
         return LocalZedCamera(**kw)
+    if spec == "zed-uvc" or spec.startswith("zed-uvc:"):  # ZED as a USB webcam (left image, no SDK/CUDA)
+        idx = spec.partition(":")[2]
+        return ZedUvcCamera(int(idx) if idx else None, **kw)
     if spec.startswith("replay:"):
         return ReplayCamera(spec[len("replay:"):], **kw)
     if spec.startswith("zed:"):

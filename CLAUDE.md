@@ -4,6 +4,11 @@ Hackathon toolkit for Dwengo's "Get a Grip" challenge. Start with `README.md` (r
 sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: `docs/WORKFLOW.md`.
 
 ## Commands
+- UI: `python3 launch.py` (stdlib launcher -> uv sync when the lock changed -> `ui/server.py`, stdlib HTTP + SSE,
+  three.js vendored). New runnable scripts: add them to `ui/programs.py`. Robot scripts stream telemetry to the
+  UI via `fairino_check.connect()` (`ui/telemetry.py`, no-op outside the UI).
+- Finger close (Wolf): `scripts/fairino_finger_close.py [--sim] [--run]`, `scripts/test_finger_close.py [--sim]`; math in
+  `tasks/finger_compensation.py`. `--sim` = fake arm (ServoCart, 85 ms lag) + `sim/fairino/fake_gripper.py`.
 - Install: `uv sync --all-extras`. `uv sync` **removes** extras you don't list, so always pass the ones you need.
 - Tests: `uv run pytest` (no hardware needed; `tests/test_halberd.py` uses a fake BLE gripper).
 - Run scripts with `uv run python scripts/<name>.py`, firmware with `uv run pio ...` (PlatformIO is a dev dependency).
@@ -40,6 +45,24 @@ sim notes). Halberd gripper details: `docs/HALBERD.md`. Network / robot laptop: 
   Calibrate/validate it against the real arm with `fairino_capture.py` + `fairino_compare.py` (docs/FAIRINO.md §8).
 - Motion code must keep the checks in `scripts/fairino_check.py` (`problems_before_moving`, `set_manual`)
   and the typed `yes` before moving. Never command motion without the user's go.
+
+## Hand detection (camera, no CUDA)
+- `scripts/hand_live.py` (`make hands`): live MediaPipe Hand Landmarker (21 points/hand, same model as the
+  EatingDetection repo) on the ZED **as a USB webcam** (`open_camera("zed-uvc")`, left image of the
+  side-by-side stream; works on macOS, no ZED SDK, no depth). API: `vision/hands.py` (`HandDetector`, `Hand`,
+  `draw_hands`). Needs `uv sync --extra hands` + model via `scripts/fetch_assets.py`.
+
+- Point with a finger, the arm goes there: `scripts/hand_point.py calibrate|test [--sim]` (fingertip touches on the
+  TABLE; pixel -> robot via a homography, `vision/hand_point.py`, file `vision/calib/hand_point.json`, gitignored).
+  Camera must stay put after calibrating. ADR `docs/adr/2026-12-03-1532-vision-hand-point.md`.
+
+- Gestures: `scripts/gesture_live.py` (`make gestures`, laptop cam by default). Held static poses (open palm = wake/stop,
+  point, thumbs up/down) in `vision/gestures.py` (`classify_pose`, `PoseHold`); dialogue (wake -> robot proposes ->
+  confirm) in `tasks/gesture_flow.py` (`GestureFlow`, returns arm actions; arm not wired yet). Clap/tap/wave were
+  dropped as unreliable. ADR `docs/adr/*-vision-gesture-dialogue.md`.
+- Handshake: `scripts/handshake.py [--sim]` (open palm -> arm offers hand -> drag mode -> shake detected from TCP
+  height, `tasks/handshake.py` -> back to start -> gesture dialogue). In --sim the webcam palm drives the TCP
+  (`FakeFairinoRPC.sim_drag_to`). Drag feel: `scripts/fairino_drag_feel.py` (payload + friction). ADR `*-arm-handshake.md`.
 
 ## Vision -> arm (object positions)
 - One interface: `vision/api.py`. `ObjectLocator("zed:<host>").get_objects()` -> `list[SeenObject]`

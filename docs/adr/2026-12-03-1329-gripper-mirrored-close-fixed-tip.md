@@ -85,3 +85,9 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   Replaces `--joint-speed/--linear-speed` in this script. ServoCart close is unaffected (follows the fingers).
 - 2026-12-03 15:55: at 150 deg the closed fingers show a small gap again; team decided to keep 150/150 for now
   (re-measure later with `halberd_calibrate.py` if needed).
+- 2026-12-03 21:30: runs in the simulator: `--sim` on `fairino_finger_close.py` and `test_finger_close.py` (fake arm
+  with ServoCart + the measured 85 ms lag in `sim/fairino/fake_sdk.py`, fake gripper `sim/fairino/fake_gripper.py`).
+  Sim run reports arm 88 ms behind its commands, 141 setpoints at 8.0 ms. In the UI (Gripper -> Mirrored finger
+  close) the 3D view shows the right tip staying put while the left tip scrapes toward it. NOTE: calibration.json
+  `finger_axis_deg` = -35.7 (14:54) contradicts the verified closing axis TCP -x (15:20): re-run
+  `fairino_fingers.py calibrate` after the remount. The UI draws the fingers along TCP -x.

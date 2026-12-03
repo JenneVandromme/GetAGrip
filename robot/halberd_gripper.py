@@ -131,6 +131,9 @@ class HalberdFingers:
     def _move(self, targets: dict[int, float], wait: bool) -> None:
         client = self._g.client
         seq = client.move_axes(targets)
+        from ui.telemetry import send  # no-op unless started from the UI (launch.py)
+
+        send({"fingers": {("left" if k == 0 else "right"): float(v) for k, v in targets.items()}})
         if not wait:
             return
         deadline = time.monotonic() + self.timeout

@@ -12,7 +12,8 @@ What is simulated (and fitted to the real arm via ``calibration.json``):
   * modes, enable, global speed, the state stream (``robot_state_pkg``), faults we observed on the real
     controller: target outside soft limits -> fault (1, 17); calls refused with 14 while a fault is
     active; Mode(0) refused with 123 in drag mode
-Not simulated: Lua programs, teach points, servo (ServoJ/ServoCart) streaming, force/torque, collision
+  * ServoMoveStart / ServoCart (mode 0) / ServoMoveEnd with the real arm's measured 85 ms lag
+Not simulated: Lua programs, teach points, ServoJ streaming, force/torque, collision
 detection of the real controller. Drag mode: the arm becomes free (gravity compensated, damped); push it
 in the viewer with Ctrl + right-drag.
 """
@@ -61,6 +62,7 @@ class FakeFairinoRPC:
         self.ip = ip
         self.cal = cal or load_calibration()
         self.kin = Kinematics(self.cal)
+        self._init_ik()
         self.model = build_model(self.cal)
         self.data = mujoco.MjData(self.model)
         self.qadr = [self.model.jnt_qposadr[self.model.joint(j).id] for j in JOINTS]
@@ -68,6 +70,9 @@ class FakeFairinoRPC:
         self._speed = 10.0
         self._plan = None  # (plan, t_start_sim, kind) ; kind "j" or "l"
         self._jog = None  # dict(joint, dir, v_target, v, acc, left, stopping) while jogging
+        self._servo_active = False
+        self._servo = None  # deque of (sim time to apply, q model rad): ServoCart commands, applied _servo_lag later
+        self._servo_lag = 0.085  # s: measured on the real FR3 (ADR gripper-mirrored-close, 2026-12-03 14:10)
         self._lock = threading.RLock()
         q0 = np.asarray(start_joints_deg if start_joints_deg is not None
                         else self.cal.get("sim_start_joints_deg", [53.8, -69.0, 87.8, -160.6, -89.3, -44.9]), float)
@@ -98,7 +103,7 @@ class FakeFairinoRPC:
         p.jt_cur_pos = q.tolist()
         p.tl_cur_pos = self.kin.fk_pose(q, "tcp")
         p.flange_cur_pos = self.kin.fk_pose(q, "flange")
-        moving = self._plan is not None or self._jog is not None
+        moving = self._plan is not None or self._jog is not None or self._servo_active or bool(self._servo)
         if p.robot_state != 4:
             p.robot_state = 2 if moving else 1
         p.motion_done = 0 if moving else 1
@@ -157,6 +162,13 @@ class FakeFairinoRPC:
             self._qd_cmd = np.zeros(6)
 
     def _apply_plan(self):
+        if self._servo is not None:  # ServoCart stream: each command takes effect _servo_lag s later (like the FR3)
+            while self._servo and self._servo[0][0] <= self.data.time:
+                self._q_cmd = self._servo.popleft()[1]
+            self._qd_cmd = np.zeros(6)
+            if not self._servo_active and not self._servo:
+                self._servo = None
+            return
         if self._jog is not None:
             self._apply_jog()
             return
@@ -217,10 +229,12 @@ class FakeFairinoRPC:
         return 0, list(self.robot_state_pkg.flange_cur_pos)
 
     def GetForwardKin(self, joint_pos):
-        return 0, self.kin.fk_pose(joint_pos, "tcp")
+        with self._lock:
+            return 0, self.kin.fk_pose(joint_pos, "tcp")
 
     def GetInverseKinRef(self, type, desc_pos, joint_pos_ref):  # noqa: A002 (SDK name)
-        q = self._ik(pose_to_matrix(desc_pos), np.asarray(joint_pos_ref, float))
+        with self._lock:
+            q = self._ik(pose_to_matrix(desc_pos), np.asarray(joint_pos_ref, float))
         return (0, q.tolist()) if q is not None else (ERR_INTERFACE_FAILED, None)
 
     def GetInverseKin(self, type, desc_pos, config=-1):  # noqa: A002
@@ -384,7 +398,7 @@ class FakeFairinoRPC:
                 T = np.eye(4)
                 T[:3, :3] = slerp([p]).as_matrix()[0]
                 T[:3, 3] = T0[:3, 3] + (T1[:3, 3] - T0[:3, 3]) * p
-                q = self._ik(T, cache["q"])
+                q = self._ik_local(T, cache["q"])
                 if q is not None:
                     cache["q"] = q
                 return cache["q"]
@@ -400,11 +414,52 @@ class FakeFairinoRPC:
         return 0
 
     def MoveCart(self, desc_pos, tool, user, vel=20.0, acc=0.0, ovl=100.0, blendT=-1.0, config=-1, **kwargs):
-        q = self._ik(pose_to_matrix(desc_pos), self._q_deg())
+        with self._lock:
+            q = self._ik(pose_to_matrix(desc_pos), self._q_deg())
         if q is None:
             self.robot_state_pkg.main_code, self.robot_state_pkg.sub_code = (1, 1)
             return 0
         return self.MoveJ(q.tolist(), tool, user, desc_pos=desc_pos, vel=vel, ovl=ovl)
+
+    def ServoMoveStart(self):
+        err = self._can_move()
+        if err:
+            return err
+        import collections
+
+        with self._lock:
+            self._plan = None
+            self._jog = None
+            self._servo_active = True
+            self._servo = collections.deque()
+            self._servo_q = self._q_deg()
+        return 0
+
+    def ServoCart(self, mode, desc_pos, exaxis_pos=None, pos_gain=None, acc=0.0, vel=0.0, cmdT=0.008,
+                  filterT=0.0, gain=0.0, **kwargs):
+        if int(mode) != 0:
+            raise NotImplementedError(f"sim: ServoCart mode={mode} is not simulated (only mode=0 absolute base)")
+        err = self._can_move()
+        if err:
+            return err
+        if not self._servo_active:
+            return ERR_INTERFACE_FAILED
+        with self._lock:
+            T = pose_to_matrix(desc_pos)
+            q = self._ik_local(T, self._servo_q, iters=50)  # small steps: start from the last command
+            if q is None:
+                q = self._ik(T, self._servo_q)
+            if q is None or not self._in_limits(q):
+                self.robot_state_pkg.main_code, self.robot_state_pkg.sub_code = (1, 2)
+                return 0
+            self._servo_q = q
+            self._servo.append((self.data.time + self._servo_lag, ctrl_to_model(q, self.cal)))
+        return 0
+
+    def ServoMoveEnd(self):
+        with self._lock:
+            self._servo_active = False  # queued commands still play out (the arm is ~85 ms behind)
+        return 0
 
     def SetToolCoord(self, *args, **kwargs):
         return 0
@@ -415,6 +470,29 @@ class FakeFairinoRPC:
     def SetLoadCoord(self, *args, **kwargs):
         return 0
 
+    def FrictionCompensationOnOff(self, state):
+        return 0
+
+    def SetFrictionValue_level(self, coeff):
+        return 0
+
+    # ------------------------------------------------------------------ sim-only (not SDK)
+    def sim_drag_to(self, T_target) -> bool:
+        """Drag mode only: put the TCP at T_target as if a hand moved it there (IK). For scripts that
+        emulate a person hand-guiding the arm (e.g. handshake.py --sim with the webcam)."""
+        with self._lock:
+            if self.robot_state_pkg.robot_state != 4:
+                return False
+            q = self._ik(np.asarray(T_target, float), self._q_deg())
+            if q is None or not self._in_limits(q):
+                return False
+            self.data.qpos[self.qadr] = ctrl_to_model(q, self.cal)
+            self.data.qvel[self.dadr] = 0.0
+            self._q_cmd = self.data.qpos[self.qadr].copy()
+            mujoco.mj_kinematics(self.model, self.data)
+            self._update_pkg()
+            return True
+
     def __getattr__(self, name):  # anything else the sim doesn't model
         if name[:1].isupper():
             def unsupported(*args, **kwargs):
@@ -422,27 +500,66 @@ class FakeFairinoRPC:
             return unsupported
         raise AttributeError(name)
 
-    # ------------------------------------------------------------------ IK (damped least squares, on the model)
-    def _ik(self, T_target, q_ref_deg, iters: int = 200) -> np.ndarray | None:
-        m, d = self.kin.model, self.kin.data
-        q = ctrl_to_model(q_ref_deg, self.cal).copy()
-        sid = self.kin.site_tcp
-        jac_p, jac_r = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+    # ------------------------------------------------------------------ IK (mink + soft limits + multi-seed fallback)
+    def _init_ik(self) -> None:
+        import mink
+
+        m = self.kin.model
+        lo_rad = ctrl_to_model([lo for lo, _ in self.cal["soft_limits_deg"]], self.cal)
+        hi_rad = ctrl_to_model([hi for _, hi in self.cal["soft_limits_deg"]], self.cal)
+        for idx, j in enumerate(JOINTS):
+            jid = m.joint(j).id
+            m.jnt_limited[jid] = 1
+            m.jnt_range[jid] = [min(lo_rad[idx], hi_rad[idx]), max(lo_rad[idx], hi_rad[idx])]
+        self._mink = mink
+        self._ik_cfg = mink.Configuration(m)
+        self._ik_task = mink.FrameTask("tcp", "site", position_cost=1.0, orientation_cost=1.0, lm_damping=1e-3)
+        self._ik_posture = mink.PostureTask(m, cost=1e-3)
+        self._ik_limits = [mink.ConfigurationLimit(m)]
+
+    def _ik_local(self, T_target, q_seed_deg, q_posture_deg=None, iters: int = 250) -> np.ndarray | None:
+        mink = self._mink
+        lo_deg = np.array([lo for lo, _ in self.cal["soft_limits_deg"]], float)
+        hi_deg = np.array([hi for _, hi in self.cal["soft_limits_deg"]], float)
+        seed = np.clip(np.asarray(q_seed_deg, float), lo_deg + 0.5, hi_deg - 0.5)
+        post = seed if q_posture_deg is None else np.clip(np.asarray(q_posture_deg, float), lo_deg, hi_deg)
+        self._ik_cfg.update(ctrl_to_model(seed, self.cal))
+        self._ik_task.set_target(mink.SE3.from_matrix(np.asarray(T_target, float)))
+        self._ik_posture.set_target(ctrl_to_model(post, self.cal))
+        tasks = [self._ik_task, self._ik_posture]
+        dt = 0.05
         for _ in range(iters):
-            d.qpos[self.kin.qadr] = q
-            mujoco.mj_kinematics(m, d)
-            mujoco.mj_comPos(m, d)
-            R = d.site_xmat[sid].reshape(3, 3)
-            e_p = T_target[:3, 3] - d.site_xpos[sid]
-            R_err = T_target[:3, :3] @ R.T
-            e_r = 0.5 * np.array([R_err[2, 1] - R_err[1, 2], R_err[0, 2] - R_err[2, 0], R_err[1, 0] - R_err[0, 1]])
-            if np.linalg.norm(e_p) < 1e-5 and np.linalg.norm(e_r) < 1e-4:
-                return model_to_ctrl(q, self.cal)
-            mujoco.mj_jacSite(m, d, jac_p, jac_r, sid)
-            J = np.vstack([jac_p, jac_r])[:, self.kin.qadr]
-            e = np.concatenate([e_p, e_r])
-            q = q + J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(6), e)
+            err = self._ik_task.compute_error(self._ik_cfg)
+            if np.linalg.norm(err[:3]) < 1e-4 and np.linalg.norm(err[3:]) < 1e-3:
+                q_sol = model_to_ctrl(self._ik_cfg.q[self.kin.qadr], self.cal)
+                if self._in_limits(q_sol):
+                    return q_sol
+            vel = mink.solve_ik(self._ik_cfg, tasks, dt, solver="daqp", damping=1e-3, limits=self._ik_limits)
+            self._ik_cfg.integrate_inplace(vel, dt)
         return None
+
+    def _ik(self, T_target, q_ref_deg, iters: int = 250) -> np.ndarray | None:
+        q_ref = np.asarray(q_ref_deg, float)
+        q = self._ik_local(T_target, q_ref, q_ref, iters=iters)
+        if q is not None:
+            return q
+        xyz = np.asarray(T_target, float)[:3, 3]
+        az = float(np.degrees(np.arctan2(xyz[1], xyz[0])))
+        az_opp = float((az + 360.0) % 360.0 - 180.0)
+        seeds = [
+            [az, -90.0, -90.0, -90.0, 90.0, 0.0],
+            [az, -60.0, -90.0, -120.0, 90.0, 0.0],
+            [az_opp, -90.0, 90.0, -90.0, -90.0, 0.0],
+            [az_opp, -120.0, 90.0, -60.0, -90.0, 0.0],
+        ]
+        best_q, best_cost = None, np.inf
+        for s in seeds:
+            cand = self._ik_local(T_target, s, q_ref, iters=iters)
+            if cand is not None:
+                cost = float(np.linalg.norm(cand - q_ref))
+                if cost < best_cost:
+                    best_q, best_cost = cand, cost
+        return best_q
 
 
 def fake_fairino_module(viewer: bool = False, start_joints_deg=None) -> types.ModuleType:

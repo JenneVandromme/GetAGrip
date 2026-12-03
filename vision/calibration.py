@@ -275,3 +275,50 @@ def draw_markers(bgr: np.ndarray) -> np.ndarray:
         cv2.polylines(out, [c.astype(np.int32)], True, (0, 255, 0), 2)
         cv2.putText(out, str(mid), tuple(c[0].astype(int)), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
     return out
+
+
+# --------------------------------------------------------------------------- touch calibration (scripts/calibrate_touch.py)
+def fit_rigid(P, Q) -> tuple[np.ndarray, float]:
+    """Least-squares rigid transform T (4x4, no scale) with Q ~ T @ P for matching (n, 3) points (n >= 3, not on
+    one line), and the RMS error [same unit as the points]."""
+    P, Q = np.asarray(P, float), np.asarray(Q, float)
+    pc, qc = P.mean(0), Q.mean(0)
+    U, _, Vt = np.linalg.svd((P - pc).T @ (Q - qc))
+    R = Vt.T @ np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))]) @ U.T
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, qc - R @ pc
+    return T, float(np.sqrt(np.mean(np.sum((P @ R.T + T[:3, 3] - Q) ** 2, axis=1))))
+
+
+def camera_pose_from_points(xyz, px, K) -> tuple[np.ndarray, float]:
+    """3D points in the robot frame + their pixels -> (T_base_cam 4x4, reprojection RMS [px]). Any point layout
+    (also several boards at different places/heights); rectified image assumed (ZED)."""
+    obj, img, K = np.asarray(xyz, np.float64), np.asarray(px, np.float64), np.asarray(K, np.float64)
+    ok, rvec, tvec = cv2.solvePnP(obj, img, K, None, flags=cv2.SOLVEPNP_SQPNP)
+    if not ok:
+        raise RuntimeError("solvePnP failed")
+    rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, None, rvec, tvec)
+    proj, _ = cv2.projectPoints(obj, rvec, tvec, K, None)
+    rms = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - img) ** 2, axis=1))))
+    T_cam_base = np.eye(4)
+    T_cam_base[:3, :3], T_cam_base[:3, 3] = cv2.Rodrigues(rvec)[0], tvec.ravel()
+    return np.linalg.inv(T_cam_base), rms
+
+
+def table_calibration_from_pose(T_base_cam, K, image_size, table_z: float = 0.0, rms_mm: float = 0.0,
+                                n_points: int = 0) -> TableCalibration:
+    """TableCalibration (what vision.api / locate_objects load) from a camera pose: the pixel -> table homography
+    is the exact ray / plane (z = table_z) intersection, fitted on a pixel grid."""
+    w, h = image_size
+    K, T = np.asarray(K, float), np.asarray(T_base_cam, float)
+    u, v = np.meshgrid(np.linspace(0.1 * w, 0.9 * w, 9), np.linspace(0.1 * h, 0.9 * h, 7))
+    px = np.stack([u.ravel(), v.ravel()], 1)
+    rays = np.c_[(px - K[:2, 2]) / [K[0, 0], K[1, 1]], np.ones(len(px))] @ T[:3, :3].T
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = (table_z - T[2, 3]) / rays[:, 2]
+    ok = s > 0  # ray hits the plane in front of the camera
+    if ok.sum() < 4:
+        raise RuntimeError("Camera does not look at the table plane: check table_z and the calibration.")
+    H, _ = cv2.findHomography(px[ok], (rays[ok] * s[ok, None] + T[:3, 3])[:, :2], 0)
+    return TableCalibration(H=H.tolist(), image_size=(int(w), int(h)), rms_error_mm=round(rms_mm, 2),
+                            n_points=n_points, table_z=table_z, T_base_cam=T.tolist())

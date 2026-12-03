@@ -66,9 +66,13 @@ def connect(ip: str, sim: bool = False, viewer: bool = False):
         robot = airo_fairino.Fairino(ip)
     if sim:
         print("[SIM] connected to the simulated Fairino FR3 (no real robot involved)")
+    from ui.telemetry import publish_fairino  # no-op unless started from the UI (launch.py)
+
+    stop_telemetry = publish_fairino(robot.robot, "sim" if sim else "real")
     try:
         yield robot
     finally:
+        stop_telemetry()
         if sim and viewer:
             try:
                 input("[SIM] done. Press Enter to close the viewer ... ")
@@ -122,6 +126,26 @@ def set_manual(sdk) -> bool:
     return False
 
 
+def watch_joints(sdk) -> None:
+    """Live joint angles vs soft limits (Ctrl+C to stop). For dragging a joint back inside its limit."""
+    err, lim = sdk.GetJointSoftLimitDeg()
+    v = [float(x) for x in lim] if err == 0 and lim else [-175, 175] * 6
+    limits = [(v[2 * i], v[2 * i + 1]) for i in range(6)]
+    print("Live joints (Ctrl+C when every joint says ok). OVER = outside its limit, near = within 5 deg:")
+    try:
+        while True:
+            q = list(sdk.robot_state_pkg.jt_cur_pos)
+            parts = []
+            for i, (a, (lo, hi)) in enumerate(zip(q, limits)):
+                tag = "OVER" if not lo <= a <= hi else ("near" if a < lo + 5 or a > hi - 5 else "ok")
+                parts.append(f"J{i + 1} {a:7.1f} {tag:4}")
+            fault = (int(sdk.robot_state_pkg.main_code), int(sdk.robot_state_pkg.sub_code))
+            print("\r" + " | ".join(parts) + f" | fault {fault}   ", end="", flush=True)
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        print()
+
+
 def problems_before_moving(st: dict) -> list[str]:
     p = []
     if st["program_state"] in (2, 3):
@@ -144,6 +168,9 @@ def main() -> None:
     p.add_argument("--reset", action="store_true",
                    help="clear resettable controller faults (ResetAllError). Does not move the robot.")
     p.add_argument("--manual", action="store_true", help="switch the robot back to manual mode. Does not move it.")
+    p.add_argument("--drag", choices=["on", "off"],
+                   help="drag (hand-guiding) mode on/off, also with a joint-limit fault (3,x): Fairino's fix is to "
+                        "drag the joint back inside its limit, then --reset. HOLD THE ARM (payload may be 0 kg).")
     p.add_argument("--speed", type=int, default=10, help="global speed override in %% (default 10, 1..100)")
     p.add_argument("--degrees", type=float, default=10.0, help="joint-6 wiggle size (default 10, max 20)")
     args = p.parse_args()
@@ -159,6 +186,18 @@ def main() -> None:
         print()
         print_status(st)
 
+        if args.drag == "on":
+            print("\nDrag mode ON: hold the arm, move the joint back inside its limits.")
+            if not confirm(args, "Type 'yes' (arm becomes free to move by hand): "):
+                return
+            print("Mode(1):", sdk.Mode(1), " DragTeachSwitch(1):", sdk.DragTeachSwitch(1))
+            watch_joints(sdk)
+            print("Drag mode is still ON. Now: uv run python scripts/fairino_check.py --drag off --reset --manual")
+            return
+        if args.drag == "off":
+            print("DragTeachSwitch(0):", sdk.DragTeachSwitch(0))
+            time.sleep(0.5)
+            st = read_status(sdk)
         if args.reset:
             print("\nClearing faults (ResetAllError)...")
             print("result:", sdk.ResetAllError())

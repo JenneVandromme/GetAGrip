@@ -10,6 +10,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:  # works even without `pip install -e .`
     sys.path.insert(0, str(REPO_ROOT))
 
+if sys.platform == "win32":  # the UI's Stop sends Ctrl+Break on Windows: treat it like Ctrl+C (cleanup runs)
+    import signal
+
+    def _break_as_interrupt(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGBREAK, _break_as_interrupt)
+
 
 def ensure_mjpython() -> None:
     """On macOS the interactive MuJoCo viewer must run under `mjpython`.
