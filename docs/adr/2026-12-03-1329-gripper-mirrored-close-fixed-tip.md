@@ -63,3 +63,7 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
   the two spots or the base frame is tilted. Run at 14:47 used touch2.
 - 2026-12-03 14:58: team: speed x3 for the test. Defaults now `--speed 30` (was 10; scales MoveJ/MoveL) and
   `--finger-speed 150` %/s (was 50: close in 0.67 s, arm peak ~72 mm/s during the close, lag compensation unchanged).
+- 2026-12-03 15:05: "arm too high" on touch2 runs: not a bug. Base z is UP (arm high = +350 mm). touch2 TCP z
+  -56.2 is 4.3 mm ABOVE touch (-60.5); the 14:58 run reached exactly the taught pose (measured -56.2, tilt 0.6 deg,
+  perpendicular snap changes nothing). touch2 was saved before the arm was lowered to the table (Enter saves
+  the current pose). Re-teach; `fairino_teach.py record` now prints the TCP xyz of each saved pose.
