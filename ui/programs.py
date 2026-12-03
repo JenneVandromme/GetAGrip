@@ -7,22 +7,20 @@ input=True : the script asks for typed input (e.g. the 'yes' before motion): use
 
 PROGRAMS = [
     {
-        "id": "table_demo", "title": "Table setting demo", "category": "Demo", "module": "tasks.table_demo",
+        "id": "table_demo", "title": "Full table demo", "category": "Demo", "module": "tasks.table_demo",
         "robot": True, "camera": True, "input": True, "moves": True,
-        "about": "Full table-setting -> interactive finger-point to move -> reverse cleanup demo "
-                 "(onderlegger, plate, serviette, horizontal cup). Uses GestureFlow dialogue: "
-                 "hold OPEN PALM to wake -> THUMBS UP (set/clean up) or POINT item -> POINT drop -> THUMBS UP (THUMBS DOWN cancels).",
+        "about": "Set table -> interactive gesture pointing to move items -> reverse-order cleanup (optional --handshake). "
+                 "GestureFlow dialogue: hold OPEN PALM to wake -> THUMBS UP (set/clean up) or POINT item -> POINT drop -> THUMBS UP.",
         "variants": [
-            {"label": "SIM + webcam finger gestures",
+            {"label": "ZED + terminal", "args": ["--camera", "zed"]},
+            {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
+            {"label": "SIM + webcam gestures",
              "args": ["--fake-detections", "--gesture-camera", "0",
                       "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
             {"label": "SIM (terminal input)",
              "args": ["--fake-detections", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
-            {"label": "ZED + 3D finger gestures (20 mm hover)",
-             "args": ["--camera", "zed", "--gesture-camera", "zed", "--hover-mm", "20"]},
-            {"label": "ZED objects only (20 mm hover)", "args": ["--camera", "zed", "--hover-mm", "20"]},
         ],
-        "placeholder": "--hover-mm 20 --speed 50 --gesture-camera 0",
+        "placeholder": "--handshake --hover-mm 20",
     },
     {
         "id": "handshake", "title": "Handshake", "category": "Demo", "script": "scripts/handshake.py",
@@ -36,14 +34,14 @@ PROGRAMS = [
         "id": "gestures", "title": "Gesture dialogue", "category": "Demo", "script": "scripts/gesture_live.py",
         "robot": False, "camera": True,
         "about": "Open palm = wake/stop, point = select, thumbs up/down = yes/no. Arm actions are simulated.",
-        "variants": [{"label": "Laptop cam", "args": []}, {"label": "ZED (USB)", "args": ["--camera", "zed-uvc"]}],
+        "variants": [{"label": "ZED (3D)", "args": []}, {"label": "Laptop cam", "args": ["--camera", "0"]}],
     },
     {
         "id": "hand_point", "title": "Point -> arm goes there", "category": "Demo", "script": "scripts/hand_point.py",
         "robot": True, "camera": True, "input": True, "moves": True,
-        "about": "Fingertip on the TABLE -> the arm hovers above it (homography calibration). Camera must stay put.",
+        "about": "Fingertip in ZED 3D / table plane -> the arm hovers above it. Camera must stay put.",
         "variants": [{"label": "Test", "args": ["test"]}, {"label": "Calibrate", "args": ["calibrate"]}],
-        "placeholder": "--camera zed-uvc --hover 0.05",
+        "placeholder": "--camera zed --hover 0.05",
     },
     {
         "id": "check", "title": "Arm status & recovery", "category": "Arm", "script": "scripts/fairino_check.py",

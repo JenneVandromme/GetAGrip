@@ -396,3 +396,55 @@ def test_vision_gesture_source_3d_table_calib():
     ev = src.wait_for_gesture()
     assert ev.kind == "point"
     assert np.allclose(ev.xy, [0.1 + 0.1 * 0.90, -0.5], atol=1e-4)
+
+
+def test_find_closest_object_uses_footprints_and_max_dist():
+    poses = {
+        "paper_napkin": ObjectPose(0.0, -0.50, yaw=0.0),
+        "coffee_cup": ObjectPose(0.14, -0.50),
+    }
+    footprints = {
+        "paper_napkin": np.array([[-0.10, -0.55], [0.10, -0.55], [0.10, -0.45], [-0.10, -0.45]]),
+        "coffee_cup": np.array([[0.11, -0.53], [0.17, -0.53], [0.17, -0.47], [0.11, -0.47]]),
+    }
+    # Point at (0.09, -0.50): inside napkin footprint even though coffee_cup center (0.14) is closer than napkin center (0.0)!
+    assert find_closest_object((0.09, -0.50), poses, footprints=footprints, max_dist_m=0.20) == "paper_napkin"
+    # Far outside max_dist_m -> None
+    assert find_closest_object((0.60, -0.50), poses, footprints=footprints, max_dist_m=0.20) is None
+
+
+def test_interactive_survives_unreachable_drop_and_grab(monkeypatch):
+    import tasks.table_demo as demo_mod
+    from tasks.table_demo import handle_interactive_gestures
+
+    poses = {"paper_plate": ObjectPose(0.05, -0.50)}
+    cfg = ScrapeGraspConfig(finger_speed=1000.0, arm_lag=0.0, finger_delay=0.0, period=0.008)
+    orig_drop = demo_mod.drop_held_object
+    calls = {"drop": 0}
+
+    def flaky_drop(robot, gripper, grasp_plan, to_pose, table_z, **kw):
+        calls["drop"] += 1
+        if calls["drop"] == 1:
+            raise RuntimeError("Plan failed IK/joint-limit check: place_above: no IK solution")
+        return orig_drop(robot, gripper, grasp_plan, to_pose, table_z, **kw)
+
+    monkeypatch.setattr(demo_mod, "drop_held_object", flaky_drop)
+
+    class _Gestures:
+        def __init__(self):
+            self._ev = [
+                GestureEvent(kind="point", xy=(0.50, -0.50)),  # too far (> 0.20 m) -> ignored
+                GestureEvent(kind="point", xy=(0.05, -0.50)),  # valid grab
+                GestureEvent(kind="thumbs_up"),
+            ]
+            self._drops = [(9.0, 9.0), (0.10, -0.45)]  # first drop fails IK, second succeeds
+
+        def wait_for_gesture(self):
+            return self._ev.pop(0)
+
+        def wait_for_drop_xy(self):
+            return self._drops.pop(0)
+
+    handle_interactive_gestures(_FakeRobot(), _FakeGripper(), poses, -0.07, _Gestures(), cfg=cfg)
+    assert calls["drop"] == 2
+    assert poses["paper_plate"] == ObjectPose(0.10, -0.45)
