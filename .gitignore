@@ -26,3 +26,7 @@ Thumbs.db
 !.vscode/extensions.json
 .idea/
 vision/.cache/
+
+# PlatformIO (firmware/halberd)
+firmware/*/.pio/
+firmware/*/.dwengo/

@@ -1,9 +1,10 @@
 # Convenience shortcuts for macOS/Linux. Windows: run the `uv run ...` commands from README.md.
-.PHONY: setup test demo view eval cad sheet vision compare check
+.PHONY: setup test demo view eval cad sheet vision compare check firmware flash halberd
 
-setup:            ## install deps + download MuJoCo models
+setup:            ## install deps + download MuJoCo models + Halberd toolchain (needs internet)
 	uv sync --extra sim-extra
 	uv run python scripts/fetch_assets.py
+	uv run pio run -d firmware/halberd
 
 test:
 	uv run pytest
@@ -31,3 +32,12 @@ compare:
 
 check:            ## robot laptop readiness (IP override: make check IP=172.16.0.2)
 	uv run python scripts/robot_check.py --robot-ip $(or $(IP),172.16.0.2)
+
+firmware:         ## build Halberd firmware -> firmware/halberd/.pio/build/halberd/firmware.uf2
+	uv run pio run -d firmware/halberd
+
+flash:            ## build + upload Halberd firmware over USB
+	uv run pio run -d firmware/halberd -t upload
+
+halberd:          ## BLE check (name override: make halberd NAME=MEGAGRIPPER)
+	uv run python scripts/halberd_check.py $(if $(NAME),--name $(NAME))

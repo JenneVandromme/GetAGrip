@@ -5,6 +5,7 @@ description = "Get a Grip hackathon toolkit: FR3 sim, robot abstraction, paramet
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [
+    "airo-robots[halberd]>=2026.12.0",
     "cadquery>=2.8.0",
     "matplotlib>=3.11.2",
     "mink>=1.4.0",
@@ -33,6 +34,7 @@ detector = [
 
 [dependency-groups]
 dev = [
+    "platformio>=6.2.0",
     "pytest>=9.2.0",
 ]
 
