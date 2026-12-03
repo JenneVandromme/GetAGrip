@@ -47,3 +47,9 @@ Branch: gripper/finger-compensation   Owner: gripper session (Wolf)
 - 2026-12-03 13:58: `poses/touch.json` taught (TCP at [56, -448, -60] mm, tool 1). Read-only plan passes all
   checks; sideways move with --closing-axis y = base [-0.62, +0.78, 0]. No finger_close log yet = no
   compensated close streamed so far.
+- 2026-12-03 14:10: first real runs (14:03 in the air, 14:04 on the table). `--closing-axis y` confirmed
+  (moved base [-24.6, +30.9, +14.2] mm as planned). ServoCart loop 8.0 ms. **Arm lags its streamed poses by
+  84-88 ms** (shifting the command leaves 0.1 mm residual); reported fingers start ~0-10 ms after the BLE
+  command. Fix: `--arm-lag 0.085` (default): finger command sent arm_lag - finger_delay s into the stream, so
+  the arm's actual motion lines up with the fingers. Each run prints measured lags + suggested flags.
+  New flags for table calibration: `--hover` down to -3 mm, `--link-mm/--phi-open/--phi-closed` (geometry).

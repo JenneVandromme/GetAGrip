@@ -177,7 +177,7 @@ def main() -> None:
             print_status(read_status(sdk))
             global TOUCH
             TOUCH = touch_pose(robot, args)
-            _, planned, issues = replan(robot, args, hover=0.0)
+            _, planned, issues = replan(robot, args, hover=args.hover)
             if issues:
                 print("\nThe arm steps (3-5) would NOT move, because:\n  - " + "\n  - ".join(issues))
             print("\nConnecting to the gripper (BLE scan ~5 s)...")
@@ -189,7 +189,7 @@ def main() -> None:
         print("Test stopped.")
     except KeyboardInterrupt:
         print("\nStopped by Ctrl+C (arm stopped, manual mode).")
-    print(f"\nSession flags that worked: --closing-axis {args.closing_axis} --finger-delay {args.finger_delay}")
+    print(f"\nSession flags: --closing-axis {args.closing_axis} --finger-delay {args.finger_delay} --arm-lag {args.arm_lag}")
 
 
 def run_steps(robot, sdk, g, args) -> None:
@@ -232,8 +232,8 @@ def run_steps(robot, sdk, g, args) -> None:
                 raise Stop
 
     if args.first <= 5:
-        header(5, "REAL: on the table")
-        a, planned, issues = replan(robot, args, hover=0.0)
+        header(5, "REAL: on the table" + (f" (--hover {args.hover:+g} mm)" if args.hover else ""))
+        a, planned, issues = replan(robot, args, hover=args.hover)
         jump = np.degrees(np.abs(planned[0] - robot.get_joint_configuration())).max()
         print("\nAbout to: " + describe(planned[3], a, jump))
         if arm_ready(robot, sdk, issues) and ask("Run it on the table?"):

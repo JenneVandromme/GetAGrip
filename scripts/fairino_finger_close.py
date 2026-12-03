@@ -40,7 +40,7 @@ from fairino_check import DEFAULT_IP, check, connect, print_status, problems_bef
 from fairino_teach import limit_problems, pose_file, soft_limits
 
 from robot.halberd_gripper import DEFAULT_NAME, HalberdFingers
-from tasks.finger_compensation import FingerCompensation, perpendicular
+from tasks.finger_compensation import FingerCompensation, ParallelogramFinger, perpendicular
 
 LOGS = _common.REPO_ROOT / "logs"
 AXES = {"y": (0, 1, 0), "-y": (0, -1, 0), "x": (1, 0, 0), "-x": (-1, 0, 0)}
@@ -76,7 +76,8 @@ def plan(robot, args, touch=None):
     if tilt > MAX_TILT_DEG:
         problems.append(f"touch pose is tilted {tilt:.1f} deg from perpendicular (max {MAX_TILT_DEG:g}): re-teach it")
     T_touch = above(perpendicular(T_touch), args.hover)
-    comp = FingerCompensation(T_touch, start=args.start, end=args.end, speed=args.finger_speed,
+    finger = ParallelogramFinger(args.link_mm / 1000, args.phi_open, args.phi_closed)
+    comp = FingerCompensation(T_touch, start=args.start, end=args.end, speed=args.finger_speed, finger=finger,
                               fixed=args.fixed, closing_axis=AXES[args.closing_axis])
     T_above = above(T_touch, args.approach)
     T_retreat = above(comp.pose_at(comp.duration), args.approach)
@@ -127,18 +128,28 @@ def stream(robot, sdk, comp: FingerCompensation, g: HalberdFingers, args, log: l
 
     Appends (t, planned %, left %, right %, commanded xyz mm, measured xyz mm) to `log`."""
     to_fairino = robot._convert_homogeneous_pose_to_fairino_pose  # [x, y, z, rx, ry, rz] mm / deg
+    # The arm follows its commands --arm-lag s late, the fingers start --finger-delay s after their BLE command.
+    # Send the finger command `send_at` s into the stream and plan the arm `shift` s behind, so that the
+    # arm's ACTUAL position matches the fingers' ACTUAL position (and the arm never jumps at the start).
+    send_at = max(0.0, args.arm_lag - args.finger_delay)
+    shift = max(0.0, args.finger_delay - args.arm_lag)
     check(sdk.ServoMoveStart(), "ServoMoveStart")
     try:
-        g.set_both(comp.end, comp.end, wait=False)
+        sent = False
         t0 = tick = time.perf_counter()
-        end = comp.duration + args.finger_delay + 0.3  # hold the end pose a bit
+        end = send_at + comp.duration + shift + args.arm_lag + 0.3  # until the arm has arrived, plus a bit
         while (t := time.perf_counter() - t0) < end:
-            tf = t - args.finger_delay  # finger time: the BLE command lands ~finger_delay s after sending
+            if not sent and t >= send_at:
+                g.set_both(comp.end, comp.end, wait=False)
+                sent = True
+            tf = t - shift
             T = comp.pose_at(tf)
             check(sdk.ServoCart(0, to_fairino(T).tolist(), [0.0] * 4, cmdT=args.period), "ServoCart")
             tcp = getattr(sdk.robot_state_pkg, "tl_cur_pos", None)
             tcp = [float(v) for v in tcp[:3]] if tcp is not None else [float("nan")] * 3
-            log.append((t, float(comp.pct_at(tf)), g.left, g.right, *(T[:3, 3] * 1000), *tcp))
+            # planned_pct = where the fingers should be NOW (their command went out at send_at)
+            pf = float(comp.pct_at(t - send_at - args.finger_delay))
+            log.append((t, pf, g.left, g.right, *(T[:3, 3] * 1000), *tcp))
             tick += args.period
             time.sleep(max(0.0, tick - time.perf_counter()))
     finally:
@@ -160,6 +171,26 @@ def save_log(log: list[tuple], args) -> None:
           f"max {dts.max() * 1000:.1f} ms; asked {args.period * 1000:.0f} ms)")
     if dts.mean() > 1.5 * args.period:
         print("!! The loop could not keep up with --period: raise it (max 0.016 s).")
+    print_timing(np.array(log, dtype=float), args)
+
+
+def print_timing(L: np.ndarray, args) -> None:
+    """Measured arm lag (TCP vs command) and finger timing (reported vs planned): suggests --arm-lag/--finger-delay."""
+    t, planned, left, right, cmd, tcp = L[:, 0], L[:, 1], L[:, 2], L[:, 3], L[:, 4:7], L[:, 7:10]
+    if np.isnan(tcp).any() or np.ptp(cmd, axis=0).max() < 1.0 or np.ptp(tcp, axis=0).max() < 1.0:
+        return
+    shifts = np.arange(0.0, 0.3, 0.002)
+    errs = [np.linalg.norm(tcp - np.c_[[np.interp(t - s, t, cmd[:, i]) for i in range(3)]].T, axis=1).mean()
+            for s in shifts]
+    arm_lag = shifts[int(np.argmin(errs))]
+    moving = (planned > 10) & (planned < 90)
+    fingers = (left + right) / 2
+    finger_late = np.mean([np.interp(p, np.maximum.accumulate(fingers), t) - np.interp(p, planned, t)
+                           for p in (25, 50, 75)]) if moving.any() else 0.0
+    print(f"Timing: arm {arm_lag * 1000:.0f} ms behind its commands (--arm-lag {args.arm_lag * 1000:.0f} ms); "
+          f"reported fingers {finger_late * 1000:+.0f} ms vs plan (--finger-delay {args.finger_delay * 1000:.0f} ms)")
+    print(f"        -> next run: --arm-lag {arm_lag:.3f} --finger-delay {max(0.0, args.finger_delay + finger_late):.3f}"
+          "  (reported fingers = firmware command; the servo itself may lag more: watch the scraping tip)")
 
 
 def preflight(robot, st: dict) -> list[str]:
@@ -213,7 +244,7 @@ def execute(robot, sdk, g: HalberdFingers, q_above, T_above, T_retreat, comp, ar
             print(f"  -> both fingers to {comp.start:g} %")
             g.set_speed(100)
             g.set_both(comp.start, comp.start)
-            print("  -> down to the table" + (f" (stopping {args.hover:g} mm above it)" if args.hover else ""))
+            print("  -> down to the table" + (f" (hover {args.hover:+g} mm)" if args.hover else ""))
             wait_ok(robot.move_linear_to_tcp_pose(comp.T_start, linear_speed=args.linear_speed), "touch pose", sdk)
             time.sleep(0.3)
             off = np.linalg.norm(robot.get_tcp_pose()[:3, 3] - comp.T_start[:3, 3]) * 1000
@@ -236,7 +267,8 @@ def execute(robot, sdk, g: HalberdFingers, q_above, T_above, T_retreat, comp, ar
 
 def describe(comp, args, first_jump: float) -> str:
     how = f"MoveL {args.approach:g} mm straight up" if args.here else "MoveJ above the touch pose"
-    where = f"down to {args.hover:g} mm ABOVE the table" if args.hover else "down to the table"
+    where = (f"down to {args.hover:g} mm ABOVE the table" if args.hover > 0 else
+             f"down to {-args.hover:g} mm INTO the table" if args.hover < 0 else "down to the table")
     return (f"set speed {args.speed}%, automatic mode, {how} (biggest joint change {first_jump:.0f} deg),\n"
             f"both fingers to {comp.start:g} %, MoveL {where}, close both fingers while the arm keeps the\n"
             f"{comp.fixed} tip in place, MoveL straight up, manual mode.")
@@ -268,11 +300,18 @@ def add_args(p: argparse.ArgumentParser) -> None:
                    help="TCP axis pointing from the left finger to the right finger (default y): VERIFY")
     p.add_argument("--start", type=float, default=0.0, help="both fingers at the start, %% (default 0 = open)")
     p.add_argument("--end", type=float, default=100.0, help="both fingers at the end, %% (default 100 = closed)")
-    p.add_argument("--hover", type=float, default=0.0, help="mm above the taught touch pose (first try: 20)")
+    p.add_argument("--hover", type=float, default=0.0,
+                   help="mm above the taught touch pose (first try: 20; down to -3 to press slightly)")
     p.add_argument("--approach", type=float, default=50.0, help="mm above the touch pose to come from (default 50)")
     p.add_argument("--finger-speed", type=float, default=50.0, help="finger speed %%/s (default 50 = 2 s close)")
-    p.add_argument("--finger-delay", type=float, default=0.03,
-                   help="s between sending the finger command and the fingers starting (BLE; default 0.03)")
+    p.add_argument("--finger-delay", type=float, default=0.01,
+                   help="s between sending the finger command and the fingers moving (BLE + servo; default 0.01)")
+    p.add_argument("--arm-lag", type=float, default=0.085,
+                   help="s the arm follows its streamed poses late (measured 84-88 ms on 2026-12-03; default 0.085)")
+    g = p.add_argument_group("finger geometry (calibrate if the scraping tip lifts off or presses in)")
+    g.add_argument("--link-mm", type=float, default=30.0, help="parallelogram link length (default 30)")
+    g.add_argument("--phi-open", type=float, default=154.2, help="link angle at 0 %% (fully open), deg (default 154.2)")
+    g.add_argument("--phi-closed", type=float, default=65.4, help="link angle at 100 %% (fully closed), deg (default 65.4)")
     p.add_argument("--period", type=float, default=0.008, help="ServoCart period s (0.001..0.016, default 0.008)")
     p.add_argument("--speed", type=int, default=10, help="global speed override %% (default 10)")
     p.add_argument("--joint-speed", type=float, default=0.3, help="MoveJ to above the touch pose, rad/s (default 0.3)")
@@ -288,8 +327,10 @@ def check_args(args) -> None:
         raise SystemExit("--finger-speed must be 0..400 %/s (firmware max)")
     if not (0 <= args.start <= 100 and 0 <= args.end <= 100 and args.start != args.end):
         raise SystemExit("--start / --end must be 0..100 % and differ")
-    if args.approach < 10 or args.hover < 0:
-        raise SystemExit("--approach must be >= 10 mm and --hover >= 0")
+    if args.approach < 10 or args.hover < -3:
+        raise SystemExit("--approach must be >= 10 mm and --hover >= -3 mm")
+    if not (0 <= args.finger_delay <= 0.5 and 0 <= args.arm_lag <= 0.5):
+        raise SystemExit("--finger-delay and --arm-lag must be 0..0.5 s")
 
 
 def main() -> None:
