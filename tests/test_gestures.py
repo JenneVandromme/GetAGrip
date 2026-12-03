@@ -1,44 +1,69 @@
-"""Synthetic landmark tracks -> GestureRecognizer (no camera, no MediaPipe)."""
+"""Synthetic hands -> pose classifier, hold filter and gesture dialogue (no camera, no MediaPipe)."""
 
 import numpy as np
 
-from vision.gestures import GestureRecognizer
+from tasks.gesture_flow import GestureFlow
+from vision.gestures import PoseHold, classify_pose
 from vision.hands import Hand
 
-W, FPS = 640, 30
+MCP = {5: (-0.3, -1.0), 9: (0.0, -1.0), 13: (0.25, -0.95), 17: (0.45, -0.85)}
 
 
-def hand(cx, cy, side="Right", size=60.0):
-    pts = np.zeros((21, 2), np.float32)
-    pts[:] = (cx, cy)
-    pts[0] = (cx, cy + size / 2)  # wrist
-    pts[9] = (cx, cy - size / 2)  # middle knuckle -> hand size = size
-    pts[8] = (cx, cy - size)  # index tip
-    return Hand(pts, np.zeros(21, np.float32), side, 1.0, None)
+def make_hand(ext=(), thumb="out", rot_deg=0.0, at=(320, 240), scale=80.0):
+    """Canonical upright hand (wrist at origin, fingers up = -y), unit palm; ext = extended fingers by mcp id."""
+    p = np.zeros((21, 2))
+    for m, (x, y) in MCP.items():
+        base = np.array([x, y])
+        steps = [(0, -0.4), (0, -0.65), (0, -0.85)] if m in ext else [(0, -0.3), (0, -0.15), (0, 0.15)]
+        p[m] = base
+        for k, s in enumerate(steps, 1):
+            p[m + k] = base + s
+    p[1], p[2] = (-0.35, -0.25), (-0.6, -0.45)
+    p[3], p[4] = ((-0.85, -0.55), (-1.1, -0.6)) if thumb == "out" else ((-0.4, -0.6), (-0.1, -0.7))
+    a = np.radians(rot_deg)  # rotate in the image (positive = clockwise on screen)
+    R = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    pts = (p @ R.T) * scale + at
+    return Hand(pts.astype(np.float32), np.zeros(21, np.float32), "Right", 1.0, None)
 
 
-def run(frames):
-    rec, out = GestureRecognizer(), []
-    for i, hands in enumerate(frames):
-        out += rec.update(hands, i / FPS, W)
-    return out
+def test_poses():
+    assert classify_pose(make_hand(ext=(5, 9, 13, 17))) == "open_palm"
+    assert classify_pose(make_hand(ext=(5,), thumb="in")) == "point"
+    assert classify_pose(make_hand(rot_deg=90)) == "thumbs_up"  # thumb (pointing -x) turned to -y
+    assert classify_pose(make_hand(rot_deg=-90)) == "thumbs_down"
+    assert classify_pose(make_hand(thumb="in")) is None  # fist
+    assert classify_pose(make_hand(ext=(5, 9))) is None  # peace sign
 
 
-def test_clap():
-    frames = [[hand(320 - d, 240, "Left"), hand(320 + d, 240)] for d in [150] * 5 + list(range(150, 10, -20)) + [10] * 5]
-    assert run(frames) == ["clap"]
+def held(hold, hand, t0, secs, fps=30):
+    evs = [hold.update([hand] if hand else [], t0 + i / fps) for i in range(int(secs * fps))]
+    return [e.pose for e in evs if e]
 
 
-def test_triple_tap():
-    ys = [240] * 5 + [240, 255, 270, 255, 240] * 3 + [240] * 5
-    assert run([[hand(320, y)] for y in ys]) == ["triple_tap"]
+def test_hold_needs_time_and_fires_once():
+    h = PoseHold()
+    up = make_hand(rot_deg=90)
+    assert held(h, up, 0.0, 0.5) == []
+    assert held(h, up, 0.5, 2.0) == ["thumbs_up"]
+    assert held(h, None, 2.5, 0.5) == []
+    assert held(h, up, 3.0, 1.0) == ["thumbs_up"]
 
 
-def test_double_tap_is_nothing():
-    ys = [240] * 5 + [240, 255, 270, 255, 240] * 2 + [240] * 40
-    assert run([[hand(320, y)] for y in ys]) == []
+def test_dialogue_move_item():
+    f, h, t = GestureFlow(), PoseHold(), 0.0
+    out = []
+    for hand, secs in [(make_hand(ext=(5, 9, 13, 17)), 1), (None, 0.5),
+                       (make_hand(ext=(5,), thumb="in", at=(100, 300)), 1),
+                       (make_hand(ext=(5,), thumb="in", at=(500, 300)), 1), (None, 0.5),
+                       (make_hand(rot_deg=90), 1)]:
+        for i in range(int(secs * 30)):
+            t += 1 / 30
+            out += [a[0] for a in f.update(h.update([hand] if hand else [], t), t)]
+    assert out == ["nod", "hover", "hover", "move"]
+    assert f.state == "busy"
 
 
-def test_wave_left_to_right():
-    xs = list(np.linspace(100, 500, 15)) + [500] * 5
-    assert run([[hand(x, 240)] for x in xs]) == ["wave_left_to_right"]
+def test_thumbs_up_ignored_when_idle():
+    f, h = GestureFlow(), PoseHold()
+    acts = [f.update(h.update([make_hand(rot_deg=90)], i / 30), i / 30) for i in range(60)]
+    assert not any(acts) and f.state == "idle"

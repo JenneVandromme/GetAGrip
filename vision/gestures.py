@@ -1,147 +1,114 @@
-"""Hand gestures from MediaPipe landmarks (vision/hands.py): clap, triple tap, wave left->right / right->left.
+"""Static hand poses from MediaPipe landmarks (vision/hands.py), held still for a moment = one gesture.
 
-    rec = GestureRecognizer()
+Poses: "open_palm" (upright stop sign), "point" (index only), "thumbs_up", "thumbs_down".
+
+    hold = PoseHold()
     for each frame:
         hands = det(img)
-        for g in rec.update(hands, time.perf_counter(), img.shape[1]):
-            print(g)            # "clap" | "triple_tap" | "wave_left_to_right" | "wave_right_to_left"
+        ev = hold.update(hands, t)          # GestureEvent once the pose was held HOLD_TIME s, else None
+        hold.pose, hold.progress, hold.hand  # for drawing a progress ring
 
-Pure 2D heuristics on landmark motion, distances normalised by the hand size (wrist -> middle knuckle),
-so it works at any distance from the camera. "Left/right" is in IMAGE coordinates: feed a mirrored
-(selfie) image if the camera faces you, then image left->right = your left->right.
+Finger extension uses MediaPipe's 3D world landmarks when present (robust to hand rotation);
+thumb/finger DIRECTION (up/down) uses the image, so the camera must be roughly upright.
 """
 
 from __future__ import annotations
 
-import collections
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
-# --- tuning -----------------------------------------------------------------------------------------
-CLAP_OPEN = 2.0  # hands this far apart (in hand sizes) ...
-CLAP_CLOSE = 1.0  # ... then this close within CLAP_WINDOW s = clap
-CLAP_WINDOW = 0.8
-TWO_HAND_HOLDOFF = 0.5  # s after two hands were visible: no tap/wave (clapping hands move a lot)
-TAP_AMPLITUDE = 0.2  # down+up movement of the index tip, in hand sizes
-TAP_MAX_TIME = 0.8  # s: down + rebound must be quicker than this
-TAP_GAP = 0.8  # s: max time between taps of one triple tap
-WAVE_DIST = 0.30  # fraction of the image width the palm must travel ...
-WAVE_TIME = 0.9  # ... within this many seconds
-WAVE_COOLDOWN = 0.8  # s after a wave (ignores the return swing)
+HOLD_TIME = 0.8  # s the pose must be held ...
+MAX_MOVE = 0.6  # ... with the palm moving less than this (hand sizes); moving restarts the hold
+DROPOUT = 0.2  # s without the pose that still counts as "held" (detector flicker)
+UPRIGHT_DEG = 50  # max angle from image-vertical for "up"/"down"
+
+FINGERS = {"index": (5, 6, 8), "middle": (9, 10, 12), "ring": (13, 14, 16), "pinky": (17, 18, 20)}  # mcp, pip, tip
 
 
-def hand_size(points: np.ndarray) -> float:
-    return max(float(np.linalg.norm(points[0] - points[9])), 1.0)
+def _d(p, a, b) -> float:
+    return float(np.linalg.norm(p[a] - p[b]))
 
 
-def palm(points: np.ndarray) -> np.ndarray:
-    return points[[0, 5, 9, 13, 17]].mean(axis=0)
+def finger_states(hand) -> dict[str, str]:
+    """'ext' / 'curl' / '?' per finger (+ 'thumb': 'out' / 'in')."""
+    p = hand.world if hand.world is not None else hand.points
+    out = {}
+    for name, (mcp, pip, tip) in FINGERS.items():
+        r = _d(p, 0, tip) / max(_d(p, 0, mcp), 1e-6)  # wrist->tip vs wrist->knuckle
+        straight = _d(p, 0, tip) > _d(p, 0, pip)
+        out[name] = "ext" if r > 1.5 and straight else "curl" if r < 1.25 else "?"
+    palm = max(_d(p, 0, 9), 1e-6)
+    out["thumb"] = "out" if _d(p, 4, 5) > 0.55 * palm and _d(p, 4, 17) > _d(p, 3, 17) else "in"
+    return out
+
+
+def _angle_from_up(v) -> float:
+    """Image-space angle (deg) between vector v and 'up' (image y points down)."""
+    n = np.linalg.norm(v)
+    return 180.0 if n < 1e-6 else float(np.degrees(np.arccos(np.clip(-v[1] / n, -1, 1))))
+
+
+def classify_pose(hand) -> str | None:
+    f = finger_states(hand)
+    four = [f[k] for k in FINGERS]
+    if all(s == "ext" for s in four) and f["thumb"] == "out":
+        if _angle_from_up(hand.points[12] - hand.points[9]) < UPRIGHT_DEG:
+            return "open_palm"
+        return None
+    if all(s == "curl" for s in four) and f["thumb"] == "out":
+        a = _angle_from_up(hand.points[4] - hand.points[2])
+        if a < UPRIGHT_DEG:
+            return "thumbs_up"
+        if a > 180 - UPRIGHT_DEG:
+            return "thumbs_down"
+        return None
+    if f["index"] == "ext" and all(f[k] == "curl" for k in ("middle", "ring", "pinky")):
+        return "point"
+    return None
 
 
 @dataclass
-class _TapState:
-    phase: str = "up"  # "up": waiting for a downward stroke; "down": in it, waiting for the rebound
-    lo: float = np.inf  # highest point (smallest y) since the last bottom
-    bottom: float = -np.inf
-    t_down: float = 0.0
-    x_down: float = 0.0
-    taps: list[float] = field(default_factory=list)
+class GestureEvent:
+    pose: str
+    t: float
+    tip: np.ndarray  # index fingertip, pixels (where a "point" points)
+    hand: object
 
 
-class GestureRecognizer:
-    def __init__(self):
-        self._dist = collections.deque()  # (t, hand distance in hand sizes) while 2 hands are seen
-        self._clap_armed = True
-        self._t_two = -np.inf  # last time two hands were visible
-        self._taps: dict[str, _TapState] = {}
-        self._track: dict[str, collections.deque] = {}  # side -> (t, x/W, y px, size px)
-        self._t_wave = -np.inf
-        self.debug = ""
+def _palm(points):
+    return points[[0, 5, 9, 13, 17]].mean(axis=0)
 
-    def update(self, hands, t: float, width: int) -> list[str]:
-        events = []
-        if len(hands) >= 2:
-            events += self._clap(hands[:2], t)
-        else:
-            # Overlapping palms often make MediaPipe drop one hand: treat "were close, now one hand" as touching.
-            if self._dist and t - self._dist[-1][0] < 0.2 and self._dist[-1][1] < 1.6:
-                events += self._clap_dist(0.0, t)
-            if t - self._t_two > CLAP_WINDOW:
-                self._dist.clear()
-        if len(hands) == 1 and t - self._t_two > TWO_HAND_HOLDOFF:
-            h = hands[0]
-            events += self._tap(h, t)
-            events += self._wave(h, t, width)
-        else:
-            self._track.clear()
-        seen = {h.side for h in hands}
-        for side in list(self._taps):
-            if side not in seen:
-                del self._taps[side]
-        return events
 
-    # --- clap ----------------------------------------------------------------------------------------
-    def _clap(self, hands, t):
-        self._t_two = t
-        a, b = hands
-        d = float(np.linalg.norm(palm(a.points) - palm(b.points))) / (0.5 * (hand_size(a.points) + hand_size(b.points)))
-        self.debug = f"hands {d:.1f} apart"
-        return self._clap_dist(d, t)
+class PoseHold:
+    """Turns per-frame poses into events: same pose, hand still, for HOLD_TIME s -> one event.
+    The same pose fires again only after it was released or the hand moved (e.g. pointing elsewhere)."""
 
-    def _clap_dist(self, d, t):
-        self._dist.append((t, d))
-        while self._dist and t - self._dist[0][0] > CLAP_WINDOW:
-            self._dist.popleft()
-        if d > CLAP_OPEN:
-            self._clap_armed = True
-        if d < CLAP_CLOSE and self._clap_armed and max(x for _, x in self._dist) > CLAP_OPEN:
-            self._clap_armed = False
-            return ["clap"]
-        return []
+    def __init__(self, hold_time: float = HOLD_TIME):
+        self.hold_time = hold_time
+        self.pose: str | None = None
+        self.hand = None
+        self.progress = 0.0
+        self._t0 = self._t_seen = 0.0
+        self._start = None
+        self._fired = False
 
-    # --- triple tap ----------------------------------------------------------------------------------
-    def _tap(self, h, t):
-        s = self._taps.setdefault(h.side, _TapState())
-        size = hand_size(h.points)
-        x, y = h.points[8]  # index fingertip (image y grows downwards)
-        amp = TAP_AMPLITUDE * size
-        out = []
-        if s.phase == "up":
-            s.lo = min(s.lo, y)
-            if y > s.lo + amp:
-                s.phase, s.bottom, s.t_down, s.x_down = "down", y, t, x
-        else:
-            s.bottom = max(s.bottom, y)
-            if y < s.bottom - amp:  # rebound after the lowest point = one tap
-                vertical = s.bottom - min(s.lo, y)
-                if t - s.t_down < TAP_MAX_TIME and abs(x - s.x_down) < 1.5 * vertical:
-                    if s.taps and t - s.taps[-1] > TAP_GAP:
-                        s.taps.clear()
-                    s.taps.append(t)
-                    if len(s.taps) >= 3:
-                        s.taps.clear()
-                        out.append("triple_tap")
-                s.phase, s.lo = "up", y
-        if s.taps and t - s.taps[-1] > TAP_GAP:
-            s.taps.clear()
-        self.debug = f"taps {len(s.taps)}"
-        return out
-
-    # --- wave ----------------------------------------------------------------------------------------
-    def _wave(self, h, t, width):
-        tr = self._track.setdefault(h.side, collections.deque())
-        p = palm(h.points)
-        tr.append((t, p[0] / width, p[1], hand_size(h.points)))
-        while tr and t - tr[0][0] > WAVE_TIME:
-            tr.popleft()
-        if t - self._t_wave < WAVE_COOLDOWN:
-            return []
-        _, x1, y1, _ = tr[-1]
-        for _, x0, y0, _ in tr:
-            dx = x1 - x0
-            if abs(dx) >= WAVE_DIST and abs(y1 - y0) < 0.5 * abs(dx) * width:
-                self._t_wave = t
-                tr.clear()
-                return ["wave_left_to_right" if dx > 0 else "wave_right_to_left"]
-        return []
+    def update(self, hands, t: float) -> GestureEvent | None:
+        found = [(classify_pose(h), h) for h in hands]
+        found = [(p, h) for p, h in found if p]
+        poses = {p for p, _ in found}
+        if len(poses) != 1:  # nothing, or two hands disagreeing
+            if self.pose and t - self._t_seen > DROPOUT:
+                self.pose, self.hand, self.progress = None, None, 0.0
+            return None
+        pose, hand = found[0]
+        size = max(float(np.linalg.norm(hand.points[0] - hand.points[9])), 1.0)
+        c = _palm(hand.points)
+        if pose != self.pose or np.linalg.norm(c - self._start) > MAX_MOVE * size:
+            self.pose, self._t0, self._start, self._fired = pose, t, c, False
+        self.hand, self._t_seen = hand, t
+        self.progress = 1.0 if self._fired else min((t - self._t0) / self.hold_time, 1.0)
+        if not self._fired and t - self._t0 >= self.hold_time:
+            self._fired = True
+            return GestureEvent(pose, t, hand.points[8].copy(), hand)
+        return None

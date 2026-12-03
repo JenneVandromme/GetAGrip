@@ -1,6 +1,6 @@
 # Hand gestures: clap, triple tap, wave
 
-Status: Accepted (2026-12-03)
+Status: Superseded by 2026-12-03-2012-vision-gesture-dialogue.md
 
 ## Decision
 Gesture recognition on top of the MediaPipe hand landmarks (`vision/hands.py`), pure 2D heuristics, no
