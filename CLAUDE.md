@@ -34,6 +34,10 @@ thin nodes (camera server, servo/gripper firmware). Keep code runnable without t
   the separate worktree `../GetAGrip-vision`; don't switch branches in the main checkout, other
   agents share it.
 
+**Agents always work in a git worktree placed in `.claude/worktrees/`** (e.g.
+`git worktree add .claude/worktrees/<name> -b <branch>`), never directly in the main checkout. This
+keeps parallel agents from colliding and the repo clean.
+
 ## ADRs: write down all progress and decisions (every agent, every session)
 
 Many of us work in parallel and sessions are kept short, so `docs/adr/` is the shared memory.
