@@ -26,7 +26,7 @@ import cv2
 import numpy as np
 
 from vision.detect import Detection
-from vision.segments import FLAT_ROUND, classify_flat_round, mask_chroma
+from vision.segments import FLAT_ROUND, classify_flat_round, mask_b_star, mask_chroma
 
 CALIB_DIR = Path(__file__).resolve().parent / "calib"
 DEFAULT_BACKGROUND = CALIB_DIR / "background.npz"
@@ -374,6 +374,7 @@ class Locator:
         d.closing_yaw = float(long_axis + np.pi / 2)
         d.height, d.polygon = h_top, hull.reshape(-1, 2)
         d.chroma = mask_chroma(lab, blob)
+        d.b_star = mask_b_star(lab, blob)
         d.area_m2, d.circularity = area, float(4 * np.pi * area / per**2) if per > 0 else 0.0
         d.model_label, d.depth_coverage = label, depth_cov
         depth_ok = d.depth_coverage > 0.5  # don't overrule the model on depth holes

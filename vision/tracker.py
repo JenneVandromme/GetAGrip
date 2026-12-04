@@ -68,6 +68,7 @@ class TrackedObject:
             )
             d.polygon = getattr(base, "polygon", None)
             d.chroma = getattr(base, "chroma", 0.0)
+            d.b_star = getattr(base, "b_star", None)
             d.lace = getattr(base, "lace", None)
             d.circularity = getattr(base, "circularity", 0.0)
             d.model_label = getattr(base, "model_label", None)
@@ -106,6 +107,7 @@ class _TrackState:
     scores: deque[float] = field(default_factory=deque)
     labels: deque[str] = field(default_factory=deque)
     chromas: deque[float] = field(default_factory=deque)
+    b_stars: deque[float] = field(default_factory=deque)
     laces: deque[float] = field(default_factory=deque)
     hits: int = 0
     misses: int = 0
@@ -131,6 +133,11 @@ class _TrackState:
             self.chromas.append(float(chroma))
             while len(self.chromas) > self.window:
                 self.chromas.popleft()
+        b_star = getattr(det, "b_star", None)
+        if b_star is not None and np.isfinite(b_star):
+            self.b_stars.append(float(b_star))
+            while len(self.b_stars) > self.window:
+                self.b_stars.popleft()
         lace = getattr(det, "lace", None)
         if lace is not None and np.isfinite(lace):
             self.laces.append(float(lace))
@@ -148,13 +155,19 @@ class _TrackState:
 
     @property
     def majority_label(self) -> str:
-        from vision.segments import FLAT_ROUND, flat_round_label, lace_label
+        from vision.segments import FLAT_ROUND, LACE_BAND, flat_round_b_label, flat_round_label
 
         if self.laces and self.labels[-1] in FLAT_ROUND:  # plate vs onderleggertje: median lace score over the window
-            lbl = lace_label(float(np.median(self.laces)), self.labels[-1])
-            if lbl is not None:
-                return lbl
-        if self.chromas and self.labels[-1] in FLAT_ROUND:  # no lace measured (sim): median colour over the window
+            med_lace = float(np.median(self.laces))
+            if med_lace > LACE_BAND[1]:
+                return "onderleggertje"
+            if med_lace < LACE_BAND[0]:
+                return "paper_plate"
+            if self.b_stars:
+                return flat_round_b_label(float(np.median(self.b_stars)))
+        elif self.b_stars and self.labels[-1] in FLAT_ROUND:  # tiny mask (no lace) with signed b*
+            return flat_round_b_label(float(np.median(self.b_stars)))
+        elif self.chromas and self.labels[-1] in FLAT_ROUND:  # no lace/b* measured (sim): median chroma over window
             return flat_round_label(float(np.median(self.chromas)))
         counts = Counter(self.labels)
         top_n = counts.most_common(1)[0][1]

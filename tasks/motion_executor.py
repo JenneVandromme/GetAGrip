@@ -415,6 +415,18 @@ def _resolve_reachable_grasp_plan(
             if q_lift is not None:
                 q_place_seed = q_lift
         q_ab, p_iss = check_place_reachability(robot, pp, q_seed=q_place_seed)
+        if p_iss and isinstance(pp, PlacePlan) and cfg.place_sweep_ratio > 0.0:
+            # Near workspace edge (e.g. +15 cm x targets) the full anti-fold lead may exceed FR3 reach:
+            # match _resolve_place_plan_and_q by allowing a shortened sweep before rejecting the grasp.
+            for ratio in (0.5 * cfg.place_sweep_ratio, 0.0):
+                alt_pp = plan_place_object(
+                    canon, to_pose.xy, table_z, target_yaw=to_pose.yaw, current_closing_dir=hdir,
+                    stack_z_m=place_stack_z_m, cfg=replace(cfg, place_sweep_ratio=ratio),
+                )
+                q_ab_alt, p_iss_alt = check_place_reachability(robot, alt_pp, q_seed=q_place_seed)
+                if not p_iss_alt:
+                    pp, q_ab, p_iss = alt_pp, q_ab_alt, p_iss_alt
+                    break
         if p_iss:
             return qf, iss + p_iss
         # For non-rotatable grasps (cup & napkin), ensure the paired place pose is also whole-body collision-free
@@ -522,6 +534,16 @@ def _resolve_place_plan_and_q(
                 current_closing_dir=cdir, stack_z_m=stack_z_m, cfg=cfg,
             )
             q_ab, iss = check_place_reachability(robot, cand)
+            if iss and isinstance(cand, PlacePlan) and cfg.place_sweep_ratio > 0.0:
+                for ratio in (0.5 * cfg.place_sweep_ratio, 0.0):
+                    alt = plan_place_object(
+                        canon, to_pose.xy, table_z, target_yaw=to_pose.yaw,
+                        current_closing_dir=cdir, stack_z_m=stack_z_m, cfg=replace(cfg, place_sweep_ratio=ratio),
+                    )
+                    q_ab_alt, iss_alt = check_place_reachability(robot, alt)
+                    if not iss_alt:
+                        cand, q_ab, iss = alt, q_ab_alt, iss_alt
+                        break
             if iss:
                 if first_err is None:
                     first_err = "; ".join(iss)

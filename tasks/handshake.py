@@ -203,7 +203,8 @@ def run_handshake(
     friction: list[float] | None = None,
     nod_on_complete: bool = True,
 ) -> bool:
-    """Run one handshake cycle: wait open palm -> open & offer hand -> drag shake (soft close on touch) -> release & return."""
+    """Run one handshake cycle: wait open palm -> close the fingers fully & offer hand -> drag shake -> return.
+    The person shakes the arm by the closed gripper; the fingers stay closed the whole time."""
     sdk = robot.robot
     q_start = np.asarray(robot.get_joint_configuration())
     q_offer = resolve_offer_joints(robot, sdk, offer_pose=offer_pose, sim=sim)
@@ -225,11 +226,10 @@ def run_handshake(
             input("  [Handshake] Show OPEN PALM [press Enter to offer hand]: ")
 
         print("  [Handshake] Offering hand...")
-        _set_handshake_fingers(gripper, "open")
+        _set_handshake_fingers(gripper, "closed")  # closed BEFORE it reaches the person (closes while moving)
         _wait_move(robot.move_to_joint_configuration(q_offer, joint_speed=joint_speed))
         _drag_switch(sdk, True)
         done = False
-        fingers_closed_for_shake = False
         try:
             shake = ShakeDetector(robot.get_tcp_pose()[:3, 3])
             t0 = time.perf_counter()
@@ -251,17 +251,12 @@ def run_handshake(
                     else:
                         sim_anchor = None
                 st = shake.update(now, T[:3, 3])
-                if st in ("touched", "shaking") and not fingers_closed_for_shake:
-                    _set_handshake_fingers(gripper, "hold")
-                    fingers_closed_for_shake = True
                 waited = now - t0
                 if st == "done":
                     done = True
-                    _set_handshake_fingers(gripper, "open")
                     print("  [Handshake] Nice to meet you!")
                     break
                 if (st == "waiting" and waited > shake_timeout) or waited > 3 * shake_timeout:
-                    _set_handshake_fingers(gripper, "open")
                     print("  [Handshake] No handshake detected, returning to start.")
                     break
                 time.sleep(0.03)

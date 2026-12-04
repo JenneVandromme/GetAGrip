@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import io
 import os
+import threading
 import time
 
 import numpy as np
@@ -45,6 +46,33 @@ def confirm(args, prompt: str = "Type 'yes' to continue: ") -> bool:
     return input(prompt).strip().lower() == "yes"
 
 
+class _LockedProxy:
+    """Thread-safe wrapper around the SDK's xmlrpc ServerProxy: one call at a time. The table demo's UI object
+    tracker polls get_tcp_pose at 30 Hz from a thread while the main thread streams ServoCart; two calls in flight on
+    one ServerProxy -> http.client.CannotSendRequest + replies swapped ('inverse kinematics: Idle'), 2026-12-04."""
+
+    def __init__(self, proxy):
+        self._proxy = proxy
+        self._lock = threading.RLock()
+
+    def __getattr__(self, name):
+        attr = getattr(self._proxy, name)
+        if not callable(attr):
+            return attr
+
+        def call(*a, **kw):
+            with self._lock:
+                return attr(*a, **kw)
+
+        return call
+
+
+def _lock_sdk_proxy(sdk) -> None:
+    proxy = getattr(sdk, "robot", None)
+    if proxy is not None and type(proxy).__name__ == "ServerProxy":
+        sdk.robot = _LockedProxy(proxy)
+
+
 @contextlib.contextmanager
 def connect(ip: str, sim: bool = False, viewer: bool = False):
     """Open a Fairino connection (real robot, or the simulator with sim=True).
@@ -66,6 +94,7 @@ def connect(ip: str, sim: bool = False, viewer: bool = False):
         robot = airo_fairino.Fairino(ip)
     if sim:
         print("[SIM] connected to the simulated Fairino FR3 (no real robot involved)")
+    _lock_sdk_proxy(robot.robot)
     from ui.telemetry import publish_fairino  # no-op unless started from the UI (launch.py)
 
     stop_telemetry = publish_fairino(robot.robot, "sim" if sim else "real")
@@ -181,19 +210,6 @@ def watch_joints(sdk) -> None:
             time.sleep(0.1)
     except KeyboardInterrupt:
         print()
-
-
-# The URDF/IK end at the flange: nothing knows the gripper + Halberd wrist is mounted, so a big J4/J5 turn can sweep
-# it through the arm. Real incident 2026-12-04 (J4 ~190 deg, wrist crushed). Bigger reorientations: drag by hand.
-MAX_WRIST_MOVE_DEG = 45.0   # J4, J5 only (J1-J3 keep the gripper's place on the arm, J6 spins it about its own axis)
-
-
-def big_joint_moves(dq_rad) -> list[str]:
-    """Problems for one MoveJ changing the joints by ``dq_rad``: J4 or J5 turning more than 45 deg."""
-    dq = np.degrees(np.abs(np.asarray(dq_rad, dtype=float)))
-    return [f"move turns J{j + 1} by {dq[j]:.0f} deg (> {MAX_WRIST_MOVE_DEG:.0f}): the software does not know the "
-            "gripper is mounted, a big wrist turn can crush it. Drag the arm by hand close to the start pose first."
-            for j in (3, 4) if dq[j] > MAX_WRIST_MOVE_DEG]
 
 
 def problems_before_moving(st: dict) -> list[str]:

@@ -59,6 +59,7 @@ from tasks.motion_executor import (
     move_to_joint_safe,
     put_lid_on_cup,
 )
+from tasks.interrupt import InterruptibleRobot, MotionInterrupted
 from tasks.perception_client import (
     BusPerceptionClient,
     GestureEvent,
@@ -72,14 +73,15 @@ TOPIC_TASK_STATE = "task/state"
 # MAGIC NUMBERS: Set-table layout (robot base frame, metres & degrees)
 # Edit these coordinates on site after calibrating the table!
 # ===========================================================================
-PLATE_CENTER_XY = (0.05, -0.45)
+SET_TABLE_SHIFT_X = 0.15  # whole table setting moved +15 cm in x (2026-12-04, user request)
+PLATE_CENTER_XY = (0.05 + SET_TABLE_SHIFT_X, -0.45)
 
 TABLE_SETTING_TARGETS: dict[str, ObjectPose] = {
     "onderleggertje": ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_plate":    ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
-    "paper_napkin":   ObjectPose(x=-0.16, y=-0.45, yaw=float(np.radians(90.0))),  # long side along Y
+    "paper_napkin":   ObjectPose(x=-0.16 + SET_TABLE_SHIFT_X, y=-0.45, yaw=float(np.radians(90.0))),  # long side along Y
     # Cup uses a horizontal wrist (310 mm flange+tool reaches forward), so r ~ 0.58-0.65 m is ideal.
-    "coffee_cup":     ObjectPose(x=0.18, y=-0.58),                                # horizontal side grasp
+    "coffee_cup":     ObjectPose(x=0.18 + SET_TABLE_SHIFT_X, y=-0.58),            # horizontal side grasp
 }
 
 # Exact order for setting the table; cleanup runs in the reverse order.
@@ -93,8 +95,9 @@ CLEANUP_ORDER: tuple[str, ...] = tuple(reversed(SET_ORDER))
 class OpenPalmPauseMonitor:
     """Listens asynchronously to `vision/gestures` on the IPC bus for OPEN PALM safety pause/resume."""
 
-    def __init__(self, bus=None) -> None:
+    def __init__(self, bus=None, robot=None) -> None:
         self._bus = bus
+        self._robot = robot  # InterruptibleRobot: OPEN PALM stops the arm immediately (stop_now)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._paused = False
@@ -111,9 +114,13 @@ class OpenPalmPauseMonitor:
     def set_armed(self, armed: bool) -> None:
         with self._cond:
             self._armed = armed
-            if not armed:
+            if armed:
+                self._aborted = False  # every phase / command starts fresh
+            else:
                 self._paused = False
                 self._cond.notify_all()
+            if hasattr(self._robot, "release"):
+                self._robot.release()
 
     def _on_gesture(self, data: Any) -> None:
         if not isinstance(data, dict):
@@ -124,16 +131,22 @@ class OpenPalmPauseMonitor:
                 return
             if pose == "open_palm" and not self._paused:
                 self._paused = True
-                print("\n  [Safety] OPEN PALM detected — PAUSING after current step! (THUMBS UP = resume, THUMBS DOWN = abort)")
+                if hasattr(self._robot, "stop_now"):
+                    self._robot.stop_now()
+                print("\n  [Safety] OPEN PALM — arm STOPPED. THUMBS UP = retry this step, THUMBS DOWN = abort (back to idle)")
                 self._cond.notify_all()
             elif self._paused and pose == "thumbs_up":
                 self._paused = False
                 print("  [Safety] THUMBS UP — resuming task!")
+                if hasattr(self._robot, "release"):
+                    self._robot.release()
                 self._cond.notify_all()
             elif self._paused and pose == "thumbs_down":
                 self._paused = False
                 self._aborted = True
-                print("  [Safety] THUMBS DOWN — aborting remaining steps cleanly!")
+                print("  [Safety] THUMBS DOWN — aborting, back to idle!")
+                if hasattr(self._robot, "release"):
+                    self._robot.release()
                 self._cond.notify_all()
 
     @property
@@ -152,6 +165,13 @@ class OpenPalmPauseMonitor:
             while self._paused and not self._aborted:
                 self._cond.wait(timeout=0.25)
             return not self._aborted
+
+
+def _retry_after_stop(pause_monitor, what: str) -> bool:
+    """The arm was stopped by OPEN PALM during ``what``: block until THUMBS UP (True = do it again) or THUMBS DOWN
+    (False = abort). Without a monitor nothing can resume it -> abort."""
+    print(f"  [Safety] '{what}' interrupted. If it holds an object, it keeps holding it.")
+    return pause_monitor is not None and pause_monitor.checkpoint()
 
 
 def _verify_object_moved(
@@ -308,16 +328,57 @@ def find_closest_object(
 PARK_POSE = Path(__file__).resolve().parents[1] / "poses" / "park.json"
 
 
+def attach_palm_listen(robot, gestures, q_home, *, listen_pose: str = "listen", sim: bool = False,
+                       cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
+    """Palm dialogue arm moves: OPEN PALM -> arm to ``poses/<listen_pose>.json`` (towards the person), back to idle
+    (cancel / thumbs down / timeout / start of every wait) -> arm to ``q_home`` (where the program started).
+    Call this AFTER the handshake: the handshake's own open palm must not move the arm here."""
+    if not hasattr(gestures, "on_wake"):
+        return
+    from tasks.hard_code_per_object import _wait_move
+    from tasks.handshake import resolve_offer_joints
+
+    q_listen = None
+    try:  # same >= 10 deg joint-limit check as the handshake pose
+        q_listen = resolve_offer_joints(robot, robot.robot, offer_pose=listen_pose, sim=sim)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [Gesture] no listen pose ({exc}); open palm won't move the arm.")
+    q_home = np.asarray(q_home, float)
+
+    def go(q, what: str) -> None:
+        if q is None:
+            return
+        if float(np.max(np.abs(np.asarray(robot.get_joint_configuration()) - q))) < np.radians(0.5):
+            return  # already there
+        print(f"  [Gesture] arm -> {what}")
+        _wait_move(robot.move_to_joint_configuration(np.asarray(q), joint_speed=cfg.joint_speed), what,
+                   cfg.move_timeout_s)
+
+    gestures.on_wake = lambda: go(q_listen, f"listen pose ({listen_pose})")
+    gestures.on_idle = lambda: go(q_home, "start pose")
+
+
 def make_park_fn(
     robot,
     cfg: ScrapeGraspConfig,
     *,
     get_obstacles_fn: Callable[[], dict[str, ObjectPose]] | None = None,
     get_table_z_fn: Callable[[], float] | None = None,
+    home_q=None,
 ) -> Callable[[], None] | None:
-    """MoveJ (collision-free) to poses/park.json out of camera view before rescans; None if no robot / pose."""
+    """MoveJ (collision-free) before every rescan: to ``home_q`` (the start pose) if given, else poses/park.json."""
     if robot is None:
         return None
+    if home_q is not None:
+        q_home = np.asarray(home_q, dtype=float)
+
+        def home() -> None:
+            print("  [Vision] back to the start pose before rescanning")
+            obs = get_obstacles_fn() if get_obstacles_fn is not None else None
+            tz = float(get_table_z_fn()) if get_table_z_fn is not None else -0.0703
+            move_to_joint_safe(robot, q_home, tz, obs, cfg, step_name="start_pose", fingers_open=True)
+
+        return home
     if not PARK_POSE.exists():
         print(f"  [Vision] WARNING: {PARK_POSE.name} missing -> rescans happen with the arm wherever it is "
               "(record one out of camera view: uv run python scripts/fairino_teach.py record park)")
@@ -391,43 +452,50 @@ def set_the_table(
                 print(f"  [Skip] No set-table target configured for '{label}'.")
                 continue
 
-            from_pose = current_poses[label] = refresh_pose(rescan_fn, park_fn, label, current_poses[label])
-            to_pose = targets[label]
-            ond_at_target = (
-                "onderleggertje" in current_poses
-                and float(np.linalg.norm(current_poses["onderleggertje"].xy - to_pose.xy)) <= 0.04
-            )
-            place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and ond_at_target) else 0.0
-
-            print(f"\n-> Placing {label} at ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
-                  + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
-            for attempt in range(2):
+            while True:
                 try:
-                    mv_kw: dict[str, Any] = {
-                        "place_stack_z_m": place_stack_z,
-                        "cfg": cfg,
-                        "close_fn": close_fn,
-                        "dry_run": dry_run,
-                        "scene_tracker": scene_tracker,
-                        "obstacles": current_poses,
-                    }
-                    if verify_grab_fn is not None:
-                        mv_kw["verify_grab_fn"] = verify_grab_fn
-                    moved = move_object(robot, gripper, label, from_pose, to_pose, table_z, **mv_kw)
-                except RuntimeError as exc:
-                    print(f"  [Error] Could not place '{label}': {exc}. Skipping to next item.")
-                    moved = False
+                    from_pose = current_poses[label] = refresh_pose(rescan_fn, park_fn, label, current_poses[label])
+                    to_pose = targets[label]
+                    ond_at_target = (
+                        "onderleggertje" in current_poses
+                        and float(np.linalg.norm(current_poses["onderleggertje"].xy - to_pose.xy)) <= 0.04
+                    )
+                    place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and ond_at_target) else 0.0
+
+                    print(f"\n-> Placing {label} at ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
+                          + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
+                    for attempt in range(2):
+                        try:
+                            mv_kw: dict[str, Any] = {
+                                "place_stack_z_m": place_stack_z,
+                                "cfg": cfg,
+                                "close_fn": close_fn,
+                                "dry_run": dry_run,
+                                "scene_tracker": scene_tracker,
+                                "obstacles": current_poses,
+                            }
+                            if verify_grab_fn is not None:
+                                mv_kw["verify_grab_fn"] = verify_grab_fn
+                            moved = move_object(robot, gripper, label, from_pose, to_pose, table_z, **mv_kw)
+                        except RuntimeError as exc:
+                            print(f"  [Error] Could not place '{label}': {exc}. Skipping to next item.")
+                            moved = False
+                            break
+                        if not moved or dry_run or verify_rescan_fn is None:
+                            break
+                        ok, obs = _verify_object_moved(verify_rescan_fn, label, from_pose, to_pose)
+                        if ok:
+                            break
+                        if attempt == 0:
+                            print(f"  [Verify] '{label}' still near start ({obs.x:+.3f}, {obs.y:+.3f}) — retrying grasp once!")
+                            from_pose = obs or from_pose
+                    if moved:
+                        current_poses[label] = to_pose
                     break
-                if not moved or dry_run or verify_rescan_fn is None:
-                    break
-                ok, obs = _verify_object_moved(verify_rescan_fn, label, from_pose, to_pose)
-                if ok:
-                    break
-                if attempt == 0:
-                    print(f"  [Verify] '{label}' still near start ({obs.x:+.3f}, {obs.y:+.3f}) — retrying grasp once!")
-                    from_pose = obs or from_pose
-            if moved:
-                current_poses[label] = to_pose
+                except MotionInterrupted:
+                    if not _retry_after_stop(pause_monitor, label):
+                        print("  [Safety] Aborting set_the_table on user gesture.")
+                        return
 
         if "lid" in current_poses and "coffee_cup" in current_poses and not _is_lid_on_cup(current_poses):
             if pause_monitor is None or pause_monitor.checkpoint():
@@ -440,6 +508,9 @@ def set_the_table(
                         cfg=cfg, close_fn=close_fn, dry_run=dry_run, scene_tracker=scene_tracker,
                         obstacles=current_poses,
                     )
+                except MotionInterrupted:
+                    _retry_after_stop(pause_monitor, "lid")  # either way: lid skipped this time
+                    return
                 except RuntimeError as exc:
                     print(f"  [Error] Could not put lid on coffee_cup: {exc}. Skipping lid.")
                 else:
@@ -465,8 +536,10 @@ def handle_interactive_taps(
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
     verify_grab_fn: Callable[[], list] | None = None,
+    pause_monitor: OpenPalmPauseMonitor | None = None,
 ) -> None:
-    """Wait for hand gestures: point moves the closest object to a second point; thumbs up ends."""
+    """Wait for hand gestures: point selects the closest object, point again = destination, thumbs up = move it
+    (open palm stops the arm). Thumbs up without a selection ends (-> cleanup)."""
     print("\n=== STEP 2: INTERACTIVE MODE (point to move an object, thumbs up to clean up) ===")
     if hasattr(gestures, "set_objects"):
         gestures.set_objects(current_poses, table_z, footprints)
@@ -484,70 +557,67 @@ def handle_interactive_taps(
                 print(f"\n  [Gesture] No object within {max_pick_dist_m:.2f} m of ({event.xy[0]:+.3f}, {event.xy[1]:+.3f}) — try again.")
                 continue
             from_pose = current_poses[label]
-            pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and _is_plate_on_onderlegger(current_poses)) else 0.0
-
-            print(f"\n  [Gesture] {event.kind.upper()} at ({event.xy[0]:+.3f}, {event.xy[1]:+.3f}) -> closest object is '{label}'")
+            print(f"\n  [Gesture] {event.kind.upper()} at ({event.xy[0]:+.3f}, {event.xy[1]:+.3f}) -> selected '{label}'"
+                  " (arm waits: POINT where it should go, then THUMBS UP)")
+            # 2nd point = destination, THUMBS UP confirms (THUMBS DOWN / OPEN PALM / timeout = cancel)
             try:
-                grab_kw: dict[str, Any] = {
-                    "stack_z_m": pick_stack_z,
-                    "cfg": cfg,
-                    "close_fn": close_fn,
-                    "dry_run": dry_run,
-                    "scene_tracker": scene_tracker,
-                    "obstacles": current_poses,
-                }
-                if verify_grab_fn is not None:
-                    grab_kw["verify_grab_fn"] = verify_grab_fn
-                grasp_plan = grab_object(robot, gripper, label, from_pose, table_z, **grab_kw)
-            except RuntimeError as exc:
-                print(f"  [Error] Grab refused for '{label}': {exc}. Pick another spot.")
+                drop_xy = gestures.wait_for_drop_xy(label=label)
+            except TypeError:  # gesture source without the label argument
+                drop_xy = gestures.wait_for_drop_xy()
+            if drop_xy is None:
+                print(f"  [Gesture] Cancelled — '{label}' stays where it is.")
                 continue
-            if grasp_plan is None:
-                continue
-
-            while True:
-                drop_xy = gestures.wait_for_drop_xy() if hasattr(gestures, "wait_for_drop_xy") else gestures.wait_for_triple_tap()
-                if drop_xy is None:
-                    print(f"  [Gesture] Drop cancelled — returning '{label}' back to ({from_pose.x:+.3f}, {from_pose.y:+.3f})")
-                    try:
-                        drop_held_object(
-                            robot, gripper, grasp_plan, from_pose, table_z,
-                            stack_z_m=pick_stack_z, cfg=cfg, dry_run=dry_run,
-                            scene_tracker=scene_tracker, obstacles=current_poses,
-                        )
-                    except RuntimeError as exc:
-                        print(f"  [Error] Could not return '{label}': {exc}")
-                    break
-
-                print(f"  [Gesture] Drop target at ({drop_xy[0]:+.3f}, {drop_xy[1]:+.3f}) -> dropping '{label}'")
-                to_pose = ObjectPose(x=float(drop_xy[0]), y=float(drop_xy[1]), yaw=from_pose.yaw)
-                place_stack_z = (
-                    PLATE_ON_ONDERLEGGER_Z_M
-                    if (
-                        label == "paper_plate"
-                        and "onderleggertje" in current_poses
-                        and float(np.linalg.norm(to_pose.xy - current_poses["onderleggertje"].xy)) <= 0.04
-                    )
-                    else 0.0
+            to_pose = ObjectPose(x=float(drop_xy[0]), y=float(drop_xy[1]), yaw=from_pose.yaw)
+            pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and _is_plate_on_onderlegger(current_poses)) else 0.0
+            place_stack_z = (
+                PLATE_ON_ONDERLEGGER_Z_M
+                if (
+                    label == "paper_plate"
+                    and "onderleggertje" in current_poses
+                    and float(np.linalg.norm(to_pose.xy - current_poses["onderleggertje"].xy)) <= 0.04
                 )
-                try:
-                    drop_held_object(
-                        robot, gripper, grasp_plan, to_pose, table_z,
-                        stack_z_m=place_stack_z, cfg=cfg, dry_run=dry_run,
-                        scene_tracker=scene_tracker, obstacles=current_poses,
-                    )
-                except RuntimeError as exc:
-                    print(f"  [Error] Drop spot unreachable ({exc}). Point elsewhere or thumbs down to cancel.")
-                    continue
-                if footprints is not None and label in footprints:
-                    footprints[label] = footprints[label] + (to_pose.xy - from_pose.xy)
-                lid_rode_along = (label == "coffee_cup" and _is_lid_on_cup(current_poses))
-                current_poses[label] = to_pose
-                if lid_rode_along:
-                    current_poses["lid"] = to_pose
-                if hasattr(gestures, "set_objects"):
-                    gestures.set_objects(current_poses, table_z, footprints)
-                break
+                else 0.0
+            )
+            lid_rode_along = (label == "coffee_cup" and _is_lid_on_cup(current_poses))
+            print(f"  [Gesture] Moving '{label}' to ({to_pose.x:+.3f}, {to_pose.y:+.3f})  (OPEN PALM = stop)")
+            moved = False
+            if pause_monitor is not None:
+                pause_monitor.set_armed(True)
+            try:
+                while True:
+                    try:
+                        mv_kw = {
+                            "pick_stack_z_m": pick_stack_z,
+                            "place_stack_z_m": place_stack_z,
+                            "cfg": cfg,
+                            "close_fn": close_fn,
+                            "dry_run": dry_run,
+                            "scene_tracker": scene_tracker,
+                            "obstacles": current_poses,
+                        }
+                        if verify_grab_fn is not None:
+                            mv_kw["verify_grab_fn"] = verify_grab_fn
+                        moved = move_object(robot, gripper, label, from_pose, to_pose, table_z, **mv_kw)
+                        break
+                    except MotionInterrupted:
+                        if not _retry_after_stop(pause_monitor, label):
+                            print("  [Safety] Move aborted -> back to idle.")
+                            break
+                    except RuntimeError as exc:
+                        print(f"  [Error] Can't move '{label}' there: {exc}. Try another spot.")
+                        break
+            finally:
+                if pause_monitor is not None:
+                    pause_monitor.set_armed(False)
+            if not moved:
+                continue
+            if footprints is not None and label in footprints:
+                footprints[label] = footprints[label] + (to_pose.xy - from_pose.xy)
+            current_poses[label] = to_pose
+            if lid_rode_along:
+                current_poses["lid"] = to_pose
+            if hasattr(gestures, "set_objects"):
+                gestures.set_objects(current_poses, table_z, footprints)
 
 
 handle_interactive_gestures = handle_interactive_taps
@@ -588,21 +658,28 @@ def clean_the_table(
             print(f"\n-> Returning {label} to start position ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
                   + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
             lid_rode_along = (label == "coffee_cup" and _is_lid_on_cup(current_poses))
-            try:
-                mv_kw = {
-                    "pick_stack_z_m": pick_stack_z,
-                    "cfg": cfg,
-                    "close_fn": close_fn,
-                    "dry_run": dry_run,
-                    "scene_tracker": scene_tracker,
-                    "obstacles": current_poses,
-                }
-                if verify_grab_fn is not None:
-                    mv_kw["verify_grab_fn"] = verify_grab_fn
-                moved = move_object(robot, gripper, label, from_pose, to_pose, table_z, **mv_kw)
-            except RuntimeError as exc:
-                print(f"  [Error] Could not return '{label}': {exc}. Continuing cleanup.")
-                continue
+            moved = False
+            while True:
+                try:
+                    mv_kw = {
+                        "pick_stack_z_m": pick_stack_z,
+                        "cfg": cfg,
+                        "close_fn": close_fn,
+                        "dry_run": dry_run,
+                        "scene_tracker": scene_tracker,
+                        "obstacles": current_poses,
+                    }
+                    if verify_grab_fn is not None:
+                        mv_kw["verify_grab_fn"] = verify_grab_fn
+                    moved = move_object(robot, gripper, label, from_pose, to_pose, table_z, **mv_kw)
+                    break
+                except MotionInterrupted:
+                    if not _retry_after_stop(pause_monitor, label):
+                        print("  [Safety] Aborting cleanup on user gesture.")
+                        return
+                except RuntimeError as exc:
+                    print(f"  [Error] Could not return '{label}': {exc}. Continuing cleanup.")
+                    break
             if moved:
                 current_poses[label] = to_pose
                 if lid_rode_along:
@@ -632,7 +709,9 @@ class TableDemoPipeline:
         verify_rescan: bool = False,
         rescan_each_move: bool = True,
         verify_pick: bool = True,
+        home_q=None,
     ) -> None:
+        self.home_q = home_q  # start pose: the arm returns here + rescans before every pick
         self.robot = robot
         self.rescan_each_move = rescan_each_move
         self.verify_pick = verify_pick
@@ -645,7 +724,7 @@ class TableDemoPipeline:
         self.dry_run = dry_run
         self.bus = bus
         self.verify_rescan = verify_rescan
-        self.pause_monitor = OpenPalmPauseMonitor(bus) if bus is not None else None
+        self.pause_monitor = OpenPalmPauseMonitor(bus, robot=robot) if bus is not None else None
         self.phase = "idle"
         self.start_poses: dict[str, ObjectPose] = {}
         self.current_poses: dict[str, ObjectPose] = {}
@@ -690,6 +769,7 @@ class TableDemoPipeline:
                 self.cfg,
                 get_obstacles_fn=lambda: self.current_poses,
                 get_table_z_fn=lambda: self.table_z,
+                home_q=self.home_q,
             )
             if (self.rescan_each_move and not self.dry_run)
             else None
@@ -716,7 +796,7 @@ class TableDemoPipeline:
             handle_interactive_taps(
                 self.robot, self.gripper, self.current_poses, self.table_z, self.gestures,
                 footprints=footprints, cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
-                scene_tracker=tracker, verify_grab_fn=verify_grab_fn,
+                scene_tracker=tracker, verify_grab_fn=verify_grab_fn, pause_monitor=self.pause_monitor,
             )
 
             self._transition("cleanup")
@@ -986,6 +1066,9 @@ def main() -> None:
                    help="with --sim: reset/spawn the 4-object challenge set on the simulated table before starting")
     p.add_argument("--handshake", action="store_true", help="start with open-palm handshake in drag mode")
     p.add_argument("--offer-pose", default="handshake", help="poses/<name>.json for --handshake (default handshake)")
+    p.add_argument("--listen-pose", default="listen",
+                   help="poses/<name>.json: OPEN PALM moves the arm here, idle goes back to the start pose "
+                        "(record: scripts/fairino_teach.py record listen --drag; 'none' = off)")
     p.add_argument("--shake-timeout", type=float, default=20.0, help="seconds without shake before returning (default 20)")
     p.add_argument("--payload", type=float, default=None, help="gripper mass [kg] for --handshake drag mode")
     p.add_argument("--cog", type=float, nargs=3, default=[0.0, 0.0, 50.0], help="payload CoM [mm] from flange")
@@ -1179,6 +1262,7 @@ def main() -> None:
                 SceneObjectTracker(None, float(preview_objs[0].table_z)).set_all_resting(preview_poses)
 
             with armed(sdk, args.speed, gripper):
+                q_home = np.asarray(robot.get_joint_configuration())  # idle pose = where the program started
                 if args.handshake:
                     from tasks.handshake import run_handshake
 
@@ -1195,6 +1279,9 @@ def main() -> None:
                         friction=args.friction,
                     )
                 live_verify = not args.no_verify_pick and not args.from_json and not args.fake_detections
+                robot = InterruptibleRobot(robot)  # OPEN PALM can stop it mid-move (handshake keeps the raw arm)
+                if gestures is not None and args.listen_pose != "none":
+                    attach_palm_listen(robot, gestures, q_home, listen_pose=args.listen_pose, sim=args.sim, cfg=cfg)
                 if args.watch:
                     watch_and_move_objects(
                         robot, gripper, get_objects, poll_interval_s=args.watch_interval, cfg=cfg, bus=bus,
@@ -1204,7 +1291,7 @@ def main() -> None:
                     TableDemoPipeline(
                         robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus,
                         verify_rescan=args.verify_rescan, rescan_each_move=not args.no_rescan,
-                        verify_pick=live_verify,
+                        verify_pick=live_verify, home_q=q_home,
                     ).run()
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")

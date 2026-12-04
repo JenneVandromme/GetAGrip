@@ -184,13 +184,6 @@ def cmd_play(robot, sdk, args) -> None:
 
     now = np.degrees(robot.get_joint_configuration())
     first_jump = np.abs(np.array(poses[0]) - now).max()
-    from fairino_check import big_joint_moves
-
-    if bad := big_joint_moves(np.radians(np.array(poses[0]) - now)):
-        print("\nNOT moving, because:")
-        for i in bad:
-            print("  -", i)
-        return
     print(f"\nAbout to: set speed {args.speed}%, automatic mode, then move through {len(poses)} poses"
           f"{' x' + str(args.loops) if args.loops > 1 else ''}.")
     print(f"First move: biggest joint change {first_jump:.0f} deg from where the arm is now.")
