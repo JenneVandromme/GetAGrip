@@ -206,6 +206,9 @@ def move_object(
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
     obstacles: dict[str, ObjectPose] | None = None,
+    verify_grab_fn: Callable[[], list] | None = None,
+    max_pick_retries: int = 2,
+    verify_kw: dict | None = None,
 ) -> bool:
     """Grab ``label`` at ``from_pose`` and drop it at ``to_pose``. Returns True if moved, False if skipped."""
     return _exec_move_object(
@@ -224,6 +227,9 @@ def move_object(
         obstacles=obstacles,
         grab_fn=grab_object,
         drop_fn=drop_held_object,
+        verify_grab_fn=verify_grab_fn,
+        max_pick_retries=max_pick_retries,
+        verify_kw=verify_kw,
     )
 
 
@@ -365,6 +371,7 @@ def set_the_table(
     scene_tracker: SceneObjectTracker | None = None,
     pause_monitor: OpenPalmPauseMonitor | None = None,
     verify_rescan_fn: Callable[[], list] | None = None,
+    verify_grab_fn: Callable[[], list] | None = None,
     rescan_fn: Callable[[], list] | None = None,
     park_fn: Callable[[], None] | None = None,
 ) -> None:
@@ -396,11 +403,17 @@ def set_the_table(
                   + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
             for attempt in range(2):
                 try:
-                    moved = move_object(
-                        robot, gripper, label, from_pose, to_pose, table_z,
-                        place_stack_z_m=place_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-                        scene_tracker=scene_tracker, obstacles=current_poses,
-                    )
+                    mv_kw: dict[str, Any] = {
+                        "place_stack_z_m": place_stack_z,
+                        "cfg": cfg,
+                        "close_fn": close_fn,
+                        "dry_run": dry_run,
+                        "scene_tracker": scene_tracker,
+                        "obstacles": current_poses,
+                    }
+                    if verify_grab_fn is not None:
+                        mv_kw["verify_grab_fn"] = verify_grab_fn
+                    moved = move_object(robot, gripper, label, from_pose, to_pose, table_z, **mv_kw)
                 except RuntimeError as exc:
                     print(f"  [Error] Could not place '{label}': {exc}. Skipping to next item.")
                     moved = False
@@ -451,6 +464,7 @@ def handle_interactive_taps(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
+    verify_grab_fn: Callable[[], list] | None = None,
 ) -> None:
     """Wait for hand gestures: point moves the closest object to a second point; thumbs up ends."""
     print("\n=== STEP 2: INTERACTIVE MODE (point to move an object, thumbs up to clean up) ===")
@@ -474,11 +488,17 @@ def handle_interactive_taps(
 
             print(f"\n  [Gesture] {event.kind.upper()} at ({event.xy[0]:+.3f}, {event.xy[1]:+.3f}) -> closest object is '{label}'")
             try:
-                grasp_plan = grab_object(
-                    robot, gripper, label, from_pose, table_z,
-                    stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-                    scene_tracker=scene_tracker, obstacles=current_poses,
-                )
+                grab_kw: dict[str, Any] = {
+                    "stack_z_m": pick_stack_z,
+                    "cfg": cfg,
+                    "close_fn": close_fn,
+                    "dry_run": dry_run,
+                    "scene_tracker": scene_tracker,
+                    "obstacles": current_poses,
+                }
+                if verify_grab_fn is not None:
+                    grab_kw["verify_grab_fn"] = verify_grab_fn
+                grasp_plan = grab_object(robot, gripper, label, from_pose, table_z, **grab_kw)
             except RuntimeError as exc:
                 print(f"  [Error] Grab refused for '{label}': {exc}. Pick another spot.")
                 continue
@@ -545,6 +565,7 @@ def clean_the_table(
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
     pause_monitor: OpenPalmPauseMonitor | None = None,
+    verify_grab_fn: Callable[[], list] | None = None,
     rescan_fn: Callable[[], list] | None = None,
     park_fn: Callable[[], None] | None = None,
 ) -> None:
@@ -568,11 +589,17 @@ def clean_the_table(
                   + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
             lid_rode_along = (label == "coffee_cup" and _is_lid_on_cup(current_poses))
             try:
-                moved = move_object(
-                    robot, gripper, label, from_pose, to_pose, table_z,
-                    pick_stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-                    scene_tracker=scene_tracker, obstacles=current_poses,
-                )
+                mv_kw = {
+                    "pick_stack_z_m": pick_stack_z,
+                    "cfg": cfg,
+                    "close_fn": close_fn,
+                    "dry_run": dry_run,
+                    "scene_tracker": scene_tracker,
+                    "obstacles": current_poses,
+                }
+                if verify_grab_fn is not None:
+                    mv_kw["verify_grab_fn"] = verify_grab_fn
+                moved = move_object(robot, gripper, label, from_pose, to_pose, table_z, **mv_kw)
             except RuntimeError as exc:
                 print(f"  [Error] Could not return '{label}': {exc}. Continuing cleanup.")
                 continue
@@ -604,9 +631,11 @@ class TableDemoPipeline:
         bus=None,
         verify_rescan: bool = False,
         rescan_each_move: bool = True,
+        verify_pick: bool = True,
     ) -> None:
         self.robot = robot
         self.rescan_each_move = rescan_each_move
+        self.verify_pick = verify_pick
         self.gripper = gripper
         self.get_objects_fn = get_objects_fn
         self.gestures = gestures or TerminalGesturePlaceholder()
@@ -650,6 +679,11 @@ class TableDemoPipeline:
 
         tracker = SceneObjectTracker(self.robot, self.table_z) if not self.dry_run else None
         rescan_fn = self.get_objects_fn if self.rescan_each_move else None
+        verify_grab_fn = (
+            self.get_objects_fn
+            if (self.verify_pick and self.rescan_each_move and not self.dry_run)
+            else None
+        )
         park_fn = (
             make_park_fn(
                 self.robot,
@@ -670,6 +704,7 @@ class TableDemoPipeline:
                 cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
                 pause_monitor=self.pause_monitor,
                 verify_rescan_fn=self.get_objects_fn if self.verify_rescan else None,
+                verify_grab_fn=verify_grab_fn,
                 rescan_fn=rescan_fn, park_fn=park_fn,
             )
             if footprints:
@@ -680,14 +715,16 @@ class TableDemoPipeline:
             self._transition("interactive")
             handle_interactive_taps(
                 self.robot, self.gripper, self.current_poses, self.table_z, self.gestures,
-                footprints=footprints, cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
+                footprints=footprints, cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
+                scene_tracker=tracker, verify_grab_fn=verify_grab_fn,
             )
 
             self._transition("cleanup")
             clean_the_table(
                 self.robot, self.gripper, self.current_poses, self.start_poses, self.table_z,
                 cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
-                pause_monitor=self.pause_monitor, rescan_fn=rescan_fn, park_fn=park_fn,
+                pause_monitor=self.pause_monitor, verify_grab_fn=verify_grab_fn,
+                rescan_fn=rescan_fn, park_fn=park_fn,
             )
         finally:
             if tracker is not None:
@@ -711,6 +748,7 @@ def watch_and_move_objects(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     bus=None,
+    verify_pick: bool = True,
 ) -> int:
     """Continuously poll ``get_objects_fn()`` and move any out-of-place object to ``targets[label]``."""
     from robot.transforms import wrap_half_turn
@@ -814,6 +852,7 @@ def watch_and_move_objects(
                     dry_run=dry_run,
                     scene_tracker=tracker,
                     obstacles=detected_poses,
+                    verify_grab_fn=get_objects_fn if (verify_pick and not dry_run) else None,
                 )
             except RuntimeError as exc:
                 print(f"  [Watch] Could not move '{lbl}' from ({ox:+.3f}, {oy:+.3f}) m: {exc}")
@@ -923,6 +962,8 @@ def main() -> None:
                    help="with --sim: drive the real physical MEGAGRIPPER over BLE alongside the simulated arm!")
     p.add_argument("--no-rescan", action="store_true",
                    help="do NOT park + rescan before every pick (default: look again before each move)")
+    p.add_argument("--no-verify-pick", action="store_true",
+                   help="disable post-lift camera check and alternate-side retry after each grab")
     p.add_argument("--verify-rescan", action="store_true",
                    help="re-scan vision after each set_table move and retry once if an object did not move")
     p.add_argument("--gripper-name", default="MEGAGRIPPER", help="Halberd BLE name (default MEGAGRIPPER)")
@@ -1153,14 +1194,17 @@ def main() -> None:
                         cog=args.cog,
                         friction=args.friction,
                     )
+                live_verify = not args.no_verify_pick and not args.from_json and not args.fake_detections
                 if args.watch:
                     watch_and_move_objects(
-                        robot, gripper, get_objects, poll_interval_s=args.watch_interval, cfg=cfg, bus=bus
+                        robot, gripper, get_objects, poll_interval_s=args.watch_interval, cfg=cfg, bus=bus,
+                        verify_pick=live_verify,
                     )
                 else:
                     TableDemoPipeline(
                         robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus,
                         verify_rescan=args.verify_rescan, rescan_each_move=not args.no_rescan,
+                        verify_pick=live_verify,
                     ).run()
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
