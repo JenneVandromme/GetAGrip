@@ -248,22 +248,28 @@ class ObjectLocator:
     def __init__(self, camera="zed:wendyos-hackathon-device-16.local", calib=None, seg: str = "yoloe",
                  seg_kw: dict | None = None, background=None, min_confidence: float | None = None,
                  frames: int = 3, min_hits: int | None = None, match_radius_m: float = 0.06,
-                 **locator_kw):
+                 roi="auto", **locator_kw):
         from vision.calibration import DEFAULT_CALIB, TableCalibration
         from vision.camera import open_camera
         from vision.locate import DEFAULT_BACKGROUND, Background, Locator
+        from vision.roi import load_optional_roi, parse_roi
 
         self._own_cam = isinstance(camera, str)
         self.cam = open_camera(camera) if self._own_cam else camera
         self._is_sim = bool(getattr(self.cam, "is_fairino_sim", False))
         self._workspace = locator_kw.get("workspace")
         if min_confidence is None:
-            min_confidence = float((seg_kw or {}).get("conf", 0.25))
+            min_confidence = float((seg_kw or {}).get("conf", 0.35))
         self.min_confidence = float(min_confidence)
         self.frames = max(1, int(frames))
         self.min_hits = min_hits
         self.match_radius_m = float(match_radius_m)
         self.last_image, self.last_detections = None, []
+        if roi == "auto":
+            auto_ok = isinstance(camera, str) or calib is None or isinstance(calib, (str, Path)) or seg == "yoloe"
+            self.roi = load_optional_roi() if auto_ok else None
+        else:
+            self.roi = parse_roi(roi)
 
         if self._is_sim:
             from sim.fairino.sim_objects import SIM_CAM_H, SIM_CAM_W, default_table_z, sim_camera_extrinsics
@@ -296,6 +302,7 @@ class ObjectLocator:
             raise ValueError(f"seg must be 'yoloe', 'background' or a segmenter object, got {seg!r}")
         else:
             segmenter = seg  # anything with segment(bgr) -> [(label, score, mask)], e.g. a fine-tuned model
+        locator_kw.setdefault("roi", self.roi)
         self.locator = Locator(self.calib, bg, segmenter=segmenter, **locator_kw)
 
     def get_objects(self, labels: tuple[str, ...] | None = None, frames: int | None = None,

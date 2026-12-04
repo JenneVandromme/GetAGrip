@@ -84,9 +84,10 @@ class PerceptionNode:
         calib_path: str | Path | None = None,
         hand_calib_path: str | Path | None = None,
         seg: str = "yoloe",
-        conf: float = 0.25,
+        conf: float = 0.35,
         frames: int = 3,
         workspace: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 1.0), (-1.0, 0.8)),
+        roi: Any = "auto",
         enable_objects: bool = True,
         enable_hands: bool = True,
         mirror: bool | None = None,
@@ -100,6 +101,7 @@ class PerceptionNode:
     ) -> None:
         from vision.calibration import DEFAULT_CALIB as DEFAULT_TABLE_CALIB, TableCalibration
         from vision.camera import open_camera, supports_depth
+        from vision.roi import load_optional_roi, parse_roi
 
         self.bus = bus
         self.camera_spec = camera_spec
@@ -117,6 +119,10 @@ class PerceptionNode:
             self.mirror = False
         self.cam = _LockedCameraProxy(raw_cam, self._cam_lock)
         self._has_depth = supports_depth(raw_cam)
+        if roi == "auto":
+            self.roi = None if self._is_sim_cam else load_optional_roi()
+        else:
+            self.roi = parse_roi(roi)
 
         # Load table calibration and/or hand-point homography calibration
         self.table_calib = table_calib
@@ -147,7 +153,7 @@ class PerceptionNode:
                 if DEFAULT_FILE.exists():
                     self.hand_calib = HandPointCalibration.load(DEFAULT_FILE)
 
-        # Keep ObjectLocator (and YOLOE weights) warm in memory
+        # Keep ObjectLocator (and YOLOE weights) warm in memory (ROI applies to objects only, never hands/gestures)
         self.locator: ObjectLocator | None = locator
         if self.locator is None and enable_objects and self.table_calib is not None:
             seg_kw = {"conf": conf} if seg == "yoloe" else None
@@ -158,6 +164,7 @@ class PerceptionNode:
                 seg_kw=seg_kw,
                 frames=self.frames,
                 workspace=self.workspace,
+                roi=self.roi,
             )
 
         # Keep MediaPipe HandDetector + PoseHold warm in memory
@@ -181,7 +188,7 @@ class PerceptionNode:
         self._tracked_poses: dict[str, dict[str, Any]] = {}
         self._tracked_footprints: dict[str, np.ndarray] = {}
         self._tracked_table_z: float = float(getattr(self.table_calib, "table_z", 0.0) or 0.0)
-        self._win = "GetAGrip Perception HUD (s: scan, m: mirror, q: quit)"
+        self._win = "GetAGrip Perception HUD (s: scan, r: roi, m: mirror, q: quit)"
         self._consecutive_read_errors = 0
 
         # Register bus services & subscriptions
@@ -369,6 +376,8 @@ class PerceptionNode:
         from vision.hands import draw_hands
 
         vis = draw_hands(img, hands, boxes=False, depth=depth_disp, K=self.cam.K) if hands else img.copy()
+        if self.roi is not None:
+            self.roi.draw(vis, mirrored=self.mirror)
         with self._state_lock:
             poses = dict(self._tracked_poses)
             footprints = dict(self._tracked_footprints)
@@ -433,6 +442,19 @@ class PerceptionNode:
             return False
         if key == ord("m"):
             self.mirror = not self.mirror
+        elif key == ord("r"):
+            from vision.roi import DEFAULT_ROI, select_roi_interactive
+
+            raw_img = cv2.flip(img, 1) if self.mirror else img
+            new_roi = select_roi_interactive(raw_img)
+            if new_roi is not None:
+                self.roi = new_roi
+                new_roi.save(DEFAULT_ROI)
+                if self.locator is not None:
+                    self.locator.roi = new_roi
+                    if getattr(self.locator, "locator", None) is not None:
+                        self.locator.locator.roi = new_roi
+                print(f"[perception_node] Updated object ROI -> {new_roi.rect} ({DEFAULT_ROI})")
         elif key == ord("s") and self.locator is not None:
             try:
                 objs = self.scan_objects()
@@ -448,9 +470,12 @@ def main() -> None:
     p.add_argument("--calib", default=None, help="table calibration JSON (default vision/calib/table.json)")
     p.add_argument("--hand-calib", default=None, help="hand-point calibration JSON (default vision/calib/hand_point.json)")
     p.add_argument("--seg", default="yoloe", choices=("yoloe", "background"), help="object segmenter (default yoloe)")
-    p.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold (default 0.25)")
+    p.add_argument("--conf", type=float, default=0.35, help="YOLOE confidence threshold (default 0.35)")
     p.add_argument("--frames", type=int, default=3, help="frames to stabilize per object scan (default 3)")
     p.add_argument("--workspace", type=float, nargs=4, default=[-0.8, 0.8, -1.0, 0.8], metavar=("X0", "X1", "Y0", "Y1"))
+    p.add_argument("--roi", type=float, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"),
+                   help="normalized (0..1) object-detection ROI rect (default: vision/calib/roi.json if present)")
+    p.add_argument("--no-roi", action="store_true", help="disable image ROI filter for object detection")
     p.add_argument("--no-objects", action="store_true", help="skip loading YOLOE object locator")
     p.add_argument("--no-hands", action="store_true", help="skip loading MediaPipe hand detector")
     p.add_argument("--no-mirror", action="store_true", help="disable selfie mirroring on webcam")
@@ -461,6 +486,7 @@ def main() -> None:
 
     x0, x1, y0, y1 = args.workspace
     mirror = False if args.no_mirror else (not str(args.camera).startswith("zed"))
+    roi_arg: Any = False if args.no_roi else (tuple(args.roi) if args.roi is not None else "auto")
     with connect_bus(args.bus, name="perception_node") as bus:
         with PerceptionNode(
             bus,
@@ -471,6 +497,7 @@ def main() -> None:
             conf=args.conf,
             frames=args.frames,
             workspace=((x0, x1), (y0, y1)),
+            roi=roi_arg,
             enable_objects=not args.no_objects,
             enable_hands=not args.no_hands,
             mirror=mirror,

@@ -55,7 +55,7 @@ def main() -> None:
                     help="zed (USB 3D, default), zed:<host>, zed-uvc, OpenCV index, replay:<dir>")
     ap.add_argument("--calib", default=str(DEFAULT_CALIB), help="table calibration JSON for 3D object lookup")
     ap.add_argument("--seg", default="yoloe", choices=["yoloe", "background"])
-    ap.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold")
+    ap.add_argument("--conf", type=float, default=0.35, help="YOLOE confidence threshold (default 0.35)")
     ap.add_argument("--no-objects", action="store_true", help="skip ObjectLocator even if calibration exists")
     ap.add_argument("--depth", action="store_true", help="show side-by-side depth panel when available")
     ap.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout [s] for zed:<host>")

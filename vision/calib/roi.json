@@ -1,0 +1,18 @@
+{
+  "rect": [
+    0.32,
+    0.34,
+    0.74,
+    0.96
+  ],
+  "polygon": null,
+  "exclude_rects": [
+    [
+      0.0,
+      0.0,
+      0.36,
+      0.65
+    ]
+  ],
+  "note": "Table object-detection ROI calibrated against second calibration (1c2756e): covers reachable table x in [-0.38..+0.42], y in [-0.68..-0.16] up to +13cm height while excluding robot base, left clutter, top background, and right laptops."
+}

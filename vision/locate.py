@@ -44,14 +44,87 @@ PROTOTYPES = {
 # Physically plausible top height above the table [m] per label. A YOLOE label outside its range is replaced by the
 # nearest prototype among the labels that fit (YOLOE calls lace doilies "plate" at 640 px; depth settles it).
 HEIGHT_RANGE = {
-    "coffee_cup": (0.05, 0.25),
+    "coffee_cup": (0.045, 0.18),
     "paper_plate": (0.012, 0.06),
     "paper_napkin": (0.0, 0.03),
     "onderleggertje": (0.0, 0.012),
     "lid": (0.006, 0.030),
 }
+# Physically plausible table-plane footprint bounds per label: (min_area_m2, max_area_m2, min_short_m, max_long_m).
+SIZE_RANGE = {
+    "coffee_cup": (0.0015, 0.018, 0.035, 0.17),
+    "paper_plate": (0.010, 0.075, 0.10, 0.32),
+    "paper_napkin": (0.008, 0.095, 0.07, 0.42),
+    "onderleggertje": (0.010, 0.085, 0.10, 0.34),
+    "lid": (0.0018, 0.012, 0.04, 0.14),
+}
+# Apparent image-plane metric bounds used by depth-only filters (no table calibration needed):
+# (min_area_m2, max_area_m2, min_max_dim_m, max_max_dim_m)
+APPARENT_SIZE_RANGE = {
+    "coffee_cup": (0.0020, 0.018, 0.055, 0.18),
+    "paper_plate": (0.0050, 0.085, 0.09, 0.35),
+    "paper_napkin": (0.0040, 0.095, 0.07, 0.42),
+    "onderleggertje": (0.0050, 0.085, 0.09, 0.35),
+    "lid": (0.0010, 0.012, 0.035, 0.14),
+}
 # Distance scales per feature (log area, aspect, circularity, height, chroma).
 FEATURE_SCALE = np.array([0.35, 0.25, 0.06, 0.012, 6.0])
+
+
+def fits_object_bounds(label: str, area_m2: float, length: float, width: float, height: float,
+                       *, depth_ok: bool = True, allow_stacked_lid: bool = False) -> bool:
+    """Return True if a measured blob is physically plausible for ``label``."""
+    if depth_ok and label in HEIGHT_RANGE:
+        lo, hi = HEIGHT_RANGE[label]
+        if allow_stacked_lid and label == "lid":
+            hi = 0.16  # lid sitting on top of a coffee cup (~0.10-0.13 m above table)
+        if not (lo <= height <= hi):
+            return False
+    if label in SIZE_RANGE:
+        min_a, max_a, min_w, max_l = SIZE_RANGE[label]
+        if not (min_a <= area_m2 <= max_a and width >= min_w and length <= max_l):
+            return False
+    return True
+
+
+def filter_segments_by_depth(
+    segs: list[tuple[str, float, np.ndarray]],
+    depth: np.ndarray | None,
+    K,
+    *,
+    min_depth_m: float = 0.22,
+    max_depth_m: float = 2.0,
+) -> list[tuple[str, float, np.ndarray]]:
+    """Filter raw segmentation masks by apparent metric size using depth + K (no table calibration required)."""
+    if depth is None or K is None:
+        return segs
+    K_arr = np.asarray(K, float)
+    fx, fy = float(K_arr[0, 0]), float(K_arr[1, 1])
+    if fx <= 1.0 or fy <= 1.0:
+        return segs
+    out: list[tuple[str, float, np.ndarray]] = []
+    for lbl, sc, mask in segs:
+        ys, xs = np.where(mask)
+        if xs.size < 20:
+            continue
+        vals = depth[mask]
+        vals = vals[np.isfinite(vals) & (vals > 0.05) & (vals < 5.0)]
+        if vals.size < 10:
+            continue
+        med_d = float(np.median(vals))
+        if not (min_depth_m <= med_d <= max_depth_m):
+            continue
+        area_m2 = float(mask.sum()) * (med_d / fx) * (med_d / fy)
+        w_m = float(xs.max() - xs.min() + 1) * med_d / fx
+        h_m = float(ys.max() - ys.min() + 1) * med_d / fy
+        max_dim = max(w_m, h_m)
+        bounds = APPARENT_SIZE_RANGE.get(lbl)
+        if bounds is not None:
+            min_a, max_a, min_d, max_d = bounds
+            if not (min_a <= area_m2 <= max_a and min_d <= max_dim <= max_d):
+                continue
+        out.append((lbl, sc, mask))
+    return out
 
 
 def features(d: Detection) -> np.ndarray:
@@ -107,10 +180,13 @@ class Background:
 
 class Locator:
     def __init__(self, calib, background: Background | None = None, prototypes: dict | None = None,
-                 workspace=((-0.8, 1.0), (-1.0, 0.8)), min_height: float = 0.008, max_height: float = 0.30,
-                 color_thresh: float = 18.0, min_area_m2: float = 0.0015, segmenter=None):
+                 workspace=((-0.8, 1.0), (-1.0, 0.8)), min_height: float = 0.008, max_height: float = 0.20,
+                 color_thresh: float = 18.0, min_area_m2: float = 0.0015, segmenter=None,
+                 min_base_radius: float = 0.15, min_depth_coverage: float = 0.15, roi=None):
         if calib.T_base_cam is None:
             raise ValueError("Calibration has no camera pose: run scripts/calibrate_camera.py --camera zed:<host> ...")
+        from vision.roi import parse_roi
+
         self.T = np.asarray(calib.T_base_cam, float)
         self.table_z = calib.table_z
         self.bg = background
@@ -118,6 +194,18 @@ class Locator:
         self.workspace, self.min_height, self.max_height = workspace, min_height, max_height
         self.color_thresh, self.min_area_m2 = color_thresh, min_area_m2
         self.segmenter = segmenter  # e.g. vision.learned.YoloeSegmenter: labels + instance masks (splits touching objects)
+        self.min_base_radius = float(min_base_radius)
+        self.min_depth_coverage = float(min_depth_coverage)
+        self.roi = parse_roi(roi)
+
+    def _in_workspace(self, P, plane_xy) -> np.ndarray:
+        (x0, x1), (y0, y1) = self.workspace
+        px = np.where(np.isfinite(P[..., 0]), P[..., 0], plane_xy[..., 0])
+        py = np.where(np.isfinite(P[..., 1]), P[..., 1], plane_xy[..., 1])
+        in_ws = (px > x0) & (px < x1) & (py > y0) & (py < y1)
+        if self.min_base_radius > 0:
+            in_ws &= (px * px + py * py) >= (self.min_base_radius ** 2)
+        return in_ws
 
     def geometry(self, depth: np.ndarray, K) -> tuple[np.ndarray, np.ndarray]:
         """Per pixel: robot-frame xyz from depth (NaN if invalid), and xy where the ray hits the table plane."""
@@ -139,10 +227,10 @@ class Locator:
         fg = raised.copy()
         if self.bg is not None:
             fg |= np.linalg.norm(lab - self.bg.lab, axis=-1) > self.color_thresh
-        (x0, x1), (y0, y1) = self.workspace
-        x, y = plane_xy[..., 0], plane_xy[..., 1]
-        fg &= (x > x0) & (x < x1) & (y > y0) & (y < y1)
+        fg &= self._in_workspace(P, plane_xy)
         fg &= ~(hgt >= self.max_height)  # the arm, people's hands, ...
+        if self.roi is not None:
+            fg &= self.roi.mask(lab.shape[:2])
         m = fg.astype(np.uint8) * 255
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
@@ -150,11 +238,17 @@ class Locator:
 
     def blobs(self, bgr, lab, P, plane_xy, hgt) -> list[tuple[str | None, float, np.ndarray]]:
         """(label or None, score, bool mask) per object: from the segmentation model, else from the background diff."""
-        (x0, x1), (y0, y1) = self.workspace
-        x, y = plane_xy[..., 0], plane_xy[..., 1]
-        in_ws = (x > x0) & (x < x1) & (y > y0) & (y < y1)
+        in_ws = self._in_workspace(P, plane_xy)
         if self.segmenter is not None:
-            return [(lbl, sc, m & in_ws) for lbl, sc, m in self.segmenter.segment(bgr)]
+            import inspect
+
+            if self.roi is not None and "roi" in inspect.signature(self.segmenter.segment).parameters:
+                segs = self.segmenter.segment(bgr, roi=self.roi)
+            else:
+                segs = self.segmenter.segment(bgr)
+                if self.roi is not None:
+                    segs = self.roi.filter_segments(segs, bgr.shape[:2])
+            return [(lbl, sc, m & in_ws) for lbl, sc, m in segs]
         mask, _ = self.foreground(lab, P, plane_xy)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         out = []
@@ -213,7 +307,16 @@ class Locator:
             return None
         h = hgt[blob]
         with np.errstate(invalid="ignore"):
-            valid = np.isfinite(h) & (h > -0.02) & (h < self.max_height)
+            finite = np.isfinite(h)
+            if finite.sum() > 20:
+                if float((h[finite] >= self.max_height).mean()) > 0.25:
+                    return None  # tall object (robot arm, person, monitor)
+                if float((h[finite] <= -0.04).mean()) > 0.40:
+                    return None  # below the table surface
+            valid = finite & (h > -0.02) & (h < self.max_height)
+        depth_cov = float(valid.mean())
+        if self.min_depth_coverage > 0 and np.isfinite(hgt).any() and depth_cov < self.min_depth_coverage:
+            return None  # reject depth-blind close-range/specular clutter
         h_top = float(np.clip(np.percentile(h[valid], 95), 0, None)) if valid.sum() > 20 else 0.0
         # xy per pixel: measured 3D point where depth is good, else the table-plane hit (flat objects)
         xy = plane_xy[blob].copy()
@@ -230,6 +333,11 @@ class Locator:
         # centre: for tall objects use the top (cup rim), not the side wall
         top = xy if h_top < 0.03 else P[blob][valid & (h > 0.5 * h_top), :2]
         (cx, cy), _, _ = cv2.minAreaRect((top if len(top) > 20 else xy).astype(np.float32))
+        (x0, x1), (y0, y1) = self.workspace
+        if not (x0 < cx < x1 and y0 < cy < y1):
+            return None
+        if self.min_base_radius > 0 and float(np.hypot(cx, cy)) < self.min_base_radius:
+            return None
         _, (fw, fh), fang = cv2.minAreaRect(hull)
         long_, short = (fw, fh) if fw >= fh else (fh, fw)
         long_axis = np.radians(fang) if fw >= fh else np.radians(fang + 90)
@@ -241,14 +349,21 @@ class Locator:
         d.height, d.polygon = h_top, hull.reshape(-1, 2)
         d.chroma = float(np.median(np.linalg.norm(lab[blob][:, 1:] - 128, axis=1)))
         d.area_m2, d.circularity = area, float(4 * np.pi * area / per**2) if per > 0 else 0.0
-        d.model_label, d.depth_coverage = label, float(valid.mean())
-        lo, hi = HEIGHT_RANGE.get(label, (-1, 1)) if label else (-1, 1)
+        d.model_label, d.depth_coverage = label, depth_cov
         depth_ok = d.depth_coverage > 0.5  # don't overrule the model on depth holes
-        if label is None or (depth_ok and not lo <= h_top <= hi):
-            ok = [k for k in self.protos if not (k in HEIGHT_RANGE and not HEIGHT_RANGE[k][0] <= h_top <= HEIGHT_RANGE[k][1])]
-            self.classify(d, ok or None)
-            if label is not None:
-                d.score = score  # keep the model's detection score; SeenObject.relabelled flags the change
+        if label is None:
+            ok = [k for k in self.protos if fits_object_bounds(k, area, long_, short, h_top, depth_ok=depth_ok)]
+            if not ok:
+                return None
+            self.classify(d, ok)
+        elif not fits_object_bounds(label, area, long_, short, h_top, depth_ok=depth_ok, allow_stacked_lid=True):
+            if not depth_ok:
+                return None  # size mismatch with no reliable depth to disambiguate
+            ok = [k for k in self.protos if fits_object_bounds(k, area, long_, short, h_top, depth_ok=True)]
+            if not ok:
+                return None
+            self.classify(d, ok)
+            d.score = score  # keep the model's detection score; SeenObject.relabelled flags the change
         return d
 
     def classify(self, d: Detection, labels: list[str] | None = None) -> None:

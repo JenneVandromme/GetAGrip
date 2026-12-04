@@ -40,7 +40,7 @@ def main() -> None:
     ap.add_argument("--bg", default=str(DEFAULT_BACKGROUND))
     ap.add_argument("--seg", default="yoloe", choices=["yoloe", "background"])
     ap.add_argument("--weights", default="yoloe-26s-seg.pt")
-    ap.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold")
+    ap.add_argument("--conf", type=float, default=0.35, help="YOLOE confidence threshold (default 0.35)")
     ap.add_argument("--frames", type=int, default=3, help="frames to average/stabilize per detection (default 3)")
     ap.add_argument("--background", action="store_true", help="capture the EMPTY table as background, then exit")
     ap.add_argument("--enroll", metavar="LABEL", help="learn the prototype of the single object on the table")
@@ -48,6 +48,9 @@ def main() -> None:
     ap.add_argument("--color-thresh", type=float, default=18.0, help="Lab distance to the background = object")
     ap.add_argument("--min-height", type=float, default=0.008, help="height above table = object [m]")
     ap.add_argument("--workspace", type=float, nargs=4, default=[-0.8, 1.0, -1.0, 0.8], metavar=("X0", "X1", "Y0", "Y1"))
+    ap.add_argument("--roi", type=float, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"),
+                    help="normalized (0..1) object-detection ROI rect (default: vision/calib/roi.json if present)")
+    ap.add_argument("--no-roi", action="store_true", help="disable image ROI filter")
     ap.add_argument("--show", action="store_true", help="live window (q quits)")
     ap.add_argument("--out", default="logs/objects.json")
     args = ap.parse_args()
@@ -59,11 +62,12 @@ def main() -> None:
             return
 
         (x0, x1, y0, y1) = args.workspace
+        roi_arg = False if args.no_roi else (tuple(args.roi) if args.roi is not None else "auto")
         vision = ObjectLocator(cam, calib=args.calib, seg=args.seg,
                                seg_kw={"weights": args.weights, "conf": args.conf}, background=args.bg,
                                frames=1 if args.enroll else args.frames,
                                workspace=((x0, x1), (y0, y1)), min_height=args.min_height,
-                               color_thresh=args.color_thresh)
+                               color_thresh=args.color_thresh, roi=roi_arg)
 
         if args.enroll:
             if args.seg != "background":
@@ -86,6 +90,8 @@ def main() -> None:
                       f"{o.length * 1000:.0f}x{o.width * 1000:.0f}x{o.height * 1000:.0f}mm  {yaw}{flag}")
             save_json(objs, args.out)
             vis = draw(vision.last_image, vision.last_detections)
+            if vision.roi is not None:
+                vision.roi.draw(vis)
             cv2.imwrite(str(Path(args.out).with_suffix(".png")), vis)
             print(f"-- {len(objs)} objects, {time.time() - t0:.2f}s -> {args.out}")
             if not args.show:

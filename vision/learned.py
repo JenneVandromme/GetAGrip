@@ -83,12 +83,14 @@ class YoloeSegmenter:
     """
 
     def __init__(self, weights: str = "yoloe-26s-seg.pt", prompts: dict[str, list[str]] | None = None,
-                 conf: float = 0.25, imgsz: int = 640, device: str | None = None):
+                 conf: float = 0.35, imgsz: int = 640, device: str | None = None, roi=None):
         try:
             import torch
             from ultralytics import YOLOE
         except ImportError as e:
             raise ImportError("YOLOE needs: uv sync --extra detector") from e
+        from vision.roi import parse_roi
+
         self.prompts = prompts or PROMPTS
         self.names = [p for ps in self.prompts.values() for p in ps]
         self.label_of = [lbl for lbl, ps in self.prompts.items() for _ in ps]
@@ -113,15 +115,31 @@ class YoloeSegmenter:
             torch.save(pe, pe_file)
         self.model.set_classes(self.names, pe)
         self.conf, self.imgsz, self.device = conf, imgsz, device
+        self.roi = parse_roi(roi)
 
-    def segment(self, bgr: np.ndarray) -> list[tuple[str, float, np.ndarray]]:
-        r = self.model.predict(bgr, conf=self.conf, imgsz=self.imgsz, agnostic_nms=True, retina_masks=True,
+    def segment(self, bgr: np.ndarray, roi=None) -> list[tuple[str, float, np.ndarray]]:
+        from vision.roi import parse_roi
+
+        active_roi = self.roi if roi is None else parse_roi(roi)
+        if active_roi is not None:
+            infer_img, (ox, oy) = active_roi.crop(bgr)
+        else:
+            infer_img, ox, oy = bgr, 0, 0
+        ch, cw = infer_img.shape[:2]
+        r = self.model.predict(infer_img, conf=self.conf, imgsz=self.imgsz, agnostic_nms=True, retina_masks=True,
                                device=self.device, verbose=False)[0]
         if r.masks is None:
             return []
         out = []
+        full_shape = bgr.shape[:2]
         for m, cls, sc in zip(r.masks.data.cpu().numpy() > 0.5, r.boxes.cls.tolist(), r.boxes.conf.tolist()):
-            if m.shape != bgr.shape[:2]:
-                m = cv2.resize(m.astype(np.uint8), bgr.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+            if m.shape != (ch, cw):
+                m = cv2.resize(m.astype(np.uint8), (cw, ch), interpolation=cv2.INTER_NEAREST) > 0
+            if active_roi is not None:
+                full_m = np.zeros(full_shape, dtype=bool)
+                full_m[oy:oy + ch, ox:ox + cw] = m
+                m = full_m
             out.append((self.label_of[int(cls)], float(sc), m))
+        if active_roi is not None:
+            out = active_roi.filter_segments(out, full_shape)
         return out

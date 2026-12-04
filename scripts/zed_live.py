@@ -4,7 +4,7 @@
     uv run python scripts/zed_live.py --camera zed            # ZED plugged into this laptop over USB
     uv run python scripts/zed_live.py --no-seg --depth        # raw RGB + depth colormap
 
-Keys in the window: s = toggle YOLOE segmentation, d = toggle depth panel, q / Esc = quit.
+Keys in the window: s = toggle YOLOE segmentation, d = toggle depth panel, r = draw/save ROI, q / Esc = quit.
 """
 
 import _common  # noqa: F401
@@ -16,6 +16,8 @@ import cv2
 import numpy as np
 
 from vision.camera import open_camera
+from vision.locate import filter_segments_by_depth
+from vision.roi import DEFAULT_ROI, load_optional_roi, parse_roi, select_roi_interactive
 
 COLORS = {
     "coffee_cup": (255, 255, 0),
@@ -73,10 +75,15 @@ def main() -> None:
     ap.add_argument("--no-seg", action="store_true", help="start without YOLOE segmentation (toggle with 's')")
     ap.add_argument("--depth", action="store_true", help="show side-by-side depth panel (toggle with 'd')")
     ap.add_argument("--weights", default="yoloe-26s-seg.pt")
-    ap.add_argument("--conf", type=float, default=0.25, help="YOLOE confidence threshold")
+    ap.add_argument("--conf", type=float, default=0.35, help="YOLOE confidence threshold (default 0.35)")
     ap.add_argument("--imgsz", type=int, default=640, help="YOLOE inference size")
+    ap.add_argument("--roi", type=float, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"),
+                    help="normalized (0..1) object-detection ROI rect (default: vision/calib/roi.json if present)")
+    ap.add_argument("--no-roi", action="store_true", help="disable image ROI filter")
     ap.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout [s] for zed:<host>")
     args = ap.parse_args()
+
+    roi = None if args.no_roi else (parse_roi(args.roi) if args.roi is not None else load_optional_roi())
 
     def make_seg():
         from vision.learned import YoloeSegmenter
@@ -87,7 +94,7 @@ def main() -> None:
     show_depth = args.depth
     segmenter = make_seg() if use_seg else None
 
-    win = f"ZED live ({args.camera}) [s: seg, d: depth, q: quit]"
+    win = f"ZED live ({args.camera}) [s: seg, d: depth, r: roi, q: quit]"
     with open_live_camera(args.camera, args.timeout) as cam:
         cv2.namedWindow(win, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(win, 1600 if show_depth else 1280, 450 if show_depth else 720)
@@ -101,15 +108,19 @@ def main() -> None:
                 continue
             t1 = time.time()
             depth = cam.read_depth() if hasattr(cam, "read_depth") else None
-            dets = segmenter.segment(img) if use_seg and segmenter is not None else []
+            dets = segmenter.segment(img, roi=roi) if use_seg and segmenter is not None else []
+            if dets and depth is not None:
+                dets = filter_segments_by_depth(dets, depth, getattr(cam, "K", None))
             t2 = time.time()
 
             vis = draw_segmentation(img, dets, depth) if use_seg else img.copy()
+            if roi is not None:
+                roi.draw(vis)
             if show_depth and depth is not None:
                 vis = np.hstack([vis, depth_panel(depth)])
 
             seg_info = f"{len(dets)} objs  seg {t2 - t1:.1f}s" if use_seg else "seg OFF"
-            hud = f"{args.camera}  read {t1 - t0:.1f}s  {seg_info}  [s: seg, d: depth, q: quit]"
+            hud = f"{args.camera}  read {t1 - t0:.1f}s  {seg_info}  [s: seg, d: depth, r: roi, q: quit]"
             cv2.putText(vis, hud, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4)
             cv2.putText(vis, hud, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
             cv2.imshow(win, vis)
@@ -120,6 +131,12 @@ def main() -> None:
             if k == ord("d"):
                 show_depth = not show_depth
                 cv2.resizeWindow(win, 1600 if show_depth else 1280, 450 if show_depth else 720)
+            if k == ord("r"):
+                new_roi = select_roi_interactive(img)
+                if new_roi is not None:
+                    roi = new_roi
+                    roi.save(DEFAULT_ROI)
+                    print(f"Saved object ROI {roi.rect} -> {DEFAULT_ROI}", flush=True)
             if k == ord("s"):
                 use_seg = not use_seg
                 if use_seg and segmenter is None:
