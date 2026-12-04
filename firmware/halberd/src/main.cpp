@@ -33,12 +33,21 @@
 #include <Arduino.h>
 #include <Dwenguino.h>
 #include <HalberdGripper.h>
+#if HALBERD_ENABLE_SENSORS
 #include <HalberdGripperSensor.h>
+#endif
 #include <Servo.h>
 #include <string.h>
 
 #ifndef GRIPPER_NAME
 #define GRIPPER_NAME "MEGAGRIPPER"
+#endif
+
+// Set to 1 only if a Dwengo VL53L4CD ToF + A0 pressure sensor sleeve is physically wired.
+// Keeping 0 when sensors are absent avoids I2C boot probing, floating-ADC false GRASPED
+// triggers on PIN_A0, and unnecessary 20 Hz BLE sensor traffic during ServoCart moves.
+#ifndef HALBERD_ENABLE_SENSORS
+#define HALBERD_ENABLE_SENSORS 0
 #endif
 
 #include "fingers_calibration.h"   // LEFT/RIGHT_OPEN/CLOSED_DEG, pins, pulse range
@@ -120,9 +129,11 @@ Finger fingers[2] = {
 };
 
 HalberdGripper gripper;
+#if HALBERD_ENABLE_SENSORS
 HalberdGripperSensor sensorsWire(PIN_A0, Wire);
 HalberdGripperSensor sensorsWire1(PIN_A0, Wire1);
 HalberdGripperSensor* activeSensors = nullptr;
+#endif
 
 // Shared BLE -> loop state (protected by taskENTER_CRITICAL)
 PendingCmd pending;
@@ -283,7 +294,25 @@ void updateStatusLed(uint32_t now, bool moving) {
 // Sensor sampling & grasp inference
 // =====================================================================================
 void initSensors() {
+#if !HALBERD_ENABLE_SENSORS
+  tofConnected = false;
+  pressurePresent = false;
+  objectGrasped = false;
+  Serial.println("Sensors: disabled (HALBERD_ENABLE_SENSORS=0; pure servo + poses mode).");
+  return;
+#else
+  // Active floating-pin check on PIN_A0 before trusting analog readings:
+  // an unconnected pin swings nearly rail-to-rail between internal pulldown and pullup.
+  analogReadResolution(12);
+  pinMode(PIN_A0, INPUT_PULLDOWN);
+  delay(2);
+  int adcLow = analogRead(PIN_A0);
+  pinMode(PIN_A0, INPUT_PULLUP);
+  delay(2);
+  int adcHigh = analogRead(PIN_A0);
   pinMode(PIN_A0, INPUT);
+  delay(2);
+  bool pinFloating = (adcLow < 120 && adcHigh > 3950);
 
   sensorsWire1.setDebugOutput(false);
   sensorsWire1.setRangeTimingMs(30, 0);
@@ -315,17 +344,23 @@ void initSensors() {
   }
   pressureBaselineAdc = sum / 16.0f;
   pressureSmoothAdc = pressureBaselineAdc;
-  // Detect whether a real pressure divider is present on A0 (not rail-stuck)
-  pressurePresent = (pressureBaselineAdc >= PRESSURE_VALID_MIN_ADC &&
+  // Detect whether a real pressure divider is present on A0 (not floating or rail-stuck)
+  pressurePresent = !pinFloating &&
+                    (pressureBaselineAdc >= PRESSURE_VALID_MIN_ADC &&
                      pressureBaselineAdc <= PRESSURE_VALID_MAX_ADC);
   Serial.print("Sensors: pressure A0 baseline=");
   Serial.print(pressureBaselineAdc, 1);
   Serial.print(" ADC (");
-  Serial.print(pressurePresent ? "active" : "not detected");
+  Serial.print(pressurePresent ? "active" : (pinFloating ? "floating/absent" : "not detected"));
   Serial.println(")");
+#endif
 }
 
 void pollSensors(uint32_t now) {
+#if !HALBERD_ENABLE_SENSORS
+  (void)now;
+  return;
+#else
   if (now - lastSensorReadMs < 20) return;  // ~50 Hz internal sampling
   lastSensorReadMs = now;
 
@@ -351,6 +386,7 @@ void pollSensors(uint32_t now) {
   bool tofHit = tofConnected && (lastTofMm >= 0) && (lastTofMm <= TOF_GRASP_MAX_MM) && closedEnough;
   objectGrasped = pressureHit || tofHit || (mode == MODE_GENTLE_HOLD);
   gripper.setGrasped(objectGrasped);
+#endif
 }
 
 // =====================================================================================
@@ -710,9 +746,11 @@ void setup() {
   gripper.definePose("release_wiggle", openPose);
   gripper.definePose("grasp_gentle",   cupPose);
 
+#if HALBERD_ENABLE_SENSORS
   gripper.configureSensor(SENSOR_ID_TOF,      "tof",      "mm", -1.0f, 1200.0f);
   gripper.configureSensor(SENSOR_ID_PRESSURE, "pressure", "V",   0.0f,    3.6f);
   gripper.setSensorNotifyInterval(50);  // 20 Hz
+#endif
 
   gripper.onMove([](uint8_t axis, float target, float speed) {
     if (axis > 1) return;
