@@ -22,6 +22,7 @@ from tasks.hard_code_per_object import (
     ScrapeGraspConfig,
     canonical_label,
     object_half_extent_m,
+    round_scrape_outward_candidates,
 )
 
 OBJECT_HEIGHTS_M: dict[str, float] = {
@@ -202,9 +203,16 @@ def rank_scrape_outward_dirs(
         if float(np.dot(cands[1], pref)) > float(np.dot(cands[0], pref)):
             cands = [cands[1], cands[0]]
     else:
-        # 12 candidate angles around the round border (every 30 deg starting from preferred arm-facing vector)
-        base_ang = float(np.arctan2(pref[1], pref[0]))
-        offsets_deg = (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)
+        cam_cands = round_scrape_outward_candidates(c_xy, arm_xy=arm_xy, camera_xy=cfg.camera_xy)
+        if cfg.camera_xy is not None and len(cam_cands) >= 2:
+            # Prefer the two sides perpendicular to the camera ray (fingers ⊥ camera ray) first,
+            # then fall back to nearby angles only if both perpendicular sides are obstructed.
+            base_ang = float(np.arctan2(cam_cands[0][1], cam_cands[0][0]))
+            offsets_deg = (0, 180, 30, -30, 150, -150, 60, -60, 120, -120, 90, -90)
+        else:
+            # No camera calibration: 12 candidate angles every 30 deg starting from arm-facing vector
+            base_ang = float(np.arctan2(pref[1], pref[0]))
+            offsets_deg = (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)
         cands = [
             np.array([np.cos(base_ang + np.radians(deg)), np.sin(base_ang + np.radians(deg))], dtype=float)
             for deg in offsets_deg

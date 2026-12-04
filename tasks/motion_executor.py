@@ -22,6 +22,7 @@ from tasks.hard_code_per_object import (
     CUP_HEIGHT_M,
     LID_DIAMETER_M,
     ONDERLEGGER_DIAMETER_M,
+    ROUND_SCRAPE_DIAMETERS_M,
     SERVIETTE_LENGTH_M,
     SERVIETTE_WIDTH_M,
     CupGraspPlan,
@@ -29,6 +30,7 @@ from tasks.hard_code_per_object import (
     canonical_label,
     check_place_reachability,
     check_plan_reachability,
+    cup_approach_candidates,
     execute_grasp,
     execute_lid_on_cup,
     execute_place_object,
@@ -38,6 +40,7 @@ from tasks.hard_code_per_object import (
     plan_place_object,
     print_place_plan,
     print_plan,
+    round_scrape_outward_candidates,
 )
 
 # Extra Z offset [m] when picking/placing the paper_plate while it sits on top of the onderleggertje.
@@ -264,7 +267,10 @@ def _resolve_reachable_grasp_plan(
         r_norm = float(np.linalg.norm(c_xy))
         r_dir = c_xy / r_norm if r_norm > 1e-6 else np.array([0.0, -1.0])
         perp = np.array([-r_dir[1], r_dir[0]])
-        raw_dirs = [
+        # Camera depth axis FIRST: 1) -ray (from behind cup toward camera), 2) +ray (camera side, same depth axis).
+        # Legacy radial/cardinal directions remain only as last-resort IK fallbacks.
+        cam_dirs = cup_approach_candidates(c_xy, camera_xy=cfg.camera_xy)
+        raw_dirs = list(cam_dirs) + [
             r_dir,
             np.array([0.0, -1.0]),
             perp,
@@ -283,9 +289,21 @@ def _resolve_reachable_grasp_plan(
             ranked_out = rank_scrape_outward_dirs(canon, c_xy, from_pose.yaw, arm_xy, obs, cfg)
             candidates = [
                 plan_object_grasp(
-                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=c_xy + 0.35 * u, stack_z_m=stack_z_m, cfg=cfg
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u
                 )
                 for u in ranked_out
+            ]
+        elif canon in ROUND_SCRAPE_DIAMETERS_M and cfg.camera_xy is not None:
+            # Round flat objects: grab side perpendicular to camera ray (base-facing side first, then opposite side),
+            # with cardinal fallbacks only if both perpendicular sides fail IK.
+            out_dirs = round_scrape_outward_candidates(c_xy, arm_xy=arm_xy, camera_xy=cfg.camera_xy) + [
+                np.array([dx, dy], dtype=float) for dx, dy in ((0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0))
+            ]
+            candidates = [
+                plan_object_grasp(
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u
+                )
+                for u in out_dirs
             ]
         else:
             alt_arms = ([arm_xy] if arm_xy is not None else [None]) + (
@@ -315,11 +333,17 @@ def _resolve_reachable_grasp_plan(
             canon, to_pose.xy, table_z, target_yaw=to_pose.yaw, current_closing_dir=hdir,
             stack_z_m=place_stack_z_m, cfg=cfg,
         )
-        _, p_iss = check_place_reachability(robot, pp)
+        q_place_seed = qf
+        if isinstance(gp, CupGraspPlan) and qf is not None:
+            q_gr = robot.inverse_kinematics(gp.T_grasp, qf)
+            q_li = robot.inverse_kinematics(gp.T_lift, q_gr) if q_gr is not None else None
+            if q_li is not None:
+                q_place_seed = q_li
+        _, p_iss = check_place_reachability(robot, pp, q_seed=q_place_seed)
         if p_iss:
             return qf, iss + p_iss
         if isinstance(gp, CupGraspPlan):
-            q_seed = qf if qf is not None else robot.get_joint_configuration()
+            q_seed = q_place_seed if q_place_seed is not None else robot.get_joint_configuration()
             for alpha in (0.25, 0.5, 0.75):
                 T_mid = gp.T_lift.copy()
                 T_mid[:3, 3] = (1.0 - alpha) * gp.T_lift[:3, 3] + alpha * pp.T_above[:3, 3]

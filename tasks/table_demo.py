@@ -41,6 +41,7 @@ from tasks.hard_code_per_object import (
     SERVIETTE_WIDTH_M,
     ScrapeGraspConfig,
     canonical_label,
+    default_camera_xy,
 )
 from tasks.motion_executor import (
     OBJECT_MESH_SPECS,
@@ -916,6 +917,7 @@ def main() -> None:
         finger_delay=args.finger_delay,
         arm_lag=args.arm_lag,
         period=args.period,
+        camera_xy=default_camera_xy(args.calib),
     )
 
     gestures_ref: list[Any] = [None]

@@ -44,6 +44,7 @@ from tasks.hard_code_per_object import (
     approach_cup,
     check_plan_reachability,
     compensated_close,
+    default_camera_xy,
     descend_to_table,
     grab_cup,
     lift,
@@ -55,6 +56,7 @@ from tasks.hard_code_per_object import (
     plan_object_grasp,
     release_lid,
     release_both_fast,
+    resolve_plan_reachability,
     move_vertical,
     close_fingers,
     tap,
@@ -372,6 +374,7 @@ def main() -> None:
     cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0,
                             finger_end_pct=LID_CLOSE_PCT if args.flow in ("lid", "lid2") else 100.0,
                             finger_speed=LID2_CLOSE_SPEED if args.flow == "lid2" else 150.0,
+                            camera_xy=default_camera_xy(args.calib),
                             **({"right_finger_inset_m": args.inset_mm / 1000.0} if args.inset_mm is not None else {}),
                             **({"lift_height_m": args.lift_mm / 1000.0} if args.lift_mm is not None else {}))
     objs = _acquire_objects(args)
@@ -393,10 +396,10 @@ def main() -> None:
         plan = _build_plan(args, label, arm_xy=arm_xy, cfg=cfg, objs=objs)
         if (args.flow == "cup") != isinstance(plan, CupGraspPlan) or (args.flow == "lid2") != isinstance(plan, LidOnCupPlan):
             raise SystemExit(f"Selected object {plan.label!r} does not match --flow {args.flow}")
+        plan, q_hover, issues = resolve_plan_reachability(robot, plan, cfg)
         print()
         print_plan(plan, cfg)
 
-        q_hover, issues = check_plan_reachability(robot, plan)
         issues += preflight(robot, st)
         if issues:
             print("\nNOT moving, because:")

@@ -16,6 +16,8 @@ from tasks.hard_code_per_object import (
     canonical_label,
     closed_z_offset_m,
     compensated_close,
+    cup_approach_candidates,
+    default_camera_xy,
     finger_pct_for_width,
     pick_and_place_object,
     pick_from_camera,
@@ -26,6 +28,8 @@ from tasks.hard_code_per_object import (
     plan_place_cup,
     plan_place_object,
     plan_scrape_grasp,
+    resolve_plan_reachability,
+    round_scrape_outward_candidates,
     tcp_pose_from_fingers,
     tcp_pose_horizontal,
 )
@@ -72,7 +76,7 @@ def test_tcp_pose_closing_axis_options(axis, col, sign):
 def test_round_scrape_plan_and_compensation_direction(label, diameter):
     center = np.array([0.40, 0.00])
     arm_xy = np.array([0.10, 0.00])  # arm is in -x direction from center
-    cfg = ScrapeGraspConfig()
+    cfg = ScrapeGraspConfig(camera_xy=None)  # uncalibrated fallback: face arm_xy
 
     plan = plan_scrape_grasp(label, center, table_z=0.02, arm_xy=arm_xy, cfg=cfg)
 
@@ -172,7 +176,7 @@ def test_tcp_pose_horizontal_roll_connector_up():
 
 
 def test_plan_cup_grasp_and_place_geometry():
-    cfg = ScrapeGraspConfig()
+    cfg = ScrapeGraspConfig(camera_xy=None)  # uncalibrated fallback: radial from robot base
     cup_xy = np.array([0.0, -0.50])
     table_z = -0.07
     plan = plan_cup_grasp(cup_xy, table_z, cfg=cfg)
@@ -253,7 +257,7 @@ def test_plan_from_seen_object():
         footprint=np.zeros((4, 2)),
         stamp=0.0,
     )
-    plan = plan_from_seen_object(obj, arm_xy=[0.0, -0.25])
+    plan = plan_from_seen_object(obj, arm_xy=[0.0, -0.25], cfg=ScrapeGraspConfig(camera_xy=None))
     assert plan.label == "paper_plate"
     assert np.allclose(plan.outward_dir, [-1.0, 0.0])
 
@@ -391,7 +395,7 @@ def test_pick_from_camera_skips_lid_and_picks_live_detection():
 
 
 def test_plan_place_object_round_center_offset_and_z_clearance():
-    cfg = ScrapeGraspConfig()
+    cfg = ScrapeGraspConfig(camera_xy=None)
     # Picked bord from center [0.40, 0.0] with arm at [0.0, 0.0] -> closing_dir = [+1, 0]
     grasp = plan_scrape_grasp("bord", [0.40, 0.0], table_z=-0.07, arm_xy=[0.0, 0.0], cfg=cfg)
     assert np.allclose(grasp.closing_dir, [1.0, 0.0])
@@ -498,3 +502,102 @@ def test_lid_on_cup_plan_and_flow():
     assert grips == [(0.0, 0.0), (LID_CLOSE_PCT, LID_CLOSE_PCT), (0.0, 0.0), (100.0, 100.0)]
     speeds = [e[1] for e in robot.events if e[0] == "gripper_set_speed"]
     assert 400 in speeds  # release at max speed
+
+
+def test_cup_approaches_from_behind_in_camera_frame_and_pushes_through():
+    cam_xy = (-0.65, -0.35)
+    cup_xy = np.array([0.15, -0.35])  # directly in +x from camera -> ray = [+1, 0]
+    cfg = ScrapeGraspConfig(camera_xy=cam_xy)
+
+    cands = cup_approach_candidates(cup_xy, camera_xy=cam_xy)
+    assert len(cands) == 2
+    assert np.allclose(cands[0], [-1.0, 0.0])  # 1st: from behind cup, toward camera (-ray)
+    assert np.allclose(cands[1], [1.0, 0.0])   # 2nd: fallback from camera side (+ray, same depth axis)
+
+    plan = plan_cup_grasp(cup_xy, table_z=-0.07, cfg=cfg)
+    assert np.allclose(plan.approach_dir, [-1.0, 0.0])
+    # Pre-grasp starts BEHIND the cup (further from camera than cup_xy)
+    assert plan.T_pregrasp[0, 3] == pytest.approx(cup_xy[0] + cfg.cup_approach_standoff_m)
+    # Grasp pushes PAST the cup center toward the camera (closer to camera than cup_xy)
+    assert plan.T_grasp[0, 3] == pytest.approx(cup_xy[0] - cfg.cup_overshoot_m)
+
+
+def test_cup_resolve_falls_back_to_camera_side_along_same_depth_axis():
+    cam_xy = (-0.65, -0.35)
+    cup_xy = np.array([0.15, -0.35])
+    cfg = ScrapeGraspConfig(camera_xy=cam_xy, cup_roll_deg=0.0)
+    plan = plan_cup_grasp(cup_xy, table_z=-0.07, cfg=cfg)
+    assert np.allclose(plan.approach_dir, [-1.0, 0.0])
+
+    # Fake robot where only +x approach (TCP z = [+1, 0, 0]) has IK; -x approach returns None.
+    class _OneWayRobot:
+        class _SDK:
+            def GetJointSoftLimitDeg(self, flag=1):
+                return 0, [-175.0, 175.0] * 6
+
+        def __init__(self):
+            self.robot = self._SDK()
+
+        def get_joint_configuration(self):
+            return np.zeros(6)
+
+        def inverse_kinematics(self, T, seed=None):
+            return np.zeros(6) if float(T[0, 2]) > 0.5 else None
+
+    resolved, q_first, issues = resolve_plan_reachability(_OneWayRobot(), plan, cfg)
+    assert not issues
+    assert q_first is not None
+    assert isinstance(resolved, CupGraspPlan)
+    assert np.allclose(resolved.approach_dir, [1.0, 0.0])  # fell back to +ray on exact same depth axis
+
+
+@pytest.mark.parametrize("label", ["paper_plate", "onderleggertje"])
+def test_round_scrape_grabs_side_perpendicular_to_camera_ray(label):
+    cam_xy = (-0.65, -0.35)
+    obj_xy = np.array([0.05, -0.45])
+    ray = (obj_xy - np.asarray(cam_xy)) / np.linalg.norm(obj_xy - np.asarray(cam_xy))
+    cfg = ScrapeGraspConfig(camera_xy=cam_xy)
+
+    cands = round_scrape_outward_candidates(obj_xy, camera_xy=cam_xy)
+    assert len(cands) == 2
+    assert np.isclose(np.dot(cands[0], ray), 0.0, atol=1e-6)
+    assert np.allclose(cands[1], -cands[0])
+    # First candidate faces the robot base (0, 0) for shortest reach
+    assert float(np.dot(cands[0], -obj_xy)) > 0.0
+
+    plan = plan_scrape_grasp(label, obj_xy, table_z=-0.07, arm_xy=[0.20, -0.60], cfg=cfg)
+    assert np.isclose(np.dot(plan.outward_dir, ray), 0.0, atol=1e-6)
+    assert np.allclose(plan.outward_dir, cands[0])
+
+
+def test_serviette_keeps_original_short_axis_with_camera_xy():
+    cam_xy = (-0.65, -0.35)
+    cfg = ScrapeGraspConfig(camera_xy=cam_xy)
+    # Napkin rotated 30 deg: short axis is perpendicular to long axis, NOT forced to camera ray
+    yaw = float(np.radians(30.0))
+    plan = plan_scrape_grasp("serviette", [0.10, -0.45], table_z=-0.07, yaw=yaw, arm_xy=[0.10, 0.0], cfg=cfg)
+    expected_short = np.array([-np.sin(yaw), np.cos(yaw)])
+    assert np.allclose(plan.outward_dir, expected_short)
+
+
+def test_default_camera_xy_loads_from_table_json():
+    cam_xy = default_camera_xy()
+    assert cam_xy is not None
+    assert len(cam_xy) == 2
+    assert ScrapeGraspConfig().camera_xy == cam_xy
+
+
+def test_motion_executor_prefers_camera_aligned_directions():
+    from tasks.motion_executor import ObjectPose, grab_object
+
+    cam_xy = (-0.65, -0.35)
+    cfg = ScrapeGraspConfig(camera_xy=cam_xy)
+
+    cup_pose = ObjectPose(0.15, -0.35)
+    cup_plan = grab_object(None, None, "coffee_cup", cup_pose, -0.07, cfg=cfg, dry_run=True)
+    assert np.allclose(cup_plan.approach_dir, [-1.0, 0.0])
+
+    plate_pose = ObjectPose(0.05, -0.45)
+    ray = (plate_pose.xy - np.asarray(cam_xy)) / np.linalg.norm(plate_pose.xy - np.asarray(cam_xy))
+    plate_plan = grab_object(None, None, "paper_plate", plate_pose, -0.07, cfg=cfg, dry_run=True)
+    assert np.isclose(np.dot(plate_plan.outward_dir, ray), 0.0, atol=1e-6)
