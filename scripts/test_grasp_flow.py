@@ -165,7 +165,8 @@ def main() -> None:
     p.add_argument("--object", default=None, help="scrape: bord / onderlegger / serviette (default bord)")
     p.add_argument("--xy", type=float, nargs=2, metavar=("X", "Y"), help="object centre in robot base frame [m]")
     p.add_argument("--cup-xy", type=float, nargs=2, metavar=("X", "Y"), help="lid2: cup centre to put the lid on [m]")
-    p.add_argument("--table-z", type=float, default=0.0, help="table surface z [m] (default 0.0)")
+    p.add_argument("--table-z", type=float, default=None,
+                   help="table surface z [m] (default: from --from-json, else vision/calib/table.json, else 0.0)")
     p.add_argument("--yaw-deg", type=float, default=None, help="serviette long-axis yaw [deg]")
     p.add_argument("--from-json", default=None, help="take the object from logs/objects.json instead of --xy")
     p.add_argument("--hover-mm", type=float, default=0.0, help="scrape: stop this many mm above the table (first test: 20)")
@@ -200,6 +201,17 @@ def main() -> None:
             raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)" if args.flow != "lid2"
                              else "--flow lid2: give the lid position with --xy X Y (no lid detection yet)")
         args.xy = (0.40, -0.20)  # dummy position: only the order of the steps matters by hand
+
+    if args.table_z is None:
+        if args.from_json:
+            from vision.api import load_json
+
+            _objs = load_json(args.from_json)
+            args.table_z = float(_objs[0].table_z) if _objs else 0.0
+        else:
+            from vision.calibration import DEFAULT_CALIB, TableCalibration
+
+            args.table_z = float(TableCalibration.load(DEFAULT_CALIB).table_z) if DEFAULT_CALIB.exists() else 0.0
 
     cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0,
                             finger_end_pct=LID_CLOSE_PCT if args.flow in ("lid", "lid2") else 100.0,
