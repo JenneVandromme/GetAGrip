@@ -38,3 +38,4 @@ Inspection of the pipeline and recorded Day-2 ZED frames (`data/zed_20261204/now
 ## Log
 - 2026-12-04 12:41: Implemented across `vision/locate.py`, `tasks/hard_code_per_object.py`, `tasks/motion_executor.py`, `tasks/fairino_move.py`, `tasks/table_demo.py`, `scripts/test_grasp_flow.py`, and regression tests.
 - 2026-12-04 12:49: Added `FingerCompensation.z_preload_m` / `ScrapeGraspConfig.scrape_preload_m` (2.5 mm) and hardware timing defaults (`finger_delay=0.068`, `arm_lag=0.116`) to prevent the closing claw from skimming above thin objects (`onderleggertje`, `paper_napkin`).
+- 2026-12-04 13:26: Restricted `scrape_preload_m` to `paper_napkin` via `SCRAPE_PRELOAD_SCALE` (`0.0` for `paper_plate` and `onderleggertje`) in `tasks/hard_code_per_object.py` after real-arm runs showed 2.5 mm downward preload caused the fixed non-claw finger to push into the table/plate and intermittently stall servo closure on plate and onderleggertje while working well on napkin.

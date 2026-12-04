@@ -113,6 +113,14 @@ ROUND_SCRAPE_DIAMETERS_M: dict[str, float] = {
     "onderleggertje": ONDERLEGGER_DIAMETER_M,
 }
 
+# Only soft/compressible flat objects get downward scrape preload; rigid/thin round items (plate,
+# onderlegger) sit on top of table_z under the fixed non-claw finger and oppose the servo if pushed down.
+SCRAPE_PRELOAD_SCALE: dict[str, float] = {
+    "paper_napkin": 1.0,
+    "onderleggertje": 0.0,
+    "paper_plate": 0.0,
+}
+
 SUPPORTED_SCRAPE_LABELS: tuple[str, ...] = ("paper_plate", "onderleggertje", "paper_napkin")
 SUPPORTED_LABELS: tuple[str, ...] = ("paper_plate", "onderleggertje", "paper_napkin", "coffee_cup")
 
@@ -248,7 +256,7 @@ class ScrapeGraspConfig:
     place_sweep_ratio: float = 0.5          # flat place: T_above shifted ratio * extent toward right finger (+closing_dir)
     release_clearance_m: float = 0.5 * CM   # 5 mm above table on release (clears 2.7 mm mid-open finger dip)
     surface_z_offset_m: float = 0.0         # extra z offset above table_z (e.g. 0.020 for 20 mm hover test)
-    scrape_preload_m: float = 0.0025        # downward scrape preload [m] during close when surface_z_offset_m <= 0 (cancels 158.8° over-lift & table tilt)
+    scrape_preload_m: float = 0.0025        # downward scrape preload [m] for compressible flat objects (paper_napkin) when surface_z_offset_m <= 0
     tcp_to_fingertip_z_m: float = 0.0       # vertical distance from TCP to fingertips (0 if TCP is at tips)
 
     # Horizontal side grasp (coffee_cup)
@@ -834,7 +842,7 @@ def plan_scrape_grasp(
     T_hover = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z + cfg.hover_height_m, cfg)
     T_touch = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z, cfg)
 
-    preload_m = cfg.scrape_preload_m if cfg.surface_z_offset_m <= 0.0 else 0.0
+    preload_m = cfg.scrape_preload_m * SCRAPE_PRELOAD_SCALE.get(canon, 0.0) if cfg.surface_z_offset_m <= 0.0 else 0.0
     comp = FingerCompensation(
         T_touch,
         start=cfg.finger_start_pct,

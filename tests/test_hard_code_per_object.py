@@ -670,27 +670,34 @@ def test_scrape_preload_keeps_touch_exact_and_disables_under_hover():
     from tasks.finger_compensation import FingerCompensation
 
     cfg_live = ScrapeGraspConfig()
-    plan_live = plan_scrape_grasp("onderleggertje", [0.20, -0.45], table_z=-0.072, arm_xy=[0.0, -0.45], cfg=cfg_live)
-    assert np.isclose(plan_live.T_touch[2, 3], -0.072)
-    assert np.isclose(plan_live.comp.z_preload_m, cfg_live.scrape_preload_m)
+    # Napkin is soft/compressible and keeps downward scrape preload to help the claw scoop under it.
+    plan_napkin = plan_scrape_grasp("paper_napkin", [0.20, -0.45], table_z=-0.072, yaw=0.0, arm_xy=[0.0, -0.45], cfg=cfg_live)
+    assert np.isclose(plan_napkin.T_touch[2, 3], -0.072)
+    assert np.isclose(plan_napkin.comp.z_preload_m, cfg_live.scrape_preload_m)
     # Ramps from 0 at T_touch to full -scrape_preload_m once closure is past 25 %
-    assert np.allclose(plan_live.comp.pose_at(0.0)[:3, 3], plan_live.T_touch[:3, 3])
+    assert np.allclose(plan_napkin.comp.pose_at(0.0)[:3, 3], plan_napkin.T_touch[:3, 3])
     unloaded = FingerCompensation(
-        plan_live.T_touch,
+        plan_napkin.T_touch,
         start=cfg_live.finger_start_pct,
         end=cfg_live.finger_end_pct,
         speed=cfg_live.finger_speed,
         fixed="right",
         finger=cfg_live.finger,
-        closing_axis=plan_live.comp.closing_axis,
+        closing_axis=plan_napkin.comp.closing_axis,
     )
     assert np.isclose(
-        unloaded.pose_at(plan_live.comp.duration)[2, 3] - plan_live.comp.pose_at(plan_live.comp.duration)[2, 3],
+        unloaded.pose_at(plan_napkin.comp.duration)[2, 3] - plan_napkin.comp.pose_at(plan_napkin.comp.duration)[2, 3],
         cfg_live.scrape_preload_m,
     )
 
+    # Rigid/thin round items (paper_plate, onderleggertje) keep 0 preload so the fixed non-claw finger
+    # does not press into the table/object and stall the servo.
+    for round_lbl in ("paper_plate", "onderleggertje"):
+        plan_round = plan_scrape_grasp(round_lbl, [0.20, -0.45], table_z=-0.072, arm_xy=[0.0, -0.45], cfg=cfg_live)
+        assert plan_round.comp.z_preload_m == 0.0
+
     cfg_hover = ScrapeGraspConfig(surface_z_offset_m=0.020)
-    plan_hover = plan_scrape_grasp("onderleggertje", [0.20, -0.45], table_z=-0.072, arm_xy=[0.0, -0.45], cfg=cfg_hover)
+    plan_hover = plan_scrape_grasp("paper_napkin", [0.20, -0.45], table_z=-0.072, yaw=0.0, arm_xy=[0.0, -0.45], cfg=cfg_hover)
     assert plan_hover.comp.z_preload_m == 0.0
 
 
