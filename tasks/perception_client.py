@@ -63,7 +63,8 @@ class TerminalGesturePlaceholder:
                     pass
             print("  Invalid input. Type 't' for thumbs up, or two numbers like '0.05 -0.50' for a table XY.")
 
-    def wait_for_drop_xy(self, prompt: str = "Waiting for drop POINT — enter 'x y' [m] (or 'c' to cancel): ") -> tuple[float, float] | None:
+    def wait_for_drop_xy(self, prompt: str = "Waiting for drop POINT — enter 'x y' [m] (or 'c' to cancel): ",
+                         label: str | None = None) -> tuple[float, float] | None:
         while True:
             raw = input(prompt).strip().lower()
             if raw in ("c", "cancel"):
@@ -234,18 +235,24 @@ class BusPerceptionClient:
             if isinstance(xy, (list, tuple)) and len(xy) >= 2:
                 return GestureEvent(kind="point", xy=(float(xy[0]), float(xy[1])))
 
-    def wait_for_drop_xy(self) -> tuple[float, float] | None:
-        self._set_prompt("POINT where to drop (or THUMBS DOWN to cancel)")
+    def wait_for_drop_xy(self, label: str | None = None, timeout: float = 20.0) -> tuple[float, float] | None:
+        """POINT the destination -> THUMBS UP confirms (POINT again = other spot). THUMBS DOWN / OPEN PALM /
+        ``timeout`` s without a gesture = cancel (None)."""
+        what = f"{label}: " if label else ""
+        self._set_prompt(f"{what}POINT where it should go   THUMBS DOWN: cancel")
+        xy = None
         while True:
-            d = self.bus.wait_for(
-                TOPIC_GESTURES,
-                lambda m: isinstance(m, dict) and m.get("pose") in ("point", "thumbs_down", "open_palm"),
-            )
-            if d.get("pose") in ("thumbs_down", "open_palm"):
+            want = ("point", "thumbs_down", "open_palm") + (("thumbs_up",) if xy is not None else ())
+            d = self._wait_pose(want, timeout=timeout)
+            if d is None or d.get("pose") in ("thumbs_down", "open_palm"):
                 return None
-            xy = d.get("xy")
-            if isinstance(xy, (list, tuple)) and len(xy) >= 2:
-                return (float(xy[0]), float(xy[1]))
+            if d.get("pose") == "thumbs_up":
+                return xy
+            p = d.get("xy")
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                xy = (float(p[0]), float(p[1]))
+                print(f"  [Gesture/Bus] destination ({xy[0]:+.3f}, {xy[1]:+.3f}) -> THUMBS UP to move {label or 'it'}")
+                self._set_prompt(f"{what}THUMBS UP: move it there   POINT: other spot   THUMBS DOWN: cancel")
 
     def wait_for_triple_tap(self) -> tuple[float, float] | None:
         return self.wait_for_drop_xy()
@@ -553,8 +560,8 @@ class VisionGestureSource:
             self.flow._go("idle", time.perf_counter())
             _call_hook(self.on_idle)
 
-    def wait_for_drop_xy(self) -> tuple[float, float] | None:
-        """After grabbing: POINT destination -> THUMBS UP to confirm (THUMBS DOWN / OPEN PALM / timeout cancels)."""
+    def wait_for_drop_xy(self, label: str | None = None) -> tuple[float, float] | None:
+        """After selecting: POINT destination -> THUMBS UP to confirm (THUMBS DOWN / OPEN PALM / timeout cancels)."""
         self.flow._go("target", time.perf_counter())
         while True:
             action, shape, depth_raw = self._step_dialogue({"move", "cancel"})
