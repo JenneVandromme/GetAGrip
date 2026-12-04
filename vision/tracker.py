@@ -68,6 +68,7 @@ class TrackedObject:
             )
             d.polygon = getattr(base, "polygon", None)
             d.chroma = getattr(base, "chroma", 0.0)
+            d.lace = getattr(base, "lace", None)
             d.circularity = getattr(base, "circularity", 0.0)
             d.model_label = getattr(base, "model_label", None)
             d.depth_coverage = getattr(base, "depth_coverage", 1.0)
@@ -105,6 +106,7 @@ class _TrackState:
     scores: deque[float] = field(default_factory=deque)
     labels: deque[str] = field(default_factory=deque)
     chromas: deque[float] = field(default_factory=deque)
+    laces: deque[float] = field(default_factory=deque)
     hits: int = 0
     misses: int = 0
     last_seen_ts: float = 0.0
@@ -129,6 +131,11 @@ class _TrackState:
             self.chromas.append(float(chroma))
             while len(self.chromas) > self.window:
                 self.chromas.popleft()
+        lace = getattr(det, "lace", None)
+        if lace is not None and np.isfinite(lace):
+            self.laces.append(float(lace))
+            while len(self.laces) > self.window:
+                self.laces.popleft()
         self.hits += 1
         self.misses = 0
         self.last_seen_ts = ts
@@ -141,9 +148,13 @@ class _TrackState:
 
     @property
     def majority_label(self) -> str:
-        from vision.segments import FLAT_ROUND, flat_round_label
+        from vision.segments import FLAT_ROUND, flat_round_label, lace_label
 
-        if self.chromas and self.labels[-1] in FLAT_ROUND:  # plate vs onderleggertje: median colour over the window
+        if self.laces and self.labels[-1] in FLAT_ROUND:  # plate vs onderleggertje: median lace score over the window
+            lbl = lace_label(float(np.median(self.laces)), self.labels[-1])
+            if lbl is not None:
+                return lbl
+        if self.chromas and self.labels[-1] in FLAT_ROUND:  # no lace measured (sim): median colour over the window
             return flat_round_label(float(np.median(self.chromas)))
         counts = Counter(self.labels)
         top_n = counts.most_common(1)[0][1]

@@ -83,6 +83,12 @@ def render(T, objs, rng):
     idx = heightfield(P[..., :2] + 0.0, objs)[1] if objs else np.full((H, W), -1)
     for i, o in enumerate(objs):
         img[hit & (idx == i)] = o[6]
+        if o[0] == "onderleggertje":  # the lace: a ring of small eyelets showing the table (vision.segments.lace_score)
+            d = P[..., :2] - o[2]
+            r, a = np.linalg.norm(d, axis=-1), np.arctan2(d[..., 1], d[..., 0])
+            ring = (r > 0.62 * o[3]) & (r < 0.9 * o[3])
+            spot = ((r / 0.012) % 1.0 < 0.7) & (((a * r) / 0.012) % 1.0 < 0.7)
+            img[hit & (idx == i) & ring & spot] = TABLE
     img = np.clip(img + rng.normal(0, 2, img.shape), 0, 255).astype(np.uint8)
     depth = depth + rng.normal(0, 0.002, depth.shape)  # ~2 mm ZED-like noise
     render.idx = np.where(hit, idx, -1)  # object index per pixel (ground-truth masks)

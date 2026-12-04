@@ -26,7 +26,7 @@ import cv2
 import numpy as np
 
 from vision.detect import Detection
-from vision.segments import FLAT_ROUND, flat_round_label, mask_chroma
+from vision.segments import FLAT_ROUND, classify_flat_round, mask_chroma
 
 CALIB_DIR = Path(__file__).resolve().parent / "calib"
 DEFAULT_BACKGROUND = CALIB_DIR / "background.npz"
@@ -46,7 +46,7 @@ PROTOTYPES = {
 # nearest prototype among the labels that fit (YOLOE calls lace doilies "plate" at 640 px; depth settles it).
 HEIGHT_RANGE = {
     "coffee_cup": (0.045, 0.18),
-    "paper_plate": (0.0, 0.06),  # plate vs doily is decided by colour (vision.segments.FLAT_ROUND_CHROMA), not height: depth noise ~ 8 mm
+    "paper_plate": (0.0, 0.06),  # plate vs doily is decided by the doily's lace (vision.segments.lace_score), not height/colour
     "paper_napkin": (0.0, 0.03),
     "onderleggertje": (0.0, 0.06),
     "lid": (0.006, 0.030),
@@ -267,9 +267,10 @@ class Locator:
         P, plane_xy = self.geometry(depth, K)
         hgt = P[..., 2] - self.table_z
         lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)  # unblurred: the lace is a fine pattern
         out = []
         for label, score, m in self.blobs(bgr, lab, P, plane_xy, hgt):
-            d = self.measure(m, label, score, lab, P, plane_xy, hgt)
+            d = self.measure(m, label, score, lab, P, plane_xy, hgt, gray=gray)
             if d is not None:
                 out.append(d)
         return sorted(out, key=lambda d: -d.area_m2)
@@ -299,7 +300,7 @@ class Locator:
             tracker.update(self.locate(bgr, depth, K), ts=float(idx))
         return tracker.confirmed_detections()
 
-    def measure(self, m, label, score, lab, P, plane_xy, hgt) -> Detection | None:
+    def measure(self, m, label, score, lab, P, plane_xy, hgt, gray=None) -> Detection | None:
         """Robot-frame footprint, centre, axes, height of one object mask."""
         m8 = m.astype(np.uint8) * 255
         contours, _ = cv2.findContours(m8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -326,11 +327,11 @@ class Locator:
         xy = plane_xy[blob].copy()
         raised = valid & (h > self.min_height)
         xy[raised] = P[blob][raised, :2]
-        if h_top > self.min_height:  # drop table-plane points that are really the object's side seen at an angle
-            keep = raised | ~np.isfinite(h)
-            if h_top >= 0.03 and raised.sum() > 20:
-                keep = raised  # tall (cup): no-depth pixels hit the table plane far BEHIND it -> stretched footprint
-            xy = xy[keep] if keep.sum() > 20 else xy
+        if h_top >= 0.03 and raised.sum() > 20:
+            # tall (cup): no-depth pixels hit the table plane far BEHIND it -> stretched footprint. NOT for flat objects:
+            # their height (<= ~13 mm) is ZED depth noise, so "raised only" randomly drops half a plate (18x9 cm blob
+            # -> fails the plate size bounds -> relabelled napkin).
+            xy = xy[raised]
         hull = cv2.convexHull(xy.astype(np.float32))
         area = float(cv2.contourArea(hull))
         if area < self.min_area_m2:
@@ -371,7 +372,8 @@ class Locator:
             self.classify(d, ok)
             d.score = score  # keep the model's detection score; SeenObject.relabelled flags the change
         if d.label in FLAT_ROUND:
-            d.label = flat_round_label(d.chroma)
+            g = gray if gray is not None else np.clip(lab[..., 0], 0, 255).astype(np.uint8)
+            d.label, d.lace = classify_flat_round(g, lab, m, label)
         return d
 
     def classify(self, d: Detection, labels: list[str] | None = None) -> None:
@@ -389,6 +391,8 @@ def draw(bgr: np.ndarray, dets: list[Detection]) -> np.ndarray:
         txt = f"{i}:{d.label} {d.score:.2f} ({d.xy[0]:.3f},{d.xy[1]:.3f}) h={d.height * 1000:.0f}mm"
         if getattr(d, "chroma", None) is not None:  # sim detections carry no colour measurement
             txt += f" c={d.chroma:.0f}"
+        if getattr(d, "lace", None) is not None:
+            txt += f" lace={d.lace:.1f}"
         p = (int(d.center_px[0]) - 60, int(d.center_px[1]))
         cv2.putText(out, txt, p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
         cv2.putText(out, txt, p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)

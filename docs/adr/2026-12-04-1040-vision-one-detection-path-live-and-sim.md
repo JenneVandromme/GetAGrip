@@ -3,6 +3,7 @@
 Status: Accepted (tests + sim end-to-end; real-colour threshold to be measured with scripts/calibrate_colour.py)
 Area: vision
 Supersedes (partly): 2026-12-04-1017-vision-colour-plate-vs-doily-and-shared-segments.md (SimSegmenter dropped)
+Superseded in part by: 2026-12-04-1115-vision-lace-decides-plate-vs-doily.md (the colour threshold no longer decides)
 
 ## Context
 - `zed_live` ran raw YOLOE per frame, the perception node HUD showed the last Locator scan, the sim bypassed vision:

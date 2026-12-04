@@ -48,6 +48,67 @@ def flat_round_label(chroma: float, threshold: float | None = None) -> str:
     return "paper_plate" if chroma >= (FLAT_ROUND_CHROMA if threshold is None else threshold) else "onderleggertje"
 
 
+# --- lace (the onderleggertje's embroidered eyelet ring) --------------------------------------------------------------
+# Colour proved useless under venue light (doilies read blue, c=9-18, kraft plates in sun read white, c=3-17, and auto
+# exposure moves both). The lace is lighting-independent: a ring of small dark eyelets in the outer ~40 % of the radius.
+# lace_score = min(blobs/5, area%/1.8) of compact dark spots (black-hat) in that annulus. Measured on 109 labelled masks
+# (near/far/occluded/sun): plates <= 0.5, doilies >= 2.0 (even the tiny far one). min() = "dense AND covering": a single
+# dark pen or shadow on a plate has area but no density, so it can't fake lace.
+LACE_THRESHOLD = 1.0
+LACE_BAND = (0.6, 1.6)  # ambiguous: trust the segmentation model's own label
+MIN_LACE_RADIUS = 14.0  # px (inscribed radius): smaller masks have no resolvable lace
+
+
+def lace_score(gray: np.ndarray, mask: np.ndarray) -> float | None:
+    """Eyelet-ring score of a (cleaned) mask: ~0 for smooth plates, >= 2 for lace doilies, None if too small to judge."""
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 300:
+        return None
+    pad = 12
+    y0, y1, x0, x1 = max(ys.min() - pad, 0), ys.max() + pad + 1, max(xs.min() - pad, 0), xs.max() + pad + 1
+    m = mask[y0:y1, x0:x1]
+    dt = cv2.distanceTransform(m.astype(np.uint8), cv2.DIST_L2, 5)
+    R = float(dt.max())
+    if R < MIN_LACE_RADIUS:
+        return None
+    ann = m & (dt > 3) & (dt < 0.42 * R)  # rim annulus, minus the contour's own dark edge
+    n_ann = int(ann.sum())
+    if n_ann < 100:
+        return None
+    g = gray[y0:y1, x0:x1].astype(np.float32)
+    ctr = m & (dt > 0.55 * R)  # the doily's plain centre: pure sensor noise -> don't count noise specks as eyelets
+    hp = g - cv2.GaussianBlur(g, (0, 0), 2.0)
+    sigma = 1.4826 * float(np.median(np.abs(hp[ctr] - np.median(hp[ctr])))) if ctr.sum() > 50 else 0.0
+    k = max(3, int(round(0.09 * R))) | 1
+    bh = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    spots = ((bh > max(0.10 * max(float(g[ann].mean()), 1.0), 4.0 * sigma)) & ann).astype(np.uint8)
+    n, _, st, _ = cv2.connectedComponentsWithStats(spots, connectivity=8)
+    if n <= 1:
+        return 0.0
+    area, w, h = st[1:, cv2.CC_STAT_AREA], st[1:, cv2.CC_STAT_WIDTH], st[1:, cv2.CC_STAT_HEIGHT]
+    ok = (area >= 2) & (area <= max(6.0, (0.25 * R) ** 2)) & (np.maximum(w, h) < 3.5 * np.minimum(w, h))
+    blobs = ok.sum() / n_ann * 1000.0
+    cover = area[ok].sum() / n_ann * 100.0
+    return float(min(blobs / 5.0, cover / 1.8))
+
+
+def lace_label(score: float | None, model_label: str | None = None) -> str | None:
+    """plate / onderleggertje from a lace score; the model's own label settles the ambiguous band. None = undecided."""
+    if score is None:
+        return model_label if model_label in FLAT_ROUND else None
+    if LACE_BAND[0] <= score <= LACE_BAND[1] and model_label in FLAT_ROUND:
+        return model_label
+    return "onderleggertje" if score >= LACE_THRESHOLD else "paper_plate"
+
+
+def classify_flat_round(gray: np.ndarray, lab: np.ndarray, mask: np.ndarray,
+                        model_label: str | None = None) -> tuple[str, float | None]:
+    """The one plate-vs-onderleggertje decision: lace first, colour only when the mask is too small for lace."""
+    score = lace_score(gray, mask)
+    label = lace_label(score, model_label)
+    return (label if label is not None else flat_round_label(mask_chroma(lab, mask))), score
+
+
 def clean_mask(m: np.ndarray) -> np.ndarray:
     """Drop thin spikes/corner leaks of a raw mask: open (kernel ~6 % of the object size), keep the biggest blob,
     fill holes (lace doilies are speckled). Spikes inflate the hull / min-area rect downstream."""
@@ -66,15 +127,16 @@ def clean_mask(m: np.ndarray) -> np.ndarray:
 
 
 def refine_segments(bgr: np.ndarray, segs: list[tuple[str, float, np.ndarray]]) -> list[tuple[str, float, np.ndarray]]:
-    """clean_mask every segment, then settle plate vs onderleggertje by colour."""
+    """clean_mask every segment, then settle plate vs onderleggertje by their lace (colour only for tiny masks)."""
     if not segs:
         return segs
     lab = to_lab(bgr)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     out = []
     for lbl, sc, m in segs:
         m = clean_mask(m)
         if lbl in FLAT_ROUND and m.any():
-            lbl = flat_round_label(mask_chroma(lab, m))
+            lbl = classify_flat_round(gray, lab, m, lbl)[0]
         out.append((lbl, sc, m))
     return out
 
