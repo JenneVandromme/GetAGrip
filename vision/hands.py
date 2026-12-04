@@ -97,7 +97,9 @@ class Hand:
 
 class HandDetector:
     def __init__(self, num_hands: int = 2, min_confidence: float = 0.3, mirrored: bool = False,
-                 model_path: str | Path | None = None):
+                 model_path: str | Path | None = None, roi=None):
+        """``roi``: the OBJECT ImageROI (vision/roi.py). Hands are then only searched (and kept) in that ROI's
+        columns from the top of the image down to its bottom edge (``hand_roi_box``). None = whole image."""
         try:
             import mediapipe as mp
             from mediapipe.tasks.python import BaseOptions, vision
@@ -112,7 +114,12 @@ class HandDetector:
             self._task.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB,  # first call logs too
                                                  data=np.zeros((64, 64, 3), np.uint8)), 0)
         self.mirrored = mirrored
+        self.roi = roi
         self._t_last = 0
+
+    def hand_box(self, shape) -> tuple[int, int, int, int] | None:
+        from vision.roi import hand_roi_box
+        return hand_roi_box(self.roi, shape, self.mirrored) if self.roi is not None else None
 
     @staticmethod
     def _create(vision, BaseOptions, path, num_hands, min_confidence):
@@ -127,11 +134,22 @@ class HandDetector:
         ts = int((time.perf_counter() if t is None else t) * 1000)
         ts = max(ts, self._t_last + 1)  # VIDEO mode needs strictly increasing timestamps
         self._t_last = ts
-        img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        box = self.hand_box(bgr.shape[:2])
+        ox, oy = 0, 0
+        if box is not None:  # only look for hands in the hand ROI (crop), map points back to the full image
+            ox, oy, x1, y1 = box
+            bgr = bgr[oy:y1, ox:x1]
+        ch, cw = bgr.shape[:2]
+        img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB,
+                             data=np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
         res = self._task.detect_for_video(img, ts)
         hands = []
         for k, lms in enumerate(res.hand_landmarks):
-            pts = np.array([[p.x * w, p.y * h] for p in lms], dtype=np.float32)
+            pts = np.array([[p.x * cw + ox, p.y * ch + oy] for p in lms], dtype=np.float32)
+            if box is not None:  # palm centre must be inside the hand ROI (landmarks may extrapolate outside)
+                cx, cy = pts[[0, 5, 9, 13, 17]].mean(axis=0)
+                if not (box[0] <= cx < box[2] and box[1] <= cy < box[3]):
+                    continue
             z = np.array([p.z for p in lms], dtype=np.float32)
             side, score = "?", 0.0
             if res.handedness and k < len(res.handedness) and res.handedness[k]:

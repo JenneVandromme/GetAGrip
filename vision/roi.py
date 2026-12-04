@@ -175,6 +175,20 @@ class ImageROI:
         return cls.from_dict(json.loads(Path(path).read_text()))
 
 
+def hand_roi_box(obj_roi: ImageROI | None, shape: tuple[int, int], mirrored: bool = False
+                 ) -> tuple[int, int, int, int] | None:
+    """Pixel box where hands count: the object ROI's columns, from the top of the image down to the ROI's
+    bottom edge (= the object ROI + everything straight above it). Exclusion boxes are ignored for hands.
+    ``mirrored``: the image was flipped left/right (selfie view), so flip the box too."""
+    if obj_roi is None or obj_roi.is_empty():
+        return None
+    w = int(shape[1])
+    x0, _, x1, y1 = obj_roi.bbox_px(shape)
+    if mirrored:
+        x0, x1 = w - x1, w - x0
+    return x0, 0, x1, y1
+
+
 def load_optional_roi(path: str | Path = DEFAULT_ROI) -> ImageROI | None:
     p = Path(path)
     return ImageROI.load(p) if p.exists() else None
