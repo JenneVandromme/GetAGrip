@@ -45,6 +45,6 @@ def test_perpendicular_keeps_yaw_and_points_down():
 
 def test_default_geometry_follows_firmware_calibration():
     span = firmware_servo_span_deg()
-    assert span == 151.0  # fingers_calibration.h: both fingers 0 -> 151 deg
+    assert span == 152.0  # fingers_calibration.h: both fingers 0 -> 152 deg
     f = ParallelogramFinger()
     assert f.phi_closed_deg == 65.4 and abs(f.phi_open_deg - (65.4 + 88.8 / 144.5 * span)) < 1e-9

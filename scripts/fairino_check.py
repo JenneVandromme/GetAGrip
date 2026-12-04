@@ -183,6 +183,19 @@ def watch_joints(sdk) -> None:
         print()
 
 
+# The URDF/IK end at the flange: nothing knows the gripper + Halberd wrist is mounted, so a big J4/J5 turn can sweep
+# it through the arm. Real incident 2026-12-04 (J4 ~190 deg, wrist crushed). Bigger reorientations: drag by hand.
+MAX_WRIST_MOVE_DEG = 45.0   # J4, J5 only (J1-J3 keep the gripper's place on the arm, J6 spins it about its own axis)
+
+
+def big_joint_moves(dq_rad) -> list[str]:
+    """Problems for one MoveJ changing the joints by ``dq_rad``: J4 or J5 turning more than 45 deg."""
+    dq = np.degrees(np.abs(np.asarray(dq_rad, dtype=float)))
+    return [f"move turns J{j + 1} by {dq[j]:.0f} deg (> {MAX_WRIST_MOVE_DEG:.0f}): the software does not know the "
+            "gripper is mounted, a big wrist turn can crush it. Drag the arm by hand close to the start pose first."
+            for j in (3, 4) if dq[j] > MAX_WRIST_MOVE_DEG]
+
+
 def problems_before_moving(st: dict) -> list[str]:
     p = []
     if st["program_state"] in (2, 3):

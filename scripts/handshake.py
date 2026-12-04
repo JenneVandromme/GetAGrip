@@ -179,7 +179,9 @@ def main() -> None:
         from zed_live import open_live_camera
 
         cam = open_live_camera(args.camera, args.timeout)
-        det = HandDetector(num_hands=2, min_confidence=0.5)
+        from vision.roi import load_optional_roi
+        det = HandDetector(num_hands=2, min_confidence=0.5,  # ZED: hands only in/above the object ROI
+                           roi=load_optional_roi() if args.camera.startswith("zed") else None)
         hold, flow = PoseHold(), GestureFlow()
         mirror = (not args.no_mirror) and (not args.camera.startswith("zed"))
         sound = not args.no_sound

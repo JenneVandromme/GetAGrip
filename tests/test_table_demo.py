@@ -152,7 +152,8 @@ def test_full_demo_set_tap_and_cleanup_order(monkeypatch):
 
     cfg = ScrapeGraspConfig(finger_speed=1000.0, arm_lag=0.0, finger_delay=0.0, period=0.008)
     start_poses, final_poses = run_demo(
-        _FakeRobot(), _FakeGripper(), lambda: initial_detections, gestures=gestures, cfg=cfg
+        _FakeRobot(), _FakeGripper(), lambda: initial_detections, gestures=gestures, cfg=cfg,
+        rescan_each_move=False,  # static fake scene: a rescan would report the objects back at their start spots
     )
 
     assert gestures.thumbs_up_waits == 1
@@ -470,7 +471,8 @@ def test_table_demo_places_lid_on_cup_and_rides_together(monkeypatch):
     monkeypatch.setattr(exec_mod, "execute_place_object", lambda robot, plan, gripper=None, cfg=None, q_above=None, on_released=None: on_released() if on_released else None)
 
     gestures = _ScriptedGestures(events=[GestureEvent(kind="thumbs_up")], drop_taps=[])
-    start_poses, final_poses = run_demo(_FakeRobot(), _FakeGripper(), make_fake_detections, gestures=gestures)
+    start_poses, final_poses = run_demo(_FakeRobot(), _FakeGripper(), make_fake_detections, gestures=gestures,
+                                         rescan_each_move=False)
     assert "lid" in start_poses
     assert len(lid_calls) == 1
     assert np.allclose(lid_calls[0][1], (TABLE_SETTING_TARGETS["coffee_cup"].x, TABLE_SETTING_TARGETS["coffee_cup"].y))
@@ -489,3 +491,22 @@ def test_table_demo_places_lid_on_cup_and_rides_together(monkeypatch):
     tracker.detach("coffee_cup", cup_b)
     assert np.allclose(tracker._poses["lid"][:3, 3], [cup_b.x, cup_b.y, -0.0702 + CUP_HEIGHT_M])
     tracker.close()
+
+
+def test_refresh_pose_uses_fresh_scan_closest_detection():
+    """Look again before moving: the fresh scan's detection of the label closest to the last pose wins."""
+    from tasks.table_demo import refresh_pose
+    from vision.api import SeenObject
+
+    def mk(label, x, y):
+        T = np.eye(4)
+        T[:3, 3] = [x, y, -0.07]
+        return SeenObject(label, 0.9, T, (0.07, 0.07, 0.09), None, -0.07, np.zeros((4, 2)), 0.0)
+
+    parked = []
+    last = ObjectPose(0.11, -0.62)
+    scan = lambda: [mk("coffee_cup", 0.01, -0.59), mk("coffee_cup", 0.40, -0.10), mk("paper_plate", 0.1, -0.6)]
+    new = refresh_pose(scan, lambda: parked.append(1), "coffee_cup", last)
+    assert parked == [1] and np.allclose(new.xy, [0.01, -0.59])
+    # not seen -> keep the last known pose
+    assert refresh_pose(lambda: [], None, "coffee_cup", last) is last

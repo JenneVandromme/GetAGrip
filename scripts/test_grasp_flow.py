@@ -70,6 +70,9 @@ from tasks.hard_code_per_object import (
 )
 
 
+from fairino_check import big_joint_moves  # noqa: E402  (refuses big wrist swings: the model has no gripper)
+
+
 def wait_for_y(what: str) -> None:
     """Block until the user types y; q aborts (KeyboardInterrupt -> armed() stops the arm)."""
     while True:
@@ -275,6 +278,41 @@ def _acquire_objects(args) -> list | None:
     return objs
 
 
+def _best_scrape_plan(robot, args, label, arm_xy, cfg, objs, plan):
+    """The edge facing the TCP can be unreachable (e.g. after dragging the arm): try 12 edges around the object."""
+    import logging
+
+    from loguru import logger
+
+    logger.disable("airo_robots")  # silence the per-candidate IK failures
+    q_now = np.asarray(robot.get_joint_configuration(), dtype=float)
+    c = np.asarray(plan.center_xy, dtype=float)
+    best, first = None, None
+    try:
+        for k in range(13):
+            if k == 0:
+                cand = plan
+            else:
+                a = np.radians(30.0 * (k - 1))
+                cand = _build_plan(args, label, arm_xy=c + 0.35 * np.array([np.cos(a), np.sin(a)]), cfg=cfg, objs=objs)
+            q, iss = check_plan_reachability(robot, cand)
+            if first is None:
+                first = (cand, q, iss)
+            if iss or q is None:
+                continue
+            jump = float(np.degrees(np.abs(np.asarray(q) - q_now)).max())
+            if best is None or jump < best[0]:
+                best = (jump, cand, q, iss)
+    finally:
+        logger.enable("airo_robots")
+    if best is None:
+        return first
+    if best[1] is not plan:
+        print(f"  [flat] edge facing the TCP is not the best -> outward dir {np.round(best[1].outward_dir, 2)} "
+              f"(largest joint move {best[0]:.0f} deg)")
+    return best[1], best[2], best[3]
+
+
 def _build_plan(args, label: str, arm_xy, cfg: ScrapeGraspConfig, objs: list | None):
     if args.flow == "lid2":
         if args.cup_xy is not None:
@@ -401,6 +439,8 @@ def main() -> None:
         print_plan(plan, cfg)
 
         issues += preflight(robot, st)
+        if q_hover is not None:  # big one-shot MoveJ = wrist swings through the arm/gripper (seen 2026-12-04)
+            issues += big_joint_moves(np.asarray(q_hover) - robot.get_joint_configuration())
         if issues:
             print("\nNOT moving, because:")
             for issue in issues:

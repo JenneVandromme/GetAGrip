@@ -36,6 +36,7 @@ from tasks.hard_code_per_object import (
     execute_lid_on_cup,
     execute_place_object,
     plan_cup_grasp,
+    cup_approach_dirs,
     plan_lid_on_cup,
     plan_object_grasp,
     plan_place_object,
@@ -269,10 +270,10 @@ def _resolve_reachable_grasp_plan(
         r_dir = c_xy / r_norm if r_norm > 1e-6 else np.array([0.0, -1.0])
         perp = np.array([-r_dir[1], r_dir[0]])
         # Camera depth axis FIRST: 1) -ray (from behind cup toward camera), 2) +ray (camera side, same depth axis).
-        # Legacy radial/cardinal directions remain only as last-resort IK fallbacks.
+        # Remote main's radial (+-15..60 deg) and cardinal directions remain as last-resort IK fallbacks.
         cam_dirs = cup_approach_candidates(c_xy, camera_xy=cfg.camera_xy)
         raw_dirs = list(cam_dirs) + [
-            r_dir,
+            *cup_approach_dirs(c_xy),  # radial, then +-15..60 deg off radial
             np.array([0.0, -1.0]),
             perp,
             -perp,

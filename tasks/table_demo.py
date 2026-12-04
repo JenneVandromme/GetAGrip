@@ -298,6 +298,53 @@ def find_closest_object(
     return best
 
 
+PARK_POSE = Path(__file__).resolve().parents[1] / "poses" / "park.json"
+
+
+def make_park_fn(robot, cfg: ScrapeGraspConfig) -> Callable[[], None] | None:
+    """MoveJ to poses/park.json (arm out of the camera view) before every rescan; None if no robot / no pose."""
+    if robot is None:
+        return None
+    if not PARK_POSE.exists():
+        print(f"  [Vision] WARNING: {PARK_POSE.name} missing -> rescans happen with the arm wherever it is "
+              "(record one out of camera view: uv run python scripts/fairino_teach.py record park)")
+        return None
+    import json
+
+    from tasks.hard_code_per_object import _wait_move
+
+    q = np.radians(json.loads(PARK_POSE.read_text())["joints_deg"][0])
+
+    def park() -> None:
+        print("  [Vision] parking the arm out of camera view (poses/park.json) before rescanning")
+        _wait_move(robot.move_to_joint_configuration(q, joint_speed=cfg.joint_speed), "park", cfg.move_timeout_s)
+
+    return park
+
+
+def refresh_pose(rescan_fn: Callable[[], list] | None, park_fn: Callable[[], None] | None,
+                 label: str, last_pose: ObjectPose) -> ObjectPose:
+    """Look again right before moving ``label``: park, rescan, take the detection of ``label`` closest to its last pose."""
+    if rescan_fn is None:
+        return last_pose
+    if park_fn is not None:
+        park_fn()
+    try:
+        objs = rescan_fn()
+    except Exception as exc:
+        print(f"  [Vision] rescan failed ({exc}); using last known pose of '{label}'")
+        return last_pose
+    cands = [o for o in objs if canonical_label(o.label) == label]
+    if not cands:
+        print(f"  [Vision] '{label}' not seen in the fresh scan; using last known pose ({last_pose.x:+.3f}, {last_pose.y:+.3f})")
+        return last_pose
+    o = min(cands, key=lambda o: float(np.hypot(*(np.asarray(o.position[:2]) - last_pose.xy))))
+    new = ObjectPose(float(o.position[0]), float(o.position[1]), o.yaw)
+    d_mm = float(np.hypot(*(new.xy - last_pose.xy))) * 1000.0
+    print(f"  [Vision] fresh scan: {label} at ({new.x:+.3f}, {new.y:+.3f}) m ({d_mm:.0f} mm from last known)")
+    return new
+
+
 def set_the_table(
     robot,
     gripper,
@@ -311,8 +358,10 @@ def set_the_table(
     scene_tracker: SceneObjectTracker | None = None,
     pause_monitor: OpenPalmPauseMonitor | None = None,
     verify_rescan_fn: Callable[[], list] | None = None,
+    rescan_fn: Callable[[], list] | None = None,
+    park_fn: Callable[[], None] | None = None,
 ) -> None:
-    """Move all detected objects into their set-table positions in ``SET_ORDER``."""
+    """Move all detected objects into their set-table positions in ``SET_ORDER`` (rescanning before each move)."""
     print("\n=== STEP 1: SETTING THE TABLE ===")
     if pause_monitor is not None:
         pause_monitor.set_armed(True)
@@ -328,7 +377,7 @@ def set_the_table(
                 print(f"  [Skip] No set-table target configured for '{label}'.")
                 continue
 
-            from_pose = current_poses[label]
+            from_pose = current_poses[label] = refresh_pose(rescan_fn, park_fn, label, current_poses[label])
             to_pose = targets[label]
             ond_at_target = (
                 "onderleggertje" in current_poses
@@ -488,8 +537,10 @@ def clean_the_table(
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
     pause_monitor: OpenPalmPauseMonitor | None = None,
+    rescan_fn: Callable[[], list] | None = None,
+    park_fn: Callable[[], None] | None = None,
 ) -> None:
-    """Return every object to its saved start pose in ``CLEANUP_ORDER`` (opposite of setting order)."""
+    """Return every object to its saved start pose in ``CLEANUP_ORDER`` (rescanning before each move)."""
     print("\n=== STEP 3: CLEANING THE TABLE ===")
     if pause_monitor is not None:
         pause_monitor.set_armed(True)
@@ -501,7 +552,7 @@ def clean_the_table(
             if label not in start_poses or label not in current_poses:
                 continue
 
-            from_pose = current_poses[label]
+            from_pose = current_poses[label] = refresh_pose(rescan_fn, park_fn, label, current_poses[label])
             to_pose = start_poses[label]
             pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and _is_plate_on_onderlegger(current_poses)) else 0.0
 
@@ -544,8 +595,10 @@ class TableDemoPipeline:
         dry_run: bool = False,
         bus=None,
         verify_rescan: bool = False,
+        rescan_each_move: bool = True,
     ) -> None:
         self.robot = robot
+        self.rescan_each_move = rescan_each_move
         self.gripper = gripper
         self.get_objects_fn = get_objects_fn
         self.gestures = gestures or TerminalGesturePlaceholder()
@@ -588,6 +641,8 @@ class TableDemoPipeline:
         self.current_poses = dict(self.start_poses)
 
         tracker = SceneObjectTracker(self.robot, self.table_z) if not self.dry_run else None
+        rescan_fn = self.get_objects_fn if self.rescan_each_move else None
+        park_fn = make_park_fn(self.robot, self.cfg) if (self.rescan_each_move and not self.dry_run) else None
         try:
             if tracker is not None:
                 tracker.set_all_resting(self.current_poses)
@@ -598,6 +653,7 @@ class TableDemoPipeline:
                 cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
                 pause_monitor=self.pause_monitor,
                 verify_rescan_fn=self.get_objects_fn if self.verify_rescan else None,
+                rescan_fn=rescan_fn, park_fn=park_fn,
             )
             if footprints:
                 for lbl, pose in self.current_poses.items():
@@ -614,7 +670,7 @@ class TableDemoPipeline:
             clean_the_table(
                 self.robot, self.gripper, self.current_poses, self.start_poses, self.table_z,
                 cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
-                pause_monitor=self.pause_monitor,
+                pause_monitor=self.pause_monitor, rescan_fn=rescan_fn, park_fn=park_fn,
             )
         finally:
             if tracker is not None:
@@ -781,6 +837,7 @@ def run_demo(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     bus=None,
+    rescan_each_move: bool = True,
 ) -> tuple[dict[str, ObjectPose], dict[str, ObjectPose]]:
     """Run the complete demo: thumbs up -> detect -> set table -> interactive taps -> thumbs up -> cleanup."""
     pipeline = TableDemoPipeline(
@@ -793,6 +850,7 @@ def run_demo(
         close_fn=close_fn,
         dry_run=dry_run,
         bus=bus,
+        rescan_each_move=rescan_each_move,
     )
     return pipeline.run()
 
@@ -846,6 +904,8 @@ def main() -> None:
     p.add_argument("--no-gripper", action="store_true", help="skip connecting to the Halberd BLE gripper")
     p.add_argument("--real-gripper", action="store_true",
                    help="with --sim: drive the real physical MEGAGRIPPER over BLE alongside the simulated arm!")
+    p.add_argument("--no-rescan", action="store_true",
+                   help="do NOT park + rescan before every pick (default: look again before each move)")
     p.add_argument("--verify-rescan", action="store_true",
                    help="re-scan vision after each set_table move and retry once if an object did not move")
     p.add_argument("--gripper-name", default="MEGAGRIPPER", help="Halberd BLE name (default MEGAGRIPPER)")
@@ -1083,7 +1143,7 @@ def main() -> None:
                 else:
                     TableDemoPipeline(
                         robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus,
-                        verify_rescan=args.verify_rescan,
+                        verify_rescan=args.verify_rescan, rescan_each_move=not args.no_rescan,
                     ).run()
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")

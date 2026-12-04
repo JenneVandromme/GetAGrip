@@ -324,7 +324,7 @@ class CupGraspPlan:
     approach_dir: np.ndarray      # (2,) horizontal unit vector pointing into the cup
     squeeze_pct: float            # finger % giving CUP_DIAMETER_BOTTOM_M spacing
     T_pregrasp: np.ndarray        # (4, 4) next to the cup, wrist horizontal, cup_grasp_height_m above table
-    T_grasp: np.ndarray           # (4, 4) fingertips 5 cm past cup center, wrist horizontal
+    T_grasp: np.ndarray           # (4, 4) TCP cup_overshoot_m past cup center, wrist horizontal
     T_lift: np.ndarray            # (4, 4) lifted straight up, wrist still horizontal
     roll_deg: float = 0.0         # cfg.cup_roll_deg used for the poses (J6-only roll, connector up)
 
@@ -656,6 +656,32 @@ def plan_cup_grasp(
         T_lift=T_lift,
         roll_deg=float(cfg.cup_roll_deg),
     )
+
+
+CUP_APPROACH_OFFSETS_DEG: tuple[float, ...] = (0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0, -60.0, 60.0)
+
+
+def cup_approach_dirs(center_xy) -> list[np.ndarray]:
+    """Radial approach first, then rotated +-15..60 deg (exact radial can be unreachable for cups close to the base)."""
+    c = np.asarray(center_xy, dtype=float).reshape(2)
+    r = float(np.linalg.norm(c))
+    base = np.arctan2(c[1], c[0]) if r > 1e-6 else -np.pi / 2
+    return [np.array([np.cos(base + np.radians(d)), np.sin(base + np.radians(d))]) for d in CUP_APPROACH_OFFSETS_DEG]
+
+
+def reachable_cup_plan(robot, plan: "CupGraspPlan", cfg: "ScrapeGraspConfig"):
+    """First cup plan (radial, then rotated approaches) that passes ``check_plan_reachability``; else the radial one."""
+    first = None
+    for i, d in enumerate(cup_approach_dirs(plan.center_xy)):
+        cand = plan if i == 0 else plan_cup_grasp(plan.center_xy, plan.table_z, approach_dir=d, cfg=cfg)
+        q, issues = check_plan_reachability(robot, cand)
+        if first is None:
+            first = (cand, q, issues)
+        if not issues:
+            if i:
+                print(f"  [cup] radial approach unreachable -> approaching {CUP_APPROACH_OFFSETS_DEG[i]:+.0f} deg off radial")
+            return cand, q, issues
+    return first
 
 
 def plan_place_cup(
@@ -1071,11 +1097,18 @@ def resolve_plan_reachability(
         for d in cup_approach_candidates(plan.center_xy, camera_xy=cfg.camera_xy):
             if float(np.dot(d, plan.approach_dir)) < 0.99:
                 alts.append(("camera-side (+ray) along depth axis", plan_cup_grasp(plan.center_xy, plan.table_z, approach_dir=d, cfg=cfg)))
+        for off_deg, d in zip(CUP_APPROACH_OFFSETS_DEG, cup_approach_dirs(plan.center_xy)):
+            alts.append((f"{off_deg:+.0f} deg off radial (fallback)", plan_cup_grasp(plan.center_xy, plan.table_z, approach_dir=d, cfg=cfg)))
     elif isinstance(plan, ScrapeGraspPlan):
         stack_z_m = float(plan.T_touch[2, 3]) - float(plan.table_z) - cfg.surface_z_offset_m - cfg.tcp_to_fingertip_z_m
         opp = -plan.outward_dir
         desc = "opposite perpendicular side" if plan.label in ROUND_SCRAPE_DIAMETERS_M else "opposite short-axis side"
         alts.append((desc, plan_scrape_grasp(plan.label, plan.center_xy, plan.table_z, stack_z_m=stack_z_m, cfg=cfg, outward_dir=opp)))
+        if plan.label in ROUND_SCRAPE_DIAMETERS_M:
+            base_ang = float(np.arctan2(plan.outward_dir[1], plan.outward_dir[0]))
+            for deg in (30, -30, 150, -150, 60, -60, 120, -120, 90, -90):
+                u = np.array([np.cos(base_ang + np.radians(deg)), np.sin(base_ang + np.radians(deg))], dtype=float)
+                alts.append((f"{deg:+d} deg off perpendicular (fallback)", plan_scrape_grasp(plan.label, plan.center_xy, plan.table_z, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u)))
 
     for desc, cand in alts:
         q_alt, alt_issues = check_plan_reachability(robot, cand)

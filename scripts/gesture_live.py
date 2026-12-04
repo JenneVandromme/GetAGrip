@@ -65,7 +65,9 @@ def main() -> None:
     args = ap.parse_args()
 
     cam = open_live_camera(args.camera, args.timeout)
-    det = HandDetector(num_hands=2, min_confidence=0.5)
+    from vision.roi import load_optional_roi
+    det = HandDetector(num_hands=2, min_confidence=0.5,  # ZED: hands only in/above the object ROI
+                       roi=load_optional_roi() if args.camera.startswith("zed") else None)
     hold, flow = PoseHold(), GestureFlow()
     mirror = (not args.no_mirror) and (not args.camera.startswith("zed"))
     sound, show_depth = not args.no_sound, args.depth
