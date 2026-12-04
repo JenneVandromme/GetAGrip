@@ -219,3 +219,36 @@ def test_classify_flat_round_uses_signed_b_star_in_ambiguous_lace_band(monkeypat
     monkeypatch.setattr(segments, "lace_score", lambda g, m: None)
     assert segments.classify_flat_round(gray, plate_lab, mask, model_label="onderleggertje")[0] == "paper_plate"
     assert segments.classify_flat_round(gray, doily_lab, mask, model_label="paper_plate")[0] == "onderleggertje"
+
+
+def test_lace_score_rejects_fluted_plate_rim_regardless_of_colour():
+    from vision import segments
+
+    # Synthetic fluted disc (R=55): alternating bright ridges and dark valleys around the rim annulus, neutral colour
+    h, w = 160, 160
+    yy, xx = np.mgrid[0:h, 0:w]
+    dx, dy = xx - 80.0, yy - 80.0
+    r = np.hypot(dx, dy)
+    theta = np.arctan2(dy, dx)
+    mask = r <= 55.0
+    gray = np.full((h, w), 160.0, np.float32)
+    rim = mask & (r >= 35.0)
+    gray[rim] += 38.0 * np.sin(36.0 * theta[rim])  # strong symmetric radial flutes
+    gray_u8 = np.clip(gray, 0, 255).astype(np.uint8)
+    neutral_lab = segments.to_lab(np.repeat(gray_u8[..., None], 3, axis=-1))
+
+    assert segments.lace_score(gray_u8, mask) == 0.0
+    assert segments.classify_flat_round(gray_u8, neutral_lab, mask, model_label="onderleggertje")[0] == "paper_plate"
+
+
+def test_tracker_uses_median_b_star_inside_lace_band():
+    from vision.detect import Detection
+    from vision.tracker import TemporalObjectTracker
+
+    tr = TemporalObjectTracker(min_hits=2, window=5)
+    for b_star, lbl in [(14.0, "paper_plate"), (12.0, "paper_plate"), (10.0, "onderleggertje")]:
+        d = Detection(lbl, (10.0, 10.0), 0.0, (5.0, 5.0), 100.0, np.zeros((0, 1, 2), np.float32), 0.9)
+        d.xy, d.height, d.lace, d.b_star = (0.3, -0.3), 0.02, 1.15, b_star
+        d.closing_yaw, d.length, d.width, d.area_m2 = 0.0, 0.18, 0.18, 0.0257
+        out = tr.update([d])
+    assert out[0].label == "paper_plate"

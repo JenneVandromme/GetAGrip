@@ -77,7 +77,7 @@ MIN_LACE_RADIUS = 14.0  # px (inscribed radius): smaller masks have no resolvabl
 
 
 def lace_score(gray: np.ndarray, mask: np.ndarray) -> float | None:
-    """Eyelet-ring score of a (cleaned) mask: ~0 for smooth plates, >= 2 for lace doilies, None if too small to judge."""
+    """Eyelet-ring score of a (cleaned) mask: ~0 for smooth or fluted plates, >= 2 for lace doilies, None if too small."""
     ys, xs = np.nonzero(mask)
     if len(xs) < 300:
         return None
@@ -93,6 +93,15 @@ def lace_score(gray: np.ndarray, mask: np.ndarray) -> float | None:
     if n_ann < 100:
         return None
     g = gray[y0:y1, x0:x1].astype(np.float32)
+    # Fluted plate rims & upturned dish lips produce bright ridges/highlights at least as strong as their dark valleys
+    # (p90 - p50 >= p50 - p10, asym <= 0.87), whereas flat lace doilies have dark holes punched into a flat bright
+    # sheet (p50 - p10 > p90 - p50, asym >= 1.22). Dimensionless ratio -> invariant to exposure, gain, and WB.
+    g_sm = cv2.GaussianBlur(g, (0, 0), max(2.0, 0.08 * R))
+    hp_ann = g[ann] - g_sm[ann]
+    p10, p50, p90 = np.percentile(hp_ann, [10.0, 50.0, 90.0])
+    asym = float(p50 - p10) / max(float(p90 - p50), 1.0)
+    if asym < 1.1:
+        return 0.0
     ctr = m & (dt > 0.55 * R)  # the doily's plain centre: pure sensor noise -> don't count noise specks as eyelets
     hp = g - cv2.GaussianBlur(g, (0, 0), 2.0)
     sigma = 1.4826 * float(np.median(np.abs(hp[ctr] - np.median(hp[ctr])))) if ctr.sum() > 50 else 0.0
