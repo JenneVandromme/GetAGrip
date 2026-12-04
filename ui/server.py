@@ -127,6 +127,8 @@ class Twin:
         self.t_arm = 0.0
         self.fingers = {"left": 0.0, "right": 0.0}
         self.objects: dict[str, dict] = {}
+        self._scene_mtime = -1.0
+        self._last_scene_check = 0.0
         self.rate = 0.0
         try:
             import mujoco
@@ -192,7 +194,7 @@ class Twin:
                 pass
             self._pose(self.q)
         return {"geoms": geoms, "bodies": self.bodies, "limits": lim, "home": self.q_home, "tool": tool,
-                "table_z": table_z,
+                "table_z": table_z, "targets": _table_targets_dict(),
                 "types": {"box": int(self.mj.mjtGeom.mjGEOM_BOX), "mesh": int(self.mj.mjtGeom.mjGEOM_MESH),
                           "sphere": int(self.mj.mjtGeom.mjGEOM_SPHERE),
                           "cylinder": int(self.mj.mjtGeom.mjGEOM_CYLINDER),
@@ -214,9 +216,29 @@ class Twin:
                 self.rate = 0.9 * self.rate + 0.1 / dt
             self.arm, self.t_arm = arm, now
 
+    def _sync_disk_objects(self, live_sim: bool):
+        if live_sim:
+            return
+        now = time.monotonic()
+        if now - self._last_scene_check < 0.35:
+            return
+        self._last_scene_check = now
+        try:
+            from sim.fairino.sim_objects import load_sim_objects, scene_file_path, to_ui_objects_dict
+
+            sf = scene_file_path()
+            mtime = sf.stat().st_mtime if sf.exists() else 0.0
+            if mtime != self._scene_mtime:
+                self._scene_mtime = mtime
+                self.objects = to_ui_objects_dict(load_sim_objects(sf))
+        except Exception:
+            pass
+
     def frame(self) -> dict:
         with self.lock:
             live = self.arm is not None and time.time() - self.t_arm < 1.5
+            src = (self.arm or {}).get("source", "idle") if live else "idle"
+            self._sync_disk_objects(live and src == "sim")
             arm = self.arm or {}
             last_q = arm.get("q")
             if not live:  # keep the last pose on screen, but don't show stale status as current
@@ -230,7 +252,7 @@ class Twin:
             tcp = arm.get("tcp") if live else None
             if tcp is None and not self.error:  # idle: TCP of the shown pose, from the model
                 tcp = (self.data.site_xpos[self.tcp_site] * 1000.0).tolist()
-            return {"src": arm.get("source", "idle") if live else "idle", "q": [round(v, 2) for v in q],
+            return {"src": src, "q": [round(v, 2) for v in q],
                     "tcp": tcp, "mode": arm.get("mode"), "state": arm.get("state"),
                     "fault": arm.get("fault"), "estop": arm.get("estop"), "enabled": arm.get("enabled"),
                     "hz": round(self.rate if live else 0.0, 1), "bodies": bodies, "fingers": self.fingers,
@@ -254,6 +276,75 @@ def telemetry_listener(sock: socket.socket):
         if "objects" in msg and twin:
             with twin.lock:
                 twin.objects = dict(msg["objects"])
+
+
+def _table_targets_dict() -> list[dict]:
+    try:
+        from sim.fairino.sim_objects import SIM_OBJECT_SPECS
+        from tasks.table_demo import TABLE_SETTING_TARGETS
+
+        out = []
+        for lbl, pose in TABLE_SETTING_TARGETS.items():
+            spec = SIM_OBJECT_SPECS.get(lbl)
+            if spec:
+                out.append({"label": lbl, "x": pose.x, "y": pose.y, "yaw": pose.yaw,
+                            "shape": spec.shape, "size": [spec.length, spec.width, spec.height]})
+        return out
+    except Exception:
+        return []
+
+
+def _handle_sim_objects_action(req: dict) -> tuple[dict, int]:
+    from sim.fairino.sim_objects import (
+        clear_sim_objects,
+        load_sim_objects,
+        remove_sim_object,
+        spawn_demo_set,
+        spawn_sim_object,
+        to_ui_objects_dict,
+    )
+
+    act = str(req.get("action") or "list")
+    if act == "gesture":
+        try:
+            from ipc.bus import connect_bus
+            from vision.node import TOPIC_GESTURES
+
+            with connect_bus(name="ui-gesture", auto_start=False) as b:
+                b.publish(TOPIC_GESTURES, {"pose": req.get("pose"), "xy": req.get("xy"), "ts": time.time()})
+        except Exception:
+            pass
+        return {"ok": True}, 200
+
+    try:
+        if act == "preset":
+            objs = spawn_demo_set(scatter=False)
+        elif act == "scatter":
+            objs = spawn_demo_set(scatter=True)
+        elif act == "spawn":
+            lbl = str(req.get("label") or "coffee_cup")
+            x = float(req.get("x", 0.15))
+            y = float(req.get("y", -0.45))
+            yaw_deg = float(req.get("yaw_deg", 0.0))
+            spawn_sim_object(lbl, x, y, yaw=float(np.radians(yaw_deg)), replace_label=bool(req.get("replace", True)))
+            objs = load_sim_objects()
+        elif act == "remove":
+            objs = remove_sim_object(str(req.get("target") or ""))
+        elif act == "clear":
+            clear_sim_objects()
+            objs = []
+        else:
+            objs = load_sim_objects()
+    except Exception as e:
+        return {"error": str(e)}, 400
+
+    ui_objs = to_ui_objects_dict(objs)
+    if twin is not None:
+        with twin.lock:
+            twin.objects = dict(ui_objs)
+            twin._scene_mtime = -1.0
+        hub.send("pose", twin.frame())
+    return {"ok": True, "objects": ui_objs}, 200
 
 
 def pose_broadcaster():
@@ -782,6 +873,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(sorted(p.stem for p in (REPO / "poses").glob("*.json")))
         if path == "/api/info":
             return self._json(system_info())
+        if path == "/api/sim/objects":
+            from sim.fairino.sim_objects import load_sim_objects, to_ui_objects_dict
+
+            return self._json({"objects": to_ui_objects_dict(load_sim_objects()),
+                               "targets": _table_targets_dict()})
         f = (STATIC / ("index.html" if path == "/" else path.lstrip("/"))).resolve()
         if STATIC.resolve() not in f.parents or not f.is_file():
             return self._send(404, b"not found", "text/plain")
@@ -831,6 +927,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ip":
             link.ip = str(req.get("ip") or DEFAULT_IP).strip()
             return self._json({"ok": True})
+        if path == "/api/sim/objects":
+            res, code = _handle_sim_objects_action(req)
+            return self._json(res, code)
         self._json({"error": "unknown"}, 404)
 
     def _events(self):
@@ -859,7 +958,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 HANDOVER_ENV = "GETAGRIP_UI_HANDOVER"
-SERVER_FILES = [Path(__file__), Path(__file__).with_name("telemetry.py"), REPO / "sim" / "fairino" / "model.py"]
+SERVER_FILES = [Path(__file__), Path(__file__).with_name("telemetry.py"),
+                REPO / "sim" / "fairino" / "model.py", REPO / "sim" / "fairino" / "sim_objects.py"]
 # (ui/termd.py is NOT restarted with the server: that is the point. A new termd version is picked up when no
 # shell runs: the server replaces an outdated idle termd on the next shell.)
 _ports: dict = {}

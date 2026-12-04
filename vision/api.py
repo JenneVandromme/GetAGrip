@@ -253,6 +253,33 @@ class ObjectLocator:
         from vision.camera import open_camera
         from vision.locate import DEFAULT_BACKGROUND, Background, Locator
 
+        self._own_cam = isinstance(camera, str)
+        self.cam = open_camera(camera) if self._own_cam else camera
+        self._is_sim = bool(getattr(self.cam, "is_fairino_sim", False))
+        self._workspace = locator_kw.get("workspace")
+        if min_confidence is None:
+            min_confidence = float((seg_kw or {}).get("conf", 0.25))
+        self.min_confidence = float(min_confidence)
+        self.frames = max(1, int(frames))
+        self.min_hits = min_hits
+        self.match_radius_m = float(match_radius_m)
+        self.last_image, self.last_detections = None, []
+
+        if self._is_sim:
+            from sim.fairino.sim_objects import SIM_CAM_H, SIM_CAM_W, default_table_z, sim_camera_extrinsics
+
+            tz = default_table_z()
+            self.calib = TableCalibration(
+                H=np.eye(3).tolist(),
+                image_size=(SIM_CAM_W, SIM_CAM_H),
+                rms_error_mm=0.0,
+                n_points=4,
+                table_z=tz,
+                T_base_cam=sim_camera_extrinsics(tz).tolist(),
+            )
+            self.locator = None
+            return
+
         self.calib = calib if calib is not None and not isinstance(calib, (str, Path)) \
             else TableCalibration.load(calib or DEFAULT_CALIB)
         segmenter, bg = None, None
@@ -270,15 +297,6 @@ class ObjectLocator:
         else:
             segmenter = seg  # anything with segment(bgr) -> [(label, score, mask)], e.g. a fine-tuned model
         self.locator = Locator(self.calib, bg, segmenter=segmenter, **locator_kw)
-        if min_confidence is None:
-            min_confidence = float((seg_kw or {}).get("conf", 0.25))
-        self.min_confidence = float(min_confidence)
-        self.frames = max(1, int(frames))
-        self.min_hits = min_hits
-        self.match_radius_m = float(match_radius_m)
-        self._own_cam = isinstance(camera, str)
-        self.cam = open_camera(camera) if self._own_cam else camera
-        self.last_image, self.last_detections = None, []
 
     def get_objects(self, labels: tuple[str, ...] | None = None, frames: int | None = None,
                     min_hits: int | None = None) -> list[SeenObject]:
@@ -293,7 +311,13 @@ class ObjectLocator:
                     raise
                 break
             stamp = getattr(self.cam, "stamp", None) or time.time()
-            dets = self.locator.locate(img, self.cam.read_depth(), self.cam.K)
+            if self._is_sim:
+                dets = list(getattr(self.cam, "last_detections", []))
+                if self._workspace is not None:
+                    (x0, x1), (y0, y1) = self._workspace
+                    dets = [d for d in dets if x0 <= d.xy[0] <= x1 and y0 <= d.xy[1] <= y1]
+            else:
+                dets = self.locator.locate(img, self.cam.read_depth(), self.cam.K)
             self.last_image, self.last_detections = img, dets
             frame_objs = [SeenObject.from_detection(d, self.calib.table_z, stamp) for d in dets]
             frame_objs = [o for o in frame_objs if o.confidence >= self.min_confidence]

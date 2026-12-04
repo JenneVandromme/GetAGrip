@@ -451,7 +451,7 @@ def test_interactive_survives_unreachable_drop_and_grab(monkeypatch):
 
 
 def test_table_demo_places_lid_on_cup_and_rides_together(monkeypatch):
-    import tasks.table_demo as demo_mod
+    import tasks.motion_executor as exec_mod
     from tasks.hard_code_per_object import CUP_HEIGHT_M
     from tasks.table_demo import SceneObjectTracker, make_fake_detections
 
@@ -465,9 +465,9 @@ def test_table_demo_places_lid_on_cup_and_rides_together(monkeypatch):
             on_released()
         return []
 
-    monkeypatch.setattr(demo_mod, "execute_lid_on_cup", fake_lid)
-    monkeypatch.setattr(demo_mod, "execute_grasp", lambda robot, plan, gripper=None, cfg=None, close_fn=None, q_first=None, on_grasped=None: on_grasped() if on_grasped else [])
-    monkeypatch.setattr(demo_mod, "execute_place_object", lambda robot, plan, gripper=None, cfg=None, q_above=None, on_released=None: on_released() if on_released else None)
+    monkeypatch.setattr(exec_mod, "execute_lid_on_cup", fake_lid)
+    monkeypatch.setattr(exec_mod, "execute_grasp", lambda robot, plan, gripper=None, cfg=None, close_fn=None, q_first=None, on_grasped=None: on_grasped() if on_grasped else [])
+    monkeypatch.setattr(exec_mod, "execute_place_object", lambda robot, plan, gripper=None, cfg=None, q_above=None, on_released=None: on_released() if on_released else None)
 
     gestures = _ScriptedGestures(events=[GestureEvent(kind="thumbs_up")], drop_taps=[])
     start_poses, final_poses = run_demo(_FakeRobot(), _FakeGripper(), make_fake_detections, gestures=gestures)

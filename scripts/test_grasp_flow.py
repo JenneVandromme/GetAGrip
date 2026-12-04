@@ -99,7 +99,7 @@ def run_scrape(robot, plan, gripper, cfg, args, q_hover, release=open_fingers) -
         if gripper is not None:
             gripper.set_speed(cfg.finger_speed)
             gripper.set_both(plan.comp.end, plan.comp.end)
-    elif args.sim:  # fake SDK has no ServoCart: step straight to the post-close pose
+    elif args.sim and gripper is None:  # sim without gripper: step straight to the post-close pose
         _wait_move(robot.move_linear_to_tcp_pose(plan.comp.pose_at(plan.comp.duration),
                                                  linear_speed=cfg.linear_speed), "sim_close", cfg.move_timeout_s)
     else:
@@ -141,7 +141,7 @@ def run_lid2(robot, plan: LidOnCupPlan, gripper, cfg, args, q_hover) -> list[tup
         if gripper is not None:
             gripper.set_speed(plan.comp.speed)
             gripper.set_both(plan.comp.end, plan.comp.end)
-    elif args.sim:  # fake SDK has no ServoCart: step straight to the post-close pose
+    elif args.sim and gripper is None:  # sim without gripper: step straight to the post-close pose
         _wait_move(robot.move_linear_to_tcp_pose(plan.comp.pose_at(plan.comp.duration),
                                                  linear_speed=cfg.linear_speed), "sim_close", cfg.move_timeout_s)
     else:
@@ -241,11 +241,10 @@ def main() -> None:
         gripper = None
         log: list[tuple] = []
         try:
-            if not args.no_gripper and not args.sim:
-                from robot.halberd_gripper import HalberdFingers
+            if not args.no_gripper:
+                from robot.gripper_node import connect_gripper
 
-                print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
-                gripper = HalberdFingers.connect(args.gripper_name)
+                gripper = connect_gripper(args.gripper_name, sim=args.sim)
             run = FLOWS[args.flow]
             with armed(sdk, args.speed, gripper):
                 log = run(robot, plan, gripper, cfg, args, q_hover)
@@ -260,14 +259,13 @@ def main() -> None:
 
 
 def run_by_hand(args, cfg, target_args) -> None:
-    """--no-arm: gripper over BLE, arm steps done by hand."""
-    from robot.halberd_gripper import HalberdFingers
+    """--no-arm: gripper over BLE (or persistent gripper_node), arm steps done by hand."""
+    from robot.gripper_node import connect_gripper
 
     plan = _load_target_from_args(target_args, arm_xy=None, cfg=cfg)
     gripper = None
     if not args.no_gripper:
-        print(f"Connecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
-        gripper = HalberdFingers.connect(args.gripper_name)
+        gripper = connect_gripper(args.gripper_name, sim=args.sim)
     print(f"\n{args.flow} flow by hand (fingers will move; keep your fingers clear of the jaws).")
     try:
         FLOWS[args.flow](HandArm(), plan, gripper, cfg, args, None)

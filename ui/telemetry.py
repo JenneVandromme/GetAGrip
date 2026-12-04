@@ -49,10 +49,13 @@ def publish_fairino(sdk, source: str, hz: float = 30.0):
         while not stop.wait(1.0 / hz):
             try:
                 s = sdk.robot_state_pkg
-                send({"arm": {"source": source, "q": [float(v) for v in s.jt_cur_pos],
-                              "tcp": [float(v) for v in s.tl_cur_pos], "mode": int(s.robot_mode),
-                              "state": int(s.robot_state), "enabled": int(s.rbtEnableState),
-                              "estop": int(s.EmergencyStop), "fault": [int(s.main_code), int(s.sub_code)]}})
+                pkt = {"arm": {"source": source, "q": [float(v) for v in s.jt_cur_pos],
+                               "tcp": [float(v) for v in s.tl_cur_pos], "mode": int(s.robot_mode),
+                               "state": int(s.robot_state), "enabled": int(s.rbtEnableState),
+                               "estop": int(s.EmergencyStop), "fault": [int(s.main_code), int(s.sub_code)]}}
+                if hasattr(sdk, "sim_objects"):
+                    pkt["objects"] = sdk.sim_objects
+                send(pkt)
             except Exception:
                 pass
 

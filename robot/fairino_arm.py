@@ -107,15 +107,19 @@ def _orthonormalize_se3(T: np.ndarray) -> np.ndarray:
 
 
 def _candidate_seeds_rad(xyz, q_ref_rad: np.ndarray) -> list[np.ndarray]:
-    """Current config first, then Fairino +X and -X elbow postures aimed at (x, y)."""
+    """Current config first, then Fairino +X/-X top-down and horizontal-wrist postures aimed at (x, y)."""
     az = float(np.degrees(np.arctan2(xyz[1], xyz[0])))
     az_opp = float((az + 360.0) % 360.0 - 180.0)
+    az_c = float(np.clip(az, -170.0, 170.0))
+    az_opp_c = float(np.clip(az_opp, -170.0, 170.0))
     return [
         q_ref_rad,
-        np.radians([az, -90.0, -90.0, -90.0, 90.0, 0.0]),
-        np.radians([az, -60.0, -90.0, -120.0, 90.0, 0.0]),
-        np.radians([az_opp, -90.0, 90.0, -90.0, -90.0, 0.0]),
-        np.radians([az_opp, -120.0, 90.0, -60.0, -90.0, 0.0]),
+        np.radians([az_c, -90.0, -90.0, -90.0, 90.0, 0.0]),
+        np.radians([az_c, -60.0, -90.0, -120.0, 90.0, 0.0]),
+        np.radians([az_opp_c, -90.0, 90.0, -90.0, -90.0, 0.0]),
+        np.radians([az_opp_c, -120.0, 90.0, -60.0, -90.0, 0.0]),
+        np.radians([az_c, -125.0, -125.0, -100.0, az_c, 0.0]),
+        np.radians([90.0, -70.0, 115.0, -50.0, 68.0, 0.0]),
     ]
 
 
@@ -178,6 +182,9 @@ class FairinoArm:
         self.sdk = self.robot.robot
         if sim:
             print("[SIM] connected to the simulated Fairino FR3 (no real robot involved)")
+        from ui.telemetry import publish_fairino
+
+        self._stop_telemetry = publish_fairino(self.sdk, "sim" if sim else "real")
         time.sleep(0.2 if sim else 0.5)
 
     # ------------------------------------------------------------------ state & limits
@@ -469,6 +476,7 @@ class FairinoArm:
                 set_manual(self.sdk)
                 self._armed = False
         finally:
+            self._stop_telemetry()
             with self._hush():
                 self.robot.close()
             self._closed = True

@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 import time
 
+from sim.fairino.sim_objects import set_sim_fingers
 from ui.telemetry import send
 
 
@@ -21,6 +22,7 @@ class FakeHalberdFingers:
         self._t = time.monotonic()
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        set_sim_fingers(0.0, 0.0)
         threading.Thread(target=self._publish, daemon=True).start()
 
     @classmethod
@@ -43,6 +45,8 @@ class FakeHalberdFingers:
                 d = self._target[k] - self._pos[k]
                 step = self._speed[k] * dt
                 self._pos[k] = self._target[k] if abs(d) <= step else self._pos[k] + step * (1 if d > 0 else -1)
+            l_pct, r_pct = self._pos[0], self._pos[1]
+        set_sim_fingers(l_pct, r_pct)
 
     def _publish(self):
         last = None
@@ -62,7 +66,7 @@ class FakeHalberdFingers:
                 self._target[k] = float(v)
         if wait:
             deadline = time.monotonic() + self.timeout
-            while self.is_moving:
+            while self.is_moving():
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"Fingers did not reach {targets} within {self.timeout} s")
                 time.sleep(0.01)
@@ -78,7 +82,13 @@ class FakeHalberdFingers:
     def set_right(self, percent: float, wait: bool = True): self._move({1: percent}, wait)
     def set_both(self, left: float, right: float, wait: bool = True): self._move({0: left, 1: right}, wait)
 
+    def grab_cup(self, wait: bool = True):
+        self.open(wait=True)
+        self.set_both(50.0, 50.0, wait)
+
     def set_speed(self, percent_per_s: float, finger: int | None = None) -> None:
+        if percent_per_s <= 0:
+            raise ValueError("speed must be > 0")
         for k in ([finger] if finger is not None else [0, 1]):
             self._speed[k] = float(percent_per_s)
 
@@ -92,7 +102,6 @@ class FakeHalberdFingers:
         self._update()
         return self._pos[1]
 
-    @property
     def is_moving(self) -> bool:
         self._update()
         return any(abs(self._pos[k] - self._target[k]) > 1e-6 for k in self._pos)

@@ -12,15 +12,32 @@ PROGRAMS = [
         "about": "Set table (onderlegger, plate, napkin, cup + lid-on-cup with tap) -> interactive gesture pointing -> reverse cleanup. "
                  "GestureFlow dialogue: hold OPEN PALM to wake -> THUMBS UP (set/clean up) or POINT item -> POINT drop -> THUMBS UP.",
         "variants": [
-            {"label": "SIM (terminal input)",
+            {"label": "Sim: Watch & move spawned",
+             "args": ["--camera", "sim", "--watch", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
+            {"label": "Sim: Full demo (spawned)",
+             "args": ["--camera", "sim", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
+            {"label": "Sim: Fake detections + lid",
              "args": ["--fake-detections", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
-            {"label": "SIM + webcam gestures",
-             "args": ["--fake-detections", "--gesture-camera", "0",
-                      "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
-            {"label": "ZED + terminal", "args": ["--camera", "zed"]},
+            {"label": "Bus (fast, nodes running)", "args": ["--bus"]},
             {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
+            {"label": "ZED + terminal", "args": ["--camera", "zed"]},
+            {"label": "SIM + webcam gestures",
+             "args": ["--camera", "sim", "--gesture-camera", "0",
+                      "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
         ],
-        "placeholder": "--handshake --hover-mm 20",
+        "placeholder": "--spawn-preset --handshake --hover-mm 20",
+    },
+    {
+        "id": "goto", "title": "Vision -> pick object", "category": "Demo", "script": "scripts/fairino_goto.py",
+        "robot": True, "input": True, "moves": True,
+        "about": "Locate object(s) via vision (or logs/objects.json) and execute per-object scrape or top-down grasp.",
+        "variants": [
+            {"label": "Sim: Pick all", "args": ["--camera", "sim", "--all", "--speed", "60", "--joint-speed", "1.0",
+                                                "--linear-speed", "0.15"]},
+            {"label": "Dry-run plan", "args": ["--all", "--dry-run"], "moves": False},
+            {"label": "From objects.json", "args": ["--objects-json", "logs/objects.json"]},
+        ],
+        "placeholder": "--label paper_plate --place-x 0.05 --place-y -0.45",
     },
     {
         "id": "lid_on_cup", "title": "Lid onto cup", "category": "Demo", "module": "tasks.hard_code_per_object",
@@ -56,6 +73,38 @@ PROGRAMS = [
         "about": "Fingertip in ZED 3D / table plane -> the arm hovers above it. Camera must stay put.",
         "variants": [{"label": "Test", "args": ["test"]}, {"label": "Calibrate", "args": ["calibrate"]}],
         "placeholder": "--camera zed --hover 0.05",
+    },
+    {
+        "id": "perception_node", "title": "Perception node (keep warm)", "category": "Nodes",
+        "script": "scripts/perception_node.py", "robot": False, "camera": True,
+        "about": "Persistent ZED + YOLOE + MediaPipe Hands service on the IPC bus with unified HUD overlay. "
+                 "Publishes vision/gestures & vision/hands and serves vision/scan_objects.",
+        "variants": [
+            {"label": "ZED (3D)", "args": ["--camera", "zed"]},
+            {"label": "ZED + scan on start", "args": ["--camera", "zed", "--scan-on-start"]},
+            {"label": "Sim table (no hardware)", "args": ["--camera", "sim", "--no-hands", "--scan-on-start"]},
+            {"label": "Laptop cam (hands only)", "args": ["--camera", "0", "--no-objects"]},
+        ],
+        "placeholder": "--conf 0.25 --frames 3",
+    },
+    {
+        "id": "gripper_node", "title": "Gripper BLE node (keep warm)", "category": "Nodes",
+        "script": "scripts/gripper_node.py", "robot": False,
+        "about": "Keeps Halberd BLE (MEGAGRIPPER) connected in the background so task restarts don't wait 5 s for BLE scan.",
+        "variants": [
+            {"label": "MEGAGRIPPER (BLE)", "args": ["--name", "MEGAGRIPPER"]},
+            {"label": "Simulated (--sim)", "args": ["--sim"]},
+        ],
+    },
+    {
+        "id": "bus_monitor", "title": "IPC Bus monitor", "category": "Nodes",
+        "script": "scripts/bus_monitor.py", "robot": False,
+        "about": "Live inspector (like lcm-spy / ros2 topic echo) for all Pub/Sub topics and RPC calls on 127.0.0.1:7667.",
+        "variants": [
+            {"label": "Live stream (*)", "args": []},
+            {"label": "Status snapshot", "args": ["--status"]},
+            {"label": "Vision topics only", "args": ["--topic", "vision/*"]},
+        ],
     },
     {
         "id": "check", "title": "Arm status & recovery", "category": "Arm", "script": "scripts/fairino_check.py",
@@ -118,16 +167,38 @@ PROGRAMS = [
                      {"label": "Move fingers", "args": ["--name", "MEGAGRIPPER", "--move"], "moves": True}],
     },
     {
+        "id": "locate", "title": "Locate objects (vision)", "category": "Vision", "script": "scripts/locate_objects.py",
+        "robot": False, "camera": True,
+        "about": "Detect objects in 3D robot base frame and write logs/objects.json + logs/objects.png.",
+        "variants": [
+            {"label": "Sim scene", "args": ["--camera", "sim"]},
+            {"label": "ZED live", "args": ["--camera", "zed", "--show"]},
+        ],
+        "placeholder": "--conf 0.25 --frames 3",
+    },
+    {
         "id": "hands", "title": "Hand tracking", "category": "Vision", "script": "scripts/hand_live.py",
         "robot": False, "camera": True,
         "about": "Live MediaPipe hand landmarks (21 points per hand).",
         "variants": [{"label": "Laptop cam", "args": ["--camera", "0"]}, {"label": "ZED (USB)", "args": []}],
     },
     {
+        "id": "sim_objects", "title": "Sim table objects", "category": "Dev", "script": "scripts/sim_objects.py",
+        "robot": False,
+        "about": "Spawn, scatter, list, or clear challenge objects on the simulated Fairino table (syncs logs/objects.json).",
+        "variants": [
+            {"label": "Spawn demo set", "args": ["preset"]},
+            {"label": "Scatter random", "args": ["scatter"]},
+            {"label": "List objects", "args": ["list"]},
+            {"label": "Clear table", "args": ["clear"]},
+        ],
+        "placeholder": "spawn coffee_cup 0.22 -0.48",
+    },
+    {
         "id": "tests", "title": "Test suite", "category": "Dev", "module": "pytest",
         "robot": False,
         "about": "All unit tests (no hardware needed).",
         "variants": [{"label": "All tests", "args": ["-q"]}],
-        "placeholder": "tests/test_gestures.py -k clap",
+        "placeholder": "tests/test_bus_pipeline.py -q",
     },
 ]
