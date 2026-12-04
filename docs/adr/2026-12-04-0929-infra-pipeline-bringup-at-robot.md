@@ -70,3 +70,4 @@ Area: infra
   REJECTS any rolled solution whose joints 1-5 differ by >10 deg, so no wrist flips. Verified on the real controller: pregrasp
   [73,-48,137,-88,62,172] = unrolled + J6. New `poses/cup_ready.json` = that branch +150 mm [73,-87,129,-42,62,172].
   Transitions from the recorded poses to cup_ready all need big J5/J6 swings, so DRAG the arm near cup_ready by hand first.
+- 2026-12-04 11:45: cup grasp stopped short of the cup on the real arm: `cup_overshoot_m` 5 -> 8 cm (TCP 8 cm past the cup centre; place uses the same offset, so the cup still lands centred).

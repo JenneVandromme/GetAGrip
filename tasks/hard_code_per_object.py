@@ -208,7 +208,7 @@ class ScrapeGraspConfig:
     # J6-ONLY roll (other joints stay as in the unrolled solution). J6 soft limit +-175 deg and limit_problems keeps a
     # 2 deg margin, so 172 (8 deg short of upright, ~11 mm tip height difference); 174+ is refused.
     cup_roll_deg: float = 172.0
-    cup_overshoot_m: float = 5.0 * CM            # fingertips 5 cm past cup center (grasp 5 cm behind tips)
+    cup_overshoot_m: float = 8.0 * CM            # TCP 8 cm past cup center (was 5: real arm stopped short, 2026-12-04)
     cup_approach_standoff_m: float = 10.0 * CM   # pre-grasp / post-release distance before cup center
     cup_squeeze_width_m: float = CUP_DIAMETER_BOTTOM_M  # squeeze until finger gap == bottom diameter (4.7 cm)
 
@@ -566,7 +566,7 @@ def plan_place_cup(
 ) -> CupPlacePlan:
     """Plan horizontal-wrist transport & drop for a held ``coffee_cup``.
 
-    Because the fingertips are ``cup_overshoot_m`` (5 cm) past the cup center along ``approach_dir``,
+    Because the fingertips are ``cup_overshoot_m`` (8 cm) past the cup center along ``approach_dir``,
     placing the fingertips at ``target_center_xy + cup_overshoot_m * approach_dir`` sets the cup
     center right on ``target_center_xy``. Keeps the wrist horizontal during transit, drop, and retreat.
     """
