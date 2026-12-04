@@ -68,7 +68,7 @@ _MOVING_LINK_NAMES: tuple[str, ...] = (
     "wrist3_link",
 )
 # Distal bodies checked against the robot's central base/shoulder column for self-collision.
-_SELF_CHECK_DISTAL_LINKS: frozenset[str] = frozenset({"wrist2_link", "wrist3_link"})
+_SELF_CHECK_DISTAL_LINKS: frozenset[str] = frozenset({"wrist1_link", "wrist2_link", "wrist3_link"})
 
 
 @dataclass(frozen=True)
@@ -86,20 +86,22 @@ class Obstacle3D:
     is_box: bool = False
 
 
-# Backward mounting-profile exclusion zone in robot base frame [m]:
-# The arm stands on a 4.5 cm profile whose top sits at z = 0.0 m; add +2 cm safety margin
-# and block the entire backward half-space (y > 0) below z = 0.02 m so no arm link, wrist,
-# gripper, or held object can swing behind the base and collide with the profile.
-BACK_PROFILE_Y_MIN_M = 0.0
+# Mounting-profile exclusion zone in robot base frame [m]:
+# The arm stands centered on a ~20 cm wide aluminum extrusion profile running along X (y in [-0.10, +0.10]),
+# whose mounting plate sits at z = 0.0 m (table_z is ~-0.072 m in y < -0.10). Add +2 cm vertical safety
+# margin (z <= 0.02 m) across the table-side profile edge AND the entire backward half-space (y >= -0.10 m)
+# so no arm link, wrist, gripper, or held object can swing low onto the mounting profile or behind the base.
+BACK_PROFILE_Y_MIN_M = -0.10
 BACK_PROFILE_Z_TOP_M = 0.02
+_BACK_PROFILE_Y_MAX_M = 1.50
 BACK_PROFILE_EXCLUSION = Obstacle3D(
     label="back_profile",
-    xy=np.array([0.0, 0.75], dtype=float),  # covers x in [-1.50, 1.50], y in [0.0, 1.50]
+    xy=np.array([0.0, 0.5 * (BACK_PROFILE_Y_MIN_M + _BACK_PROFILE_Y_MAX_M)], dtype=float),  # x in [-1.50, 1.50], y in [-0.10, 1.50]
     z_bottom=-0.50,
     z_top=BACK_PROFILE_Z_TOP_M,
     yaw=0.0,
     hx=1.50,
-    hy=0.75,
+    hy=0.5 * (_BACK_PROFILE_Y_MAX_M - BACK_PROFILE_Y_MIN_M),
     is_box=True,
 )
 

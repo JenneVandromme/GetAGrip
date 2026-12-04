@@ -21,3 +21,4 @@ Branch: main   Owner: arm-safety session
 
 ## Log
 - 2026-12-04 12:54: Implemented `BACK_PROFILE_EXCLUSION` across `tasks/path_planner.py`, `tasks/motion_executor.py`, `scripts/test_grasp_flow.py`, `tasks/table_demo.py`, and added `test_backward_profile_exclusion_zone` in `tests/test_path_planner.py`.
+- 2026-12-04 13:52: Extended `BACK_PROFILE_Y_MIN_M` from `0.0` to `-0.10` m (covering the table-side half of the ~20 cm mounting profile rail where the wrist collided when going for a napkin near the edge) and added `wrist1_link` to `_SELF_CHECK_DISTAL_LINKS` in `tasks/path_planner.py`.

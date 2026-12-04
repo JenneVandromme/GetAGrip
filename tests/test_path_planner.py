@@ -252,6 +252,21 @@ def test_backward_profile_exclusion_zone(sim_robot):
     assert len(wps_escape) >= 1
     assert checker.check_config(wps_escape[-1], [], TABLE_Z, fingers_open=True).free
 
+    # 6. Table-side half of the mounting profile (y in [-0.10, 0.0], z <= 0.02 m) is ALSO blocked
+    T_front_profile = np.eye(4, dtype=float)
+    T_front_profile[:3, 3] = [0.10, -0.06, 0.01]
+    res_front = checker.check_tcp_and_held_pose(T_front_profile, [], TABLE_Z, fingers_open=True)
+    assert not res_front.free
+    assert "back_profile" in res_front.reason
+
+    # 7. Napkin close to the profile edge (y = -0.20, yaw = pi/2) picks safely from the table side (-Y), never +Y
+    gp_edge, qf_edge = _resolve_reachable_grasp_plan(
+        sim_robot, "paper_napkin", ObjectPose(0.10, -0.20, yaw=float(np.pi / 2)), TABLE_Z,
+        arm_xy=np.array([0.0, 0.0]), stack_z_m=0.0, to_pose=None, place_stack_z_m=0.0,
+        cfg=ScrapeGraspConfig(), obstacles=[],
+    )
+    assert qf_edge is not None and gp_edge.outward_dir[1] < -0.5
+
 
 def test_plate_on_onderlegger_off_center_cleanup_and_blocked_place_guard(sim_robot):
     """Off-center plate on onderleggertje (up to 9 cm) is still recognized as stacked and passes grasp/place checks."""
