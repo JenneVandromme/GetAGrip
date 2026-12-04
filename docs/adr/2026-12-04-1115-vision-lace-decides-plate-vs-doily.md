@@ -32,3 +32,10 @@ Supersedes (partly): 2026-12-04-1040-vision-one-detection-path-live-and-sim.md (
 ## Open
 - `tests/test_locate.py` renders eyelets on the synthetic doily now; the suite was not run to completion after that change.
 - Recordings: `data/zed_20261204/now_{a,b}_*.npz` (gitignored). Re-check the margins at midday: `lace=` in the HUD, plates should stay < 0.6.
+
+## Log
+- 2026-12-04 11:30: Live check on `zed:wolf.local` + 28 recorded frames (`data/zed_20261204/`):
+  - **Flat-object occluder & step fix (`vision/locate.py`)**: a 65 px (`1.7%`) overlap between the coffee cup rim (`h=94 mm`) and a napkin mask stretched the napkin hull to `341×111 mm` and shifted its center by `62 mm`, while the hard `h > 8 mm` step squashed plates. Now flat objects (`h_top < 0.03`) drop tall occluder pixels (`h >= 0.03`) and project `0 < h < 0.03` smoothly with `P[..., :2]` (napkins `204..225 mm`, zero blowups; plates `185×181 mm` median).
+  - **Cup hull spike fix (`vision/locate.py`)**: 2–5 flying depth pixels at `h = 10–15 mm` behind the cup spiked length to `99–134 mm` on 4/28 frames. Tall objects (`h_top >= 0.03`) now build the hull from `h > max(min_height, 0.5*h_top)` with MAD radial outlier trimming (all 28/28 cups `70..76 mm`, zero spikes). Updated stale `PROTOTYPES["coffee_cup"]["height"]` `0.11 -> 0.094` (matches `CUP_HEIGHT_M`).
+  - **Signed Lab `b*` tie-break (`vision/segments.py`)**: a fluted kraft plate hit `lace=1.18` inside `LACE_BAND` (`0.6..1.6`), while signed `b*` cleanly separated all 131 plate/doily masks across 34 frames (plates `+2..+23`, doilies `-20..-4`). `classify_flat_round` now settles `LACE_BAND` and small (`score=None`) masks by `mask_b_star > 0` instead of unsigned chroma / model label.
+  - **Flat-object +3.5..5% scale note**: RGB edge profiles are within `±0.5 px` of the physical edge and raw ZED depth measures all 5 flat objects within ~1% of true size (`T_base_cam` sits `553 mm` vs raw ZED `535 mm` above the table); left `table.json` untouched so live arm grasps aren't disturbed.

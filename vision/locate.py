@@ -36,7 +36,7 @@ DEFAULT_PROTOTYPES = CALIB_DIR / "objects.json"
 # cup top Ø 7.0 cm (area 0.0038 m²), kraft plate Ø 18.1 cm (0.0257 m²), napkin 19.7x10.3 cm (0.0203 m²),
 # white doily Ø 18.8 cm (0.0278 m²). Enrol (`--enroll`) to override.
 PROTOTYPES = {
-    "coffee_cup": {"area": 0.0038, "aspect": 1.05, "circ": 0.88, "height": 0.11, "chroma": 4.0},
+    "coffee_cup": {"area": 0.0038, "aspect": 1.05, "circ": 0.88, "height": 0.094, "chroma": 4.0},
     "paper_plate": {"area": 0.0257, "aspect": 1.0, "circ": 0.90, "height": 0.02, "chroma": 25.0},
     "paper_napkin": {"area": 0.0203, "aspect": 1.91, "circ": 0.71, "height": 0.004, "chroma": 12.0},
     "onderleggertje": {"area": 0.0278, "aspect": 1.0, "circ": 0.90, "height": 0.002, "chroma": 2.0},
@@ -323,22 +323,41 @@ class Locator:
         if self.min_depth_coverage > 0 and np.isfinite(hgt).any() and depth_cov < self.min_depth_coverage:
             return None  # reject depth-blind close-range/specular clutter
         h_top = float(np.clip(np.percentile(h[valid], 95), 0, None)) if valid.sum() > 20 else 0.0
-        # xy per pixel: measured 3D point where depth is good, else the table-plane hit (flat objects)
-        xy = plane_xy[blob].copy()
-        raised = valid & (h > self.min_height)
-        xy[raised] = P[blob][raised, :2]
-        if h_top >= 0.03 and raised.sum() > 20:
-            # tall (cup): no-depth pixels hit the table plane far BEHIND it -> stretched footprint. NOT for flat objects:
-            # their height (<= ~13 mm) is ZED depth noise, so "raised only" randomly drops half a plate (18x9 cm blob
-            # -> fails the plate size bounds -> relabelled napkin).
-            xy = xy[raised]
+        # xy per pixel: separate tall vs flat handling so neither contaminates the other.
+        if h_top >= 0.03:
+            # Tall object (cup): build the footprint from the upper half (h > 0.5*h_top, matching centre) with a
+            # radial MAD outlier trim so a few flying background-bleed depth pixels at h = 10-20 mm never stretch
+            # the convex hull to 100-134 mm.
+            top_mask = valid & (h > max(self.min_height, 0.5 * h_top))
+            raised = valid & (h > self.min_height)
+            pts = P[blob][top_mask if top_mask.sum() > 20 else raised, :2]
+            if len(pts) > 20:
+                med = np.median(pts, axis=0)
+                r = np.linalg.norm(pts - med, axis=1)
+                r_med = float(np.median(r))
+                mad = float(np.median(np.abs(r - r_med)))
+                keep = r <= max(r_med + 3.0 * 1.4826 * mad, r_med + 0.020)
+                xy = pts[keep] if keep.sum() > 20 else pts
+            else:
+                xy = plane_xy[blob]
+            top = xy
+        else:
+            # Flat object (plate, doily, napkin, lid): drop tall foreground occluder pixels (e.g. a cup rim >= 30 mm
+            # overlapping a napkin mask, which otherwise pulls the hull 15 cm toward the cup) and use P[..., :2]
+            # smoothly for all 0 < h < 30 mm (no discontinuous 8 mm step that squashed plates, while still correcting
+            # parallax on raised/tilted plate rims).
+            xy = plane_xy[blob].copy()
+            pos = valid & (h > 0.0) & (h < 0.03)
+            xy[pos] = P[blob][pos, :2]
+            not_occl = ~(valid & (h >= 0.03))
+            if not_occl.sum() > 20:
+                xy = xy[not_occl]
+            top = xy
         hull = cv2.convexHull(xy.astype(np.float32))
         area = float(cv2.contourArea(hull))
         if area < self.min_area_m2:
             return None
         per = cv2.arcLength(hull, True)
-        # centre: for tall objects use the top (cup rim), not the side wall
-        top = xy if h_top < 0.03 else P[blob][valid & (h > 0.5 * h_top), :2]
         (cx, cy), _, _ = cv2.minAreaRect((top if len(top) > 20 else xy).astype(np.float32))
         (x0, x1), (y0, y1) = self.workspace
         if not (x0 < cx < x1 and y0 < cy < y1):

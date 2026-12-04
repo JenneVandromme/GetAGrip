@@ -148,3 +148,74 @@ def test_locate_with_segmenter_fixes_labels_by_height(tmp_path):
     assert found["onderleggertje"].model_label == "paper_plate"
     for label, _, c, *_ in objects():
         assert np.linalg.norm(np.subtract(found[label].xy, c)) < 0.015, (label, found[label].xy, c)
+
+
+def test_flat_object_ignores_tall_occluder_and_cup_trims_flying_depth_pixels():
+    from vision.calibration import TableCalibration
+    from vision.locate import Locator
+
+    # Oblique camera similar to venue ZED (32 deg pitch), table at z=0
+    T_cam = look_at((-0.65, -0.35, 0.55), (0.15, -0.45, 0.0))
+    cal = TableCalibration(H=np.eye(3).tolist(), image_size=(W, H), rms_error_mm=0.0, n_points=4,
+                           table_z=0.0, T_base_cam=T_cam.tolist())
+    loc = Locator(cal)
+    # Build table plane depth
+    u, v = np.meshgrid(np.arange(W), np.arange(H))
+    rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)], -1) @ T_cam[:3, :3].T
+    depth = (0.0 - T_cam[2, 3]) / rays[..., 2]
+    P_tbl = rays * depth[..., None] + T_cam[:3, 3]
+    bgr = np.full((H, W, 3), 220, np.uint8)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    # 1. Flat napkin (20x10 cm) at (0.20, -0.50) whose bottom 3% mask pixels touch a 95 mm coffee cup rim in front
+    nap_mask = (np.abs(P_tbl[..., 0] - 0.20) <= 0.10) & (np.abs(P_tbl[..., 1] + 0.50) <= 0.05)
+    ys, xs = np.nonzero(nap_mask)
+    occl = nap_mask & (v >= ys.max() - 2)  # small strip of cup rim overlapping the napkin
+    d_nap = depth.copy()
+    d_nap[occl] = (0.095 - T_cam[2, 3]) / rays[occl, 2]
+    P, plane_xy = loc.geometry(d_nap, K)
+    det_nap = loc.measure(nap_mask, "paper_napkin", 0.8, lab, P, plane_xy, P[..., 2])
+    assert det_nap is not None
+    assert abs(det_nap.length - 0.20) < 0.02 and abs(det_nap.width - 0.10) < 0.02
+    assert np.hypot(det_nap.xy[0] - 0.20, det_nap.xy[1] + 0.50) < 0.015
+
+    # 2. Coffee cup (94 mm tall, 70 mm diameter) + 4 flying background-bleed pixels at h=14 mm far behind it
+    d_cup = depth.copy()
+    # Rays hitting cylinder top disk at z=0.094, center (0.0, -0.50), radius 0.035
+    s_top = (0.094 - T_cam[2, 3]) / rays[..., 2]
+    xy_top = (rays * s_top[..., None] + T_cam[:3, 3])[..., :2]
+    cup_top = np.hypot(xy_top[..., 0] - 0.0, xy_top[..., 1] + 0.50) <= 0.035
+    d_cup[cup_top] = s_top[cup_top]
+    # Add 4 flying pixels 60 mm behind the cup at h=14 mm inside the cup mask
+    s_fly = (0.014 - T_cam[2, 3]) / rays[..., 2]
+    xy_fly = (rays * s_fly[..., None] + T_cam[:3, 3])[..., :2]
+    fly = (np.hypot(xy_fly[..., 0] - 0.075, xy_fly[..., 1] + 0.50) <= 0.008) & ~cup_top
+    cup_mask = cup_top | fly
+    d_cup[fly] = s_fly[fly]
+    # Connect fly to cup_top via a thin bridge so single contour includes both, or test measure directly on merged mask
+    cup_mask = cv2.morphologyEx(cup_mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8)) > 0
+    P2, plane_xy2 = loc.geometry(d_cup, K)
+    det_cup = loc.measure(cup_mask, "coffee_cup", 0.85, lab, P2, plane_xy2, P2[..., 2])
+    assert det_cup is not None
+    assert det_cup.length < 0.085, f"cup length spiked to {det_cup.length*1000:.0f} mm"
+    assert abs(det_cup.height - 0.094) < 0.01
+
+
+def test_classify_flat_round_uses_signed_b_star_in_ambiguous_lace_band(monkeypatch):
+    from vision import segments
+
+    mask = np.zeros((100, 100), dtype=bool)
+    mask[10:90, 10:90] = True
+    gray = np.full((100, 100), 180, np.uint8)
+    # Warm kraft plate (BGR: low blue -> b* > 0) vs cool white doily (BGR: high blue -> b* < 0)
+    plate_lab = segments.to_lab(np.full((100, 100, 3), (120, 165, 195), np.uint8))
+    doily_lab = segments.to_lab(np.full((100, 100, 3), (245, 225, 215), np.uint8))
+
+    # Simulate fluted kraft plate / washed-out doily landing inside LACE_BAND (0.6..1.6) with WRONG model_label
+    monkeypatch.setattr(segments, "lace_score", lambda g, m: 1.18)
+    assert segments.classify_flat_round(gray, plate_lab, mask, model_label="onderleggertje")[0] == "paper_plate"
+    assert segments.classify_flat_round(gray, doily_lab, mask, model_label="paper_plate")[0] == "onderleggertje"
+    # Small mask (score=None) also uses signed b* rather than unsigned chroma (cool white has high unsigned chroma!)
+    monkeypatch.setattr(segments, "lace_score", lambda g, m: None)
+    assert segments.classify_flat_round(gray, plate_lab, mask, model_label="onderleggertje")[0] == "paper_plate"
+    assert segments.classify_flat_round(gray, doily_lab, mask, model_label="paper_plate")[0] == "onderleggertje"

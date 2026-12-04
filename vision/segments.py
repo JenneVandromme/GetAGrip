@@ -44,6 +44,23 @@ def mask_chroma(lab: np.ndarray, mask: np.ndarray) -> float:
     return float(np.median(np.linalg.norm(px[:, 1:] - 128, axis=1)))
 
 
+def mask_b_star(lab: np.ndarray, mask: np.ndarray) -> float:
+    """Median signed Lab b* (yellowness: >0 warm kraft plate, <=0 cool/neutral white doily) of the brighter half
+    of the mask. Cleanly separates plates (+2..+23) from doilies (-20..-4) even under cool light or sun stripes."""
+    px = lab[mask]
+    if len(px) == 0:
+        return 0.0
+    px = px[px[:, 0] >= np.median(px[:, 0])]
+    return float(np.median(px[:, 2] - 128.0))
+
+
+FLAT_ROUND_B_STAR = 0.0
+
+
+def flat_round_b_label(b_star: float, threshold: float = FLAT_ROUND_B_STAR) -> str:
+    return "paper_plate" if b_star > threshold else "onderleggertje"
+
+
 def flat_round_label(chroma: float, threshold: float | None = None) -> str:
     return "paper_plate" if chroma >= (FLAT_ROUND_CHROMA if threshold is None else threshold) else "onderleggertje"
 
@@ -103,10 +120,13 @@ def lace_label(score: float | None, model_label: str | None = None) -> str | Non
 
 def classify_flat_round(gray: np.ndarray, lab: np.ndarray, mask: np.ndarray,
                         model_label: str | None = None) -> tuple[str, float | None]:
-    """The one plate-vs-onderleggertje decision: lace first, colour only when the mask is too small for lace."""
+    """The one plate-vs-onderleggertje decision: clear lace first, signed Lab b* in the ambiguous band or tiny masks."""
     score = lace_score(gray, mask)
-    label = lace_label(score, model_label)
-    return (label if label is not None else flat_round_label(mask_chroma(lab, mask))), score
+    if score is not None and score > LACE_BAND[1]:
+        return "onderleggertje", score
+    if score is not None and score < LACE_BAND[0]:
+        return "paper_plate", score
+    return flat_round_b_label(mask_b_star(lab, mask)), score
 
 
 def clean_mask(m: np.ndarray) -> np.ndarray:
