@@ -204,7 +204,10 @@ class ScrapeGraspConfig:
 
     # Horizontal side grasp (coffee_cup)
     cup_grasp_height_m: float = 8.0 * CM         # wrist/fingertip height above table_z when grasping cup (8 cm, changed from 7 at the robot 2026-12-04)
-    cup_roll_180: bool = True                    # horizontal cup wrist rolled 180 deg: connector on top (2026-12-04)
+    # Horizontal (cup) wrist rolled about the approach axis so the gripper's connector is on TOP (2026-12-04).
+    # J6-ONLY roll (other joints stay as in the unrolled solution). J6 soft limit +-175 deg and limit_problems keeps a
+    # 2 deg margin, so 172 (8 deg short of upright, ~11 mm tip height difference); 174+ is refused.
+    cup_roll_deg: float = 172.0
     cup_overshoot_m: float = 5.0 * CM            # fingertips 5 cm past cup center (grasp 5 cm behind tips)
     cup_approach_standoff_m: float = 10.0 * CM   # pre-grasp / post-release distance before cup center
     cup_squeeze_width_m: float = CUP_DIAMETER_BOTTOM_M  # squeeze until finger gap == bottom diameter (4.7 cm)
@@ -268,6 +271,7 @@ class CupGraspPlan:
     T_pregrasp: np.ndarray        # (4, 4) next to the cup, wrist horizontal, cup_grasp_height_m above table
     T_grasp: np.ndarray           # (4, 4) fingertips 5 cm past cup center, wrist horizontal
     T_lift: np.ndarray            # (4, 4) lifted straight up, wrist still horizontal
+    roll_deg: float = 0.0         # cfg.cup_roll_deg used for the poses (J6-only roll, connector up)
 
 
 @dataclass(frozen=True)
@@ -441,15 +445,41 @@ def tcp_pose_horizontal(
     else:  # "-y"
         y_axis = -right_horiz
         x_axis = np.cross(y_axis, z_axis)
-    if cfg.cup_roll_180:  # 180 deg about the approach axis: the gripper's connector points up instead of at the table
-        x_axis, y_axis = -x_axis, -y_axis
 
     T = np.eye(4, dtype=float)
     T[:3, 0] = x_axis
     T[:3, 1] = y_axis
     T[:3, 2] = z_axis
     T[:3, 3] = [c_xy[0], c_xy[1], float(tcp_z)]
+    if cfg.cup_roll_deg:  # roll about the tool z (= approach = J6 axis): only J6 has to turn
+        T[:3, :3] = T[:3, :3] @ _rot_z(np.radians(cfg.cup_roll_deg))
     return T
+
+
+def _rot_z(a: float) -> np.ndarray:
+    c, s_ = np.cos(a), np.sin(a)
+    return np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+J6_ONLY_TOL_DEG = 10.0  # a rolled cup solution may differ from (unrolled + J6 roll) by at most this on joints 1-5
+
+
+def _cup_ik_j6_roll(robot, T_rolled: np.ndarray, roll_deg: float, seeds: list) -> np.ndarray | None:
+    """IK for a rolled horizontal cup pose that keeps joints 1-5 of the UNROLLED solution and only turns J6.
+
+    Refuses wrist-flipped branches (they swing the arm through itself, seen 2026-12-04)."""
+    T0 = T_rolled.copy()
+    T0[:3, :3] = T_rolled[:3, :3] @ _rot_z(np.radians(-roll_deg))
+    for seed in seeds:
+        q0 = robot.inverse_kinematics(T0, seed)
+        if q0 is None:
+            continue
+        s = np.array(q0, dtype=float)
+        s[5] += np.radians(roll_deg)
+        q = robot.inverse_kinematics(T_rolled, s)
+        if q is not None and float(np.degrees(np.abs(np.asarray(q)[:5] - s[:5])).max()) <= J6_ONLY_TOL_DEG:
+            return np.asarray(q, dtype=float)
+    return None
 
 
 def _choose_round_outward_dir(center_xy: np.ndarray, arm_xy: np.ndarray | None) -> np.ndarray:
@@ -524,6 +554,7 @@ def plan_cup_grasp(
         T_pregrasp=T_pregrasp,
         T_grasp=T_grasp,
         T_lift=T_lift,
+        roll_deg=float(cfg.cup_roll_deg),
     )
 
 
@@ -783,9 +814,9 @@ def _ik_seed(robot) -> np.ndarray:
 
 
 def _pose_seeds() -> list[np.ndarray]:
-    """Extra IK seeds from recorded poses (cup_ready.json = connector-up horizontal cup wrist branch)."""
+    """Extra IK seeds from recorded poses (demo.json = elbow config that reaches the horizontal cup grasp)."""
     out = []
-    for name in ("cup_ready", "demo", "touch2", "handshake"):  # cup_ready: connector-up horizontal wrist branch
+    for name in ("demo", "touch2", "handshake"):
         try:
             out.append(np.radians(json.loads((Path(__file__).resolve().parents[1] / "poses" / f"{name}.json")
                                              .read_text())["joints_deg"][0]))
@@ -831,9 +862,15 @@ def check_plan_reachability(robot, plan: ScrapeGraspPlan | CupGraspPlan | LidOnC
             + [("lift", plan.T_lift)]
         )
 
-    q = q_first = robot.inverse_kinematics(first_T, q_seed)
-    if q_first is None:
-        q = q_first = robot.inverse_kinematics(first_T, q_now)
+    if isinstance(plan, CupGraspPlan) and plan.roll_deg:
+        # J6-only roll: start from the normal elbow branch (demo pose first), never from wherever the arm is now
+        q = q_first = _cup_ik_j6_roll(robot, first_T, plan.roll_deg, _pose_seeds() + [q_now])
+        if q_first is None:
+            return None, [f"cup_pregrasp: no J6-only rolled ({plan.roll_deg:.0f} deg) IK solution"]
+    else:
+        q = q_first = robot.inverse_kinematics(first_T, q_seed)
+        if q_first is None:
+            q = q_first = robot.inverse_kinematics(first_T, q_now)
     for seed in ([] if q_first is not None else _pose_seeds()):  # real controller IK only finds the branch near its seed
         q = q_first = robot.inverse_kinematics(first_T, seed)
         if q_first is not None:

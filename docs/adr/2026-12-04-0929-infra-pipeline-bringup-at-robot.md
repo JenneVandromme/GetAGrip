@@ -63,3 +63,10 @@ Area: infra
   Colour rule finding for the plate/doily labels: under the cool light unsigned chroma overlapped (plates 9.1 / 14.0, doilies 13.0 / 11.2; wrong
   3 of 6), but the SIGNED Lab b* separates cleanly (plates +9.7 / +14.1, doilies -11.1 / -9.0) and so does lightness L (plates 184, doilies 217).
   Not applied: another session was editing `vision/segments.py` (colour.json threshold work) at the same time.
+- 2026-12-04 11:40: **SUPERSEDES the 11:20 entry. The wrist-flipped cup_ready made the arm move into itself** (no fault,
+  stopped). Now: J6-ONLY roll. `cup_roll_deg=172` (J6 soft limit +-175, `limit_problems` keeps 2 deg margin, and the
+  controller IK refuses 175 anyway). Fingers end 8 deg short of upright, ~11 mm tip height difference. `_cup_ik_j6_roll`
+  solves the UNROLLED pose from the demo/touch2/handshake seeds (never from the current joints), adds the roll to J6 and
+  REJECTS any rolled solution whose joints 1-5 differ by >10 deg, so no wrist flips. Verified on the real controller: pregrasp
+  [73,-48,137,-88,62,172] = unrolled + J6. New `poses/cup_ready.json` = that branch +150 mm [73,-87,129,-42,62,172].
+  Transitions from the recorded poses to cup_ready all need big J5/J6 swings, so DRAG the arm near cup_ready by hand first.
