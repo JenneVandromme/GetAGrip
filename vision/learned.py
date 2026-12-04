@@ -63,6 +63,13 @@ PROMPTS = {
     "paper_napkin": ["paper napkin", "napkin"],
     "onderleggertje": ["lace paper doily", "doily"],
 }
+# Opt-in 5-class prompt set including the coffee cup lid. Kept separate from PROMPTS so the
+# pre-cached 4-class offline prompt embedding hash (`yoloe-26s-seg-pe-*.pt`) is never invalidated.
+# Pre-cache online once with `YoloeSegmenter(prompts=PROMPTS_WITH_LID)` before switching offline.
+PROMPTS_WITH_LID = {
+    **PROMPTS,
+    "lid": ["coffee cup lid", "plastic cup lid", "lid"],
+}
 
 
 class YoloeSegmenter:
