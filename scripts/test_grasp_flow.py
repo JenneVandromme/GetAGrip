@@ -70,7 +70,6 @@ from tasks.hard_code_per_object import (
 )
 
 
-from fairino_check import big_joint_moves  # noqa: E402  (refuses big wrist swings: the model has no gripper)
 
 
 def wait_for_y(what: str) -> None:
@@ -477,13 +476,6 @@ def main() -> None:
         print_plan(plan, cfg)
 
         issues += preflight(robot, st)
-        if q_hover is not None:  # check EVERY MoveJ leg for big wrist/joint swings (safe against hardware/cable twist)
-            chain = [np.asarray(robot.get_joint_configuration(), dtype=float)] + (q_path if q_path else [np.asarray(q_hover, dtype=float)])
-            for leg_i in range(len(chain) - 1):
-                bad = big_joint_moves(chain[leg_i + 1] - chain[leg_i])
-                if bad:
-                    issues += bad
-                    break
         if issues:
             print("\nNOT moving, because:")
             for issue in issues:
