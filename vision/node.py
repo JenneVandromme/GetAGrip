@@ -378,6 +378,11 @@ class PerceptionNode:
         vis = draw_hands(img, hands, boxes=False, depth=depth_disp, K=self.cam.K) if hands else img.copy()
         if self.roi is not None:
             self.roi.draw(vis, mirrored=self.mirror)
+        last = getattr(self.locator, "last_detections", None) if self.locator is not None else None
+        if last and not self.mirror:  # masks + labels (+ chroma) of the last object scan, same overlay as zed_live
+            from vision.overlay import detections_to_segments, draw_segments
+
+            vis = draw_segments(vis, detections_to_segments(last, vis.shape[:2]))
         with self._state_lock:
             poses = dict(self._tracked_poses)
             footprints = dict(self._tracked_footprints)

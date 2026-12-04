@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from vision.detect import Detection, register_detector
+from vision.segments import refine_segments
 
 
 class YoloDetector:
@@ -76,7 +77,7 @@ class YoloeSegmenter:
     """Ultralytics YOLOE with text prompts -> per object (label, score, full-resolution bool mask).
 
     imgsz 640: clean masks (1280 clips masks to boxes on our photo) but lace doilies come out as "plate";
-    vision/locate.py fixes such labels with the measured height (HEIGHT_RANGE).
+    vision.segments.refine_segments fixes such labels by colour.
     Weights and prompt embeddings are cached in vision/.cache/models: after one online run
     (``scripts/fetch_assets.py --yoloe``) it works offline. Changing PROMPTS needs internet once
     (downloads the 254 MB text encoder into a temp dir, then only the small embedding file is kept).
@@ -142,4 +143,41 @@ class YoloeSegmenter:
             out.append((self.label_of[int(cls)], float(sc), m))
         if active_roi is not None:
             out = active_roi.filter_segments(out, full_shape)
-        return out
+        return refine_segments(bgr, out)
+
+
+class SimSegmenter:
+    """Segmenter for the simulated camera (``FairinoSimCamera``): the rendered scene's ground-truth shapes as
+    ``(label, score, mask)``, run through the same refine_segments (spikes + colour rule) and ROI as YOLOE.
+    Call ``segment`` on the image the camera just returned from ``read()``."""
+
+    def __init__(self, cam, roi=None):
+        from vision.roi import parse_roi
+
+        self.cam, self.roi = cam, parse_roi(roi)
+
+    def segment(self, bgr: np.ndarray, roi=None) -> list[tuple[str, float, np.ndarray]]:
+        from vision.roi import parse_roi
+
+        active_roi = self.roi if roi is None else parse_roi(roi)
+        dets = list(getattr(self.cam, "last_detections", []))
+        masks = []
+        for d in dets:
+            m = np.zeros(bgr.shape[:2], np.uint8)
+            cv2.fillPoly(m, [np.asarray(d.contour, np.int32).reshape(-1, 1, 2)], 1)
+            masks.append(m > 0)
+        out, above = [], np.zeros(bgr.shape[:2], bool)
+        for d, m in reversed(list(zip(dets, masks))):  # dets are painted lowest-first: upper objects hide lower ones
+            out.append((d.label, float(d.score), m & ~above))
+            above |= m
+        out.reverse()
+        if active_roi is not None:
+            out = active_roi.filter_segments(out, bgr.shape[:2])
+        return refine_segments(bgr, out)
+
+
+def make_segmenter(cam, **kw):
+    """The right segmenter for a camera: ground truth for the simulated one, YOLOE for real cameras."""
+    if getattr(cam, "is_fairino_sim", False):
+        return SimSegmenter(cam, roi=kw.get("roi"))
+    return YoloeSegmenter(**kw)

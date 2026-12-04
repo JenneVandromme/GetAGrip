@@ -17,44 +17,8 @@ import numpy as np
 
 from vision.camera import open_camera
 from vision.locate import filter_segments_by_depth
+from vision.overlay import draw_segments
 from vision.roi import DEFAULT_ROI, load_optional_roi, parse_roi, select_roi_interactive
-
-COLORS = {
-    "coffee_cup": (255, 255, 0),
-    "paper_plate": (0, 255, 0),
-    "paper_napkin": (0, 165, 255),
-    "onderleggertje": (255, 0, 255),
-}
-
-
-def draw_segmentation(img: np.ndarray, dets: list[tuple[str, float, np.ndarray]],
-                      depth: np.ndarray | None) -> np.ndarray:
-    """Overlay translucent YOLOE masks, contours, label/confidence, and median depth."""
-    if not dets:
-        return img.copy()
-    overlay = img.copy()
-    for lbl, _, mask in dets:
-        overlay[mask] = COLORS.get(lbl, (0, 255, 255))
-    vis = cv2.addWeighted(overlay, 0.35, img, 0.65, 0)
-    for idx, (lbl, sc, mask) in enumerate(dets):
-        col = COLORS.get(lbl, (0, 255, 255))
-        cnts, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cv2.drawContours(vis, cnts, -1, col, 2)
-        ys, xs = np.where(mask)
-        if len(xs) == 0:
-            continue
-        d_txt = ""
-        if depth is not None:
-            vals = depth[mask]
-            vals = vals[np.isfinite(vals)]
-            if len(vals) > 0:
-                d_txt = f" {np.median(vals):.2f}m"
-        pos = (max(10, int(xs.mean()) - 70), max(25, int(ys.mean())))
-        txt = f"{idx}:{lbl} {sc:.2f}{d_txt}"
-        cv2.putText(vis, txt, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3)
-        cv2.putText(vis, txt, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
-    return vis
-
 
 def depth_panel(depth: np.ndarray, min_m: float = 0.3, max_m: float = 2.0) -> np.ndarray:
     """Colourised depth map [m] with invalid pixels blacked out."""
@@ -85,17 +49,18 @@ def main() -> None:
 
     roi = None if args.no_roi else (parse_roi(args.roi) if args.roi is not None else load_optional_roi())
 
-    def make_seg():
-        from vision.learned import YoloeSegmenter
+    def make_seg(cam):
+        from vision.learned import make_segmenter
 
-        return YoloeSegmenter(weights=args.weights, conf=args.conf, imgsz=args.imgsz)
+        return make_segmenter(cam, weights=args.weights, conf=args.conf, imgsz=args.imgsz, roi=roi)
 
     use_seg = not args.no_seg
     show_depth = args.depth
-    segmenter = make_seg() if use_seg else None
+    segmenter = None
 
     win = f"ZED live ({args.camera}) [s: seg, d: depth, r: roi, q: quit]"
     with open_live_camera(args.camera, args.timeout) as cam:
+        segmenter = make_seg(cam) if use_seg else None
         cv2.namedWindow(win, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(win, 1600 if show_depth else 1280, 450 if show_depth else 720)
         while True:
@@ -113,7 +78,7 @@ def main() -> None:
                 dets = filter_segments_by_depth(dets, depth, getattr(cam, "K", None))
             t2 = time.time()
 
-            vis = draw_segmentation(img, dets, depth) if use_seg else img.copy()
+            vis = draw_segments(img, dets, depth) if use_seg else img.copy()
             if roi is not None:
                 roi.draw(vis)
             if show_depth and depth is not None:
@@ -140,7 +105,7 @@ def main() -> None:
             if k == ord("s"):
                 use_seg = not use_seg
                 if use_seg and segmenter is None:
-                    segmenter = make_seg()
+                    segmenter = make_seg(cam)
 
 
 if __name__ == "__main__":

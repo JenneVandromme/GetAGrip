@@ -26,6 +26,7 @@ import cv2
 import numpy as np
 
 from vision.detect import Detection
+from vision.segments import FLAT_ROUND, flat_round_label, mask_chroma
 
 CALIB_DIR = Path(__file__).resolve().parent / "calib"
 DEFAULT_BACKGROUND = CALIB_DIR / "background.npz"
@@ -45,15 +46,11 @@ PROTOTYPES = {
 # nearest prototype among the labels that fit (YOLOE calls lace doilies "plate" at 640 px; depth settles it).
 HEIGHT_RANGE = {
     "coffee_cup": (0.045, 0.18),
-    "paper_plate": (0.0, 0.06),  # plate vs doily is decided by colour (FLAT_ROUND_CHROMA), not height: depth noise ~ 8 mm
+    "paper_plate": (0.0, 0.06),  # plate vs doily is decided by colour (vision.segments.FLAT_ROUND_CHROMA), not height: depth noise ~ 8 mm
     "paper_napkin": (0.0, 0.03),
     "onderleggertje": (0.0, 0.06),
     "lid": (0.006, 0.030),
 }
-# Plate (kraft, coloured) vs onderleggertje (white lace): decided by median Lab chroma of the mask. >= this -> plate.
-# Tune on site: the live HUD (vision.locate.draw) prints c=<chroma> per object; use the midpoint between the two.
-FLAT_ROUND = ("paper_plate", "onderleggertje")
-FLAT_ROUND_CHROMA = 12.0
 # Physically plausible table-plane footprint bounds per label: (min_area_m2, max_area_m2, min_short_m, max_long_m).
 SIZE_RANGE = {
     "coffee_cup": (0.0015, 0.018, 0.035, 0.17),
@@ -356,7 +353,7 @@ class Locator:
         d.xy, d.length, d.width = (float(cx), float(cy)), float(long_), float(short)
         d.closing_yaw = float(long_axis + np.pi / 2)
         d.height, d.polygon = h_top, hull.reshape(-1, 2)
-        d.chroma = float(np.median(np.linalg.norm(lab[blob][:, 1:] - 128, axis=1)))
+        d.chroma = mask_chroma(lab, blob)
         d.area_m2, d.circularity = area, float(4 * np.pi * area / per**2) if per > 0 else 0.0
         d.model_label, d.depth_coverage = label, depth_cov
         depth_ok = d.depth_coverage > 0.5  # don't overrule the model on depth holes
@@ -374,7 +371,7 @@ class Locator:
             self.classify(d, ok)
             d.score = score  # keep the model's detection score; SeenObject.relabelled flags the change
         if d.label in FLAT_ROUND:
-            d.label = "paper_plate" if d.chroma >= FLAT_ROUND_CHROMA else "onderleggertje"
+            d.label = flat_round_label(d.chroma)
         return d
 
     def classify(self, d: Detection, labels: list[str] | None = None) -> None:
@@ -389,7 +386,9 @@ def draw(bgr: np.ndarray, dets: list[Detection]) -> np.ndarray:
     out = bgr.copy()
     for i, d in enumerate(dets):
         cv2.drawContours(out, [d.contour], -1, (0, 255, 255), 2)
-        txt = f"{i}:{d.label} {d.score:.2f} ({d.xy[0]:.3f},{d.xy[1]:.3f}) h={d.height * 1000:.0f}mm c={d.chroma:.0f}"
+        txt = f"{i}:{d.label} {d.score:.2f} ({d.xy[0]:.3f},{d.xy[1]:.3f}) h={d.height * 1000:.0f}mm"
+        if getattr(d, "chroma", None) is not None:  # sim detections carry no colour measurement
+            txt += f" c={d.chroma:.0f}"
         p = (int(d.center_px[0]) - 60, int(d.center_px[1]))
         cv2.putText(out, txt, p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
         cv2.putText(out, txt, p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)

@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 
 from vision.camera import open_camera
+from vision.overlay import draw_segments
 
 INDEX_HTML = b"""<!doctype html><html><head><meta charset="utf-8"><title>GetAGrip Camera HUD</title>
 <style>body{margin:0;background:#020b12;color:#cdefff;font-family:monospace;display:grid;place-items:center;height:100vh}
@@ -125,6 +126,8 @@ def main() -> None:
     p.add_argument("--fps", type=float, default=15.0, help="target capture FPS (default 15)")
     p.add_argument("--quality", type=int, default=80, help="JPEG quality 1..100 (default 80)")
     p.add_argument("--bus", default=None, help="optional IPC bus address for phase/prompt overlay")
+    p.add_argument("--seg", choices=("auto", "on", "off"), default="auto",
+                   help="draw segmentation masks/labels like zed_live (auto: only for the cheap sim camera)")
     args = p.parse_args()
 
     hub = FrameHub()
@@ -142,6 +145,14 @@ def main() -> None:
         bus = None
 
     cam = open_camera(args.camera)
+    segmenter = None
+    if args.seg == "on" or (args.seg == "auto" and getattr(cam, "is_fairino_sim", False)):
+        try:
+            from vision.learned import make_segmenter
+
+            segmenter = make_segmenter(cam)
+        except Exception as exc:
+            print(f"[mjpeg] segmentation overlay off: {exc}")
 
     def _capture_loop():
         period = 1.0 / max(args.fps, 1.0)
@@ -149,6 +160,8 @@ def main() -> None:
             t0 = time.monotonic()
             try:
                 bgr = cam.read()
+                if segmenter is not None:
+                    bgr = draw_segments(bgr, segmenter.segment(bgr), cam.read_depth() if hasattr(cam, "read_depth") else None)
                 hub.update(draw_bus_overlay(bgr, bus_state), quality=args.quality)
             except Exception:
                 time.sleep(0.1)

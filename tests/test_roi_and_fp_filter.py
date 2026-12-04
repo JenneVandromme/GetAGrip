@@ -197,3 +197,46 @@ def test_perception_node_roi_filters_objects_but_not_gestures():
                 assert gestures_seen[-1]["pose"] == "open_palm"  # hand outside ROI STILL detected!
             finally:
                 node.close()
+
+
+def test_clean_mask_drops_spike_and_fills_holes():
+    import cv2
+
+    from vision.segments import clean_mask
+
+    m = np.zeros((300, 300), bool)
+    cv2.circle(m.view(np.uint8), (150, 150), 80, 1, -1)
+    m[150:152, 230:290] = True  # thin spike leaking out of the disc
+    m[140:150, 140:150] = False  # hole (lace)
+    out = clean_mask(m)
+    assert not out[150:152, 262:290].any() and out[145, 145] and out[150, 150]
+
+
+def test_mask_chroma_ignores_lace_holes():
+    from vision.segments import flat_round_label, mask_chroma
+
+    lab = np.full((40, 40, 3), 128, np.float32)
+    lab[..., 0] = 120  # table showing through the holes: darker, coloured
+    lab[..., 2] = 128 + 30
+    mask = np.ones((40, 40), bool)
+    assert flat_round_label(mask_chroma(lab, mask)) == "paper_plate"  # solid kraft
+    lab[:, ::2, 0], lab[:, ::2, 2] = 240, 128  # white threads on half the pixels
+    assert flat_round_label(mask_chroma(lab, mask)) == "onderleggertje"
+
+
+def test_sim_segmenter_and_overlay_match_scene(tmp_path):
+    """The simulator goes through the same refine/colour path and the shared overlay as a real camera."""
+    from sim.fairino.sim_objects import spawn_demo_set
+    from vision.camera import FairinoSimCamera
+    from vision.learned import make_segmenter
+    from vision.overlay import draw_segments
+
+    scene = tmp_path / "scene.json"
+    spawn_demo_set(path=scene)
+    cam = FairinoSimCamera(scene_path=scene)
+    seg = make_segmenter(cam)
+    img = cam.read()
+    truth = sorted(d.label for d in cam.last_detections)
+    got = sorted(lbl for lbl, _, _ in seg.segment(img))
+    assert len(truth) == 4 and got == truth  # colour rule agrees with the sim's rendered colours (plate vs onderleggertje)
+    assert draw_segments(img, seg.segment(img)).shape == img.shape
