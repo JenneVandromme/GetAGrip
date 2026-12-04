@@ -193,6 +193,8 @@ class Locator:
 
         self.T = np.asarray(calib.T_base_cam, float)
         self.table_z = calib.table_z
+        self.depth_scale = float(getattr(calib, "depth_scale", 1.0))
+        self.depth_offset = float(getattr(calib, "depth_offset", 0.0))
         self.bg = background
         self.protos = prototypes if prototypes is not None else load_prototypes()
         self.workspace, self.min_height, self.max_height = workspace, min_height, max_height
@@ -214,6 +216,7 @@ class Locator:
     def geometry(self, depth: np.ndarray, K) -> tuple[np.ndarray, np.ndarray]:
         """Per pixel: robot-frame xyz from depth (NaN if invalid), and xy where the ray hits the table plane."""
         h, w = depth.shape
+        depth = depth * self.depth_scale + self.depth_offset
         K = np.asarray(K, float)
         u, v = np.meshgrid(np.arange(w), np.arange(h))
         rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)], -1)
@@ -328,6 +331,8 @@ class Locator:
         xy[raised] = P[blob][raised, :2]
         if h_top > self.min_height:  # drop table-plane points that are really the object's side seen at an angle
             keep = raised | ~np.isfinite(h)
+            if h_top >= 0.03 and raised.sum() > 20:
+                keep = raised  # tall (cup): no-depth pixels hit the table plane far BEHIND it -> stretched footprint
             xy = xy[keep] if keep.sum() > 20 else xy
         hull = cv2.convexHull(xy.astype(np.float32))
         area = float(cv2.contourArea(hull))

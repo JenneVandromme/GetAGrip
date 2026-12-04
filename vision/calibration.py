@@ -76,6 +76,10 @@ class TableCalibration:
     camera_height: float | None = None  # camera height above the table [m]
     # RGB-D cameras (ZED/RealSense): full camera pose, 4x4 camera frame -> robot base frame (from solvePnP).
     T_base_cam: list | None = None
+    # ZED depth correction so depth agrees with T_base_cam: depth_true = depth * depth_scale + depth_offset [m]
+    # (scripts/fit_depth_scale.py fits it on the table plane)
+    depth_scale: float = 1.0
+    depth_offset: float = 0.0
 
     @property
     def Hm(self) -> np.ndarray:

@@ -779,6 +779,18 @@ def _ik_seed(robot) -> np.ndarray:
     return robot.get_joint_configuration()
 
 
+def _pose_seeds() -> list[np.ndarray]:
+    """Extra IK seeds from recorded poses (demo.json = elbow config that reaches the horizontal cup grasp)."""
+    out = []
+    for name in ("demo", "touch2", "handshake"):
+        try:
+            out.append(np.radians(json.loads((Path(__file__).resolve().parents[1] / "poses" / f"{name}.json")
+                                             .read_text())["joints_deg"][0]))
+        except Exception:
+            pass
+    return out
+
+
 def check_plan_reachability(robot, plan: ScrapeGraspPlan | CupGraspPlan | LidOnCupPlan) -> tuple[np.ndarray | None, list[str]]:
     """Verify IK + joint soft limits for every waypoint of a flat scrape or cup grasp (read-only)."""
     scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
@@ -819,6 +831,10 @@ def check_plan_reachability(robot, plan: ScrapeGraspPlan | CupGraspPlan | LidOnC
     q = q_first = robot.inverse_kinematics(first_T, q_seed)
     if q_first is None:
         q = q_first = robot.inverse_kinematics(first_T, q_now)
+    for seed in ([] if q_first is not None else _pose_seeds()):  # real controller IK only finds the branch near its seed
+        q = q_first = robot.inverse_kinematics(first_T, seed)
+        if q_first is not None:
+            break
     for name, T in checks:
         q = robot.inverse_kinematics(T, q if q is not None else q_seed)
         if q is None:
@@ -845,6 +861,10 @@ def check_place_reachability(robot, place_plan: PlacePlan | CupPlacePlan) -> tup
     q = q_above = robot.inverse_kinematics(place_plan.T_above, q_now)
     if q_above is None:
         q = q_above = robot.inverse_kinematics(place_plan.T_above, q_seed)
+    for seed in ([] if q_above is not None else _pose_seeds()):
+        q = q_above = robot.inverse_kinematics(place_plan.T_above, seed)
+        if q_above is not None:
+            break
     for name, T in [("place_above", place_plan.T_above), ("place_release", place_plan.T_release),
                     ("place_retreat", place_plan.T_retreat)]:
         q = robot.inverse_kinematics(T, q if q is not None else q_seed)
