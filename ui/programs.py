@@ -7,6 +7,22 @@ input=True : the script asks for typed input (e.g. the 'yes' before motion): use
 
 PROGRAMS = [
     {
+        "id": "launch_demo", "title": "One-command full demo", "category": "Demo",
+        "script": "scripts/launch_demo.py",
+        "robot": True, "camera": True, "input": True, "moves": True,
+        "about": "Starts IPC bus + perception_node + gripper_node (skipping already-running nodes, auto-detecting zed:127.0.0.1 vs USB zed), "
+                 "waits until ready, then runs the full table_demo.",
+        "variants": [
+            {"label": "Auto stack + Full demo", "args": []},
+            {"label": "Safe hover (+20 mm)", "args": ["--hover-mm", "20"]},
+            {"label": "Handshake + Full demo", "args": ["--handshake"]},
+            {"label": "Handshake + hover (+20 mm)", "args": ["--handshake", "--hover-mm", "20"]},
+            {"label": "Sim: Fast + auto-yes",
+             "args": ["--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25", "--yes"]},
+        ],
+        "placeholder": "--zed-node --no-rescan --verify-rescan --yes",
+    },
+    {
         "id": "table_demo", "title": "Full table demo", "category": "Demo", "module": "tasks.table_demo",
         "robot": True, "camera": True, "input": True, "moves": True,
         "about": "Set table (onderlegger, plate, napkin, cup + lid-on-cup with tap) -> interactive gesture pointing -> reverse cleanup. "
@@ -19,6 +35,8 @@ PROGRAMS = [
             {"label": "Sim: Fake detections + lid",
              "args": ["--fake-detections", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
             {"label": "Bus (fast, nodes running)", "args": ["--bus"]},
+            {"label": "ZED shared (127.0.0.1) + gestures",
+             "args": ["--camera", "zed:127.0.0.1", "--gesture-camera", "zed:127.0.0.1"]},
             {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
             {"label": "ZED + terminal", "args": ["--camera", "zed"]},
             {"label": "SIM + webcam gestures",
@@ -106,6 +124,23 @@ PROGRAMS = [
         "placeholder": "--camera zed --hover 0.05",
     },
     {
+        "id": "demo_showreel", "title": "Barista 5-act showreel", "category": "Demo",
+        "script": "scripts/demo_showreel.py",
+        "robot": True, "input": True, "moves": True,
+        "about": "5-act barista choreography (greet, set_table, cap_cup at reachable target, interactive, cleanup).",
+        "variants": [
+            {"label": "Acts: set + cap + cleanup", "args": ["--acts", "greet,set_table,cap_cup,cleanup"]},
+            {"label": "Cap cup only", "args": ["--acts", "cap_cup"]},
+        ],
+        "placeholder": "--yes --camera sim",
+    },
+    {
+        "id": "zed_node", "title": "ZED camera server (:8554)", "category": "Nodes",
+        "script": "zed_node/app.py", "robot": False,
+        "about": "Owns the ZED USB camera and serves RGB+depth frames over HTTP (:8554/frame.npz) so multiple clients (zed:127.0.0.1) can share it.",
+        "variants": [{"label": "Serve on :8554", "args": []}],
+    },
+    {
         "id": "perception_node", "title": "Perception node (keep warm)", "category": "Nodes",
         "script": "scripts/perception_node.py", "robot": False, "camera": True,
         "about": "Persistent ZED + YOLOE + MediaPipe Hands service on the IPC bus with unified HUD overlay. "
@@ -115,6 +150,7 @@ PROGRAMS = [
             {"label": "ZED + scan on start", "args": ["--camera", "zed", "--scan-on-start"]},
             {"label": "Sim table (no hardware)", "args": ["--camera", "sim", "--no-hands", "--scan-on-start"]},
             {"label": "Laptop cam (hands only)", "args": ["--camera", "0", "--no-objects"]},
+            {"label": "ZED shared (zed:127.0.0.1)", "args": ["--camera", "zed:127.0.0.1", "--scan-on-start"]},
         ],
         "placeholder": "--conf 0.25 --frames 3",
     },

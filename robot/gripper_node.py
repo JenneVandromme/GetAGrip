@@ -494,8 +494,9 @@ def main() -> None:
     args = p.parse_args()
 
     reconnect_fn: Callable[[], Any] | None = None
+    initial_gripper: Any = None
     if args.sim:
-        gripper: Any = SimGripperBackend(name=args.name)
+        initial_gripper = SimGripperBackend(name=args.name)
         print(f"[gripper_node] Using simulated gripper ({args.name})")
     else:
         def _connect_ble():
@@ -503,20 +504,22 @@ def main() -> None:
 
         if not args.no_reconnect:
             reconnect_fn = _connect_ble
-        print(f"[gripper_node] Scanning for {args.name} over BLE...")
-        try:
-            gripper = _connect_ble()
-            print(f"[gripper_node] Connected to {args.name}: left={gripper.left:.0f}%, right={gripper.right:.0f}%")
-        except Exception as exc:
-            if args.no_reconnect:
-                raise
-            print(f"[gripper_node] Initial BLE connect failed ({exc}); staying online and retrying automatically...")
-            gripper = None
 
+    node: GripperNode | None = None
     try:
+        # Join the IPC bus BEFORE the ~5 s BLE scan so task clients never see a missing service and race BLE.
         with connect_bus(args.bus, name="gripper_node") as bus:
-            node = GripperNode(gripper, bus, name=args.name, reconnect_fn=reconnect_fn)
+            node = GripperNode(initial_gripper, bus, name=args.name, reconnect_fn=reconnect_fn)
             print(f"[gripper_node] Serving {SERVICE_GRIPPER_CMD!r} and publishing {TOPIC_GRIPPER_STATE!r} (Ctrl+C to stop)")
+            if not args.sim:
+                print(f"[gripper_node] Scanning for {args.name} over BLE...")
+                if node.try_reconnect() and node.gripper is not None:
+                    print(f"[gripper_node] Connected to {args.name}: left={node.gripper.left:.0f}%, right={node.gripper.right:.0f}%")
+                elif args.no_reconnect:
+                    raise RuntimeError(f"Failed to connect to BLE gripper {args.name!r}")
+                else:
+                    print("[gripper_node] Initial BLE connect failed; staying online and retrying automatically...")
+
             period = 1.0 / max(args.hz, 0.2)
             backoff = 1.0
             last_reconnect = 0.0
@@ -534,7 +537,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n[gripper_node] Stopping...")
     finally:
-        if node.gripper is not None:
+        if node is not None and node.gripper is not None:
             try:
                 node.gripper.disconnect()
             except Exception:

@@ -978,22 +978,57 @@ class Handler(BaseHTTPRequestHandler):
             hub.remove(q)
 
 
+def _zed_node_running(timeout: float = 0.25) -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8554/health", timeout=timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 500
+    except Exception:
+        return False
+
+
+def _find_variant_index(prog_id: str, needle: str, default: int = 0) -> int:
+    prog = next((p for p in programs() if p["id"] == prog_id), None)
+    if not prog:
+        return default
+    for i, var in enumerate(prog.get("variants", [])):
+        if needle in var.get("args", []):
+            return i
+    return default
+
+
 def _launch_demo_stack(req: dict) -> tuple[dict, int]:
     """1-click launch of persistent perception_node + gripper_node (skips already-running nodes)."""
     mode = str(req.get("mode") or "sim")
     started: list[str] = []
     skipped: list[str] = []
     errors: list[str] = []
+
+    # Ensure the IPC broker is up once before spawning child nodes so they don't race binding :7667.
+    try:
+        from ipc.bus import connect_bus
+
+        with connect_bus(name="ui_stack_init", auto_start=True, connect_timeout=1.5):
+            pass
+    except Exception:
+        pass
+
     bus_st = bus_bridge.status() if bus_bridge else {"nodes": {}}
     nodes = bus_st.get("nodes", {})
 
     running_ids = {s.info.get("program") for s in sessions.items.values() if s.running}
-    # Variant indices match ui/programs.py:
-    #   perception_node: 0 = ZED (3D), 2 = Sim table
-    #   gripper_node:    0 = MEGAGRIPPER (BLE), 1 = Simulated (--sim)
+    if mode == "sim":
+        perc_variant = _find_variant_index("perception_node", "sim", default=2)
+        grip_variant = _find_variant_index("gripper_node", "--sim", default=1)
+    else:
+        perc_cam = "zed:127.0.0.1" if _zed_node_running() else "zed"
+        perc_variant = _find_variant_index("perception_node", perc_cam, default=0)
+        grip_variant = _find_variant_index("gripper_node", "MEGAGRIPPER", default=0)
+
     targets = [
-        ("perception_node", "perception", 2 if mode == "sim" else 0),
-        ("gripper_node", "gripper", 1 if mode == "sim" else 0),
+        ("perception_node", "perception", perc_variant),
+        ("gripper_node", "gripper", grip_variant),
     ]
     for prog_id, node_key, variant_idx in targets:
         if nodes.get(node_key) or prog_id in running_ids:
