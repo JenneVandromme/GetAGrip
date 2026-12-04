@@ -186,7 +186,8 @@ def cmd_play(robot, sdk, args) -> None:
     first_jump = np.abs(np.array(poses[0]) - now).max()
     print(f"\nAbout to: set speed {args.speed}%, automatic mode, then move through {len(poses)} poses"
           f"{' x' + str(args.loops) if args.loops > 1 else ''}.")
-    print(f"First move: biggest joint change {first_jump:.0f} deg from where the arm is now.")
+    print(f"First move: biggest joint change {first_jump:.0f} deg from where the arm is now"
+          + (", done ONE JOINT AT A TIME (J6, J5, J4, then J1-J3)." if args.joint_by_joint else "."))
     print("Area clear? E-stop in hand? Ctrl+C stops.")
     if not confirm(args):
         print("Aborted, nothing was sent.")
@@ -203,6 +204,19 @@ def cmd_play(robot, sdk, args) -> None:
         if logger:
             logger.start()
         for loop in range(args.loops):
+            if args.joint_by_joint and loop == 0:  # first pose one joint at a time: wrist first (J6, J5, J4), then J1-J3
+                q_cur = np.degrees(robot.get_joint_configuration())
+                for js in ([5], [4], [3], [0, 1, 2]):
+                    q_stage = q_cur.copy()
+                    q_stage[js] = np.array(poses[0])[js]
+                    if np.abs(q_stage - q_cur).max() < 1.0:
+                        continue
+                    names = "+".join(f"J{j + 1}" for j in js)
+                    print(f"  -> {names}: " + ", ".join(f"{q_cur[j]:.0f} -> {q_stage[j]:.0f}" for j in js) + " deg")
+                    status = robot.move_to_joint_configuration(np.radians(q_stage), joint_speed=args.joint_speed).wait(timeout=60)
+                    if status != ACTION_STATUS_ENUM.SUCCEEDED:
+                        raise RuntimeError(f"{names} not reached ({status}); fault {read_status(sdk)['fault']}")
+                    q_cur = q_stage
             for i, q in enumerate(poses, 1):
                 print(f"  -> pose {i}/{len(poses)}" + (f" (loop {loop + 1})" if args.loops > 1 else ""))
                 if logger:
@@ -240,6 +254,8 @@ def main() -> None:
     p.add_argument("--speed", type=int, default=10, help="play: global speed override %% (default 10, 1..100)")
     p.add_argument("--joint-speed", type=float, default=0.3,
                    help="play: joint speed rad/s (default 0.3, robot max ~3.14)")
+    p.add_argument("--joint-by-joint", action="store_true",
+                   help="play: reach the FIRST pose one joint at a time (J6, J5, J4, then J1-J3): no big wrist swings")
     p.add_argument("--loops", type=int, default=1, help="play: repeat the sequence N times (default 1)")
     p.add_argument("--log", action="store_true",
                    help="play: log joints every 8 ms to sim/fairino/reference/traj_<real|sim>_<name>_*.json "
