@@ -1056,6 +1056,13 @@ def _pose_seeds() -> list[np.ndarray]:
     return out
 
 
+def _interp_pose(T_a: np.ndarray, T_b: np.ndarray, alpha: float) -> np.ndarray:
+    """Linearly interpolate TCP translation between ``T_a`` and ``T_b`` keeping ``T_b``'s orientation."""
+    T = np.asarray(T_b, dtype=float).copy()
+    T[:3, 3] = (1.0 - alpha) * np.asarray(T_a, dtype=float)[:3, 3] + alpha * np.asarray(T_b, dtype=float)[:3, 3]
+    return T
+
+
 def check_plan_reachability(robot, plan: ScrapeGraspPlan | CupGraspPlan | LidOnCupPlan) -> tuple[np.ndarray | None, list[str]]:
     """Verify IK + joint soft limits for every waypoint of a flat scrape or cup grasp (read-only)."""
     scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
@@ -1072,7 +1079,14 @@ def check_plan_reachability(robot, plan: ScrapeGraspPlan | CupGraspPlan | LidOnC
 
     if isinstance(plan, CupGraspPlan):
         first_T = plan.T_pregrasp
-        checks = [("cup_pregrasp", plan.T_pregrasp), ("cup_grasp", plan.T_grasp), ("cup_lift", plan.T_lift)]
+        checks = [
+            ("cup_pregrasp", plan.T_pregrasp),
+            ("cup_approach_1/3", _interp_pose(plan.T_pregrasp, plan.T_grasp, 1.0 / 3.0)),
+            ("cup_approach_2/3", _interp_pose(plan.T_pregrasp, plan.T_grasp, 2.0 / 3.0)),
+            ("cup_grasp", plan.T_grasp),
+            ("cup_lift_mid", _interp_pose(plan.T_grasp, plan.T_lift, 0.5)),
+            ("cup_lift", plan.T_lift),
+        ]
     elif isinstance(plan, LidOnCupPlan):
         first_T = plan.T_hover
         T_up = plan.T_release.copy()
@@ -1146,11 +1160,14 @@ def check_place_reachability(
         if q_above is not None:
             break
     waypoints: list[tuple[str, np.ndarray]] = [("place_above", place_plan.T_above)]
-    if isinstance(place_plan, PlacePlan) and place_plan.sweep_offset_m > 1e-4:
-        T_mid = place_plan.T_release.copy()
-        T_mid[:3, 3] = 0.5 * (place_plan.T_above[:3, 3] + place_plan.T_release[:3, 3])
-        waypoints.append(("place_sweep_mid", T_mid))
-    waypoints += [("place_release", place_plan.T_release), ("place_retreat", place_plan.T_retreat)]
+    if isinstance(place_plan, CupPlacePlan):
+        waypoints.append(("place_down_mid", _interp_pose(place_plan.T_above, place_plan.T_release, 0.5)))
+    elif isinstance(place_plan, PlacePlan) and place_plan.sweep_offset_m > 1e-4:
+        waypoints.append(("place_sweep_mid", _interp_pose(place_plan.T_above, place_plan.T_release, 0.5)))
+    waypoints.append(("place_release", place_plan.T_release))
+    if isinstance(place_plan, CupPlacePlan):
+        waypoints.append(("place_retreat_mid", _interp_pose(place_plan.T_release, place_plan.T_retreat, 0.5)))
+    waypoints.append(("place_retreat", place_plan.T_retreat))
     for name, T in waypoints:
         q = robot.inverse_kinematics(T, q if q is not None else seed0)
         if q is None:
@@ -1355,13 +1372,53 @@ def descend_to_table(robot, plan: ScrapeGraspPlan, cfg: ScrapeGraspConfig = Scra
     time.sleep(0.3)
 
 
+def _move_linear_checked(
+    robot,
+    T_target: np.ndarray,
+    linear_speed: float,
+    step_name: str,
+    timeout_s: float,
+) -> None:
+    """MoveL to ``T_target``, stepping via verified Cartesian midpoints if a long jump fails live-seed IK."""
+    reachable_fn = getattr(robot, "is_tcp_pose_reachable", None)
+    if (
+        callable(reachable_fn)
+        and not reachable_fn(T_target)
+        and hasattr(robot, "get_tcp_pose")
+        and hasattr(robot, "inverse_kinematics")
+        and hasattr(robot, "get_joint_configuration")
+    ):
+        T_cur = np.asarray(robot.get_tcp_pose(), dtype=float)
+        dist = float(np.linalg.norm(np.asarray(T_target, dtype=float)[:3, 3] - T_cur[:3, 3]))
+        if dist > 0.02:
+            alphas = (1.0 / 3.0, 2.0 / 3.0) if dist > 0.12 else (0.5,)
+            substeps = [_interp_pose(T_cur, T_target, a) for a in alphas]
+            q = robot.get_joint_configuration()
+            chained_ok = q is not None and bool(reachable_fn(substeps[0]))
+            if chained_ok:
+                for T_wp in substeps + [T_target]:
+                    q = robot.inverse_kinematics(T_wp, q)
+                    if q is None or bool(np.any(np.abs(np.asarray(q, dtype=float)) > np.pi)):
+                        chained_ok = False
+                        break
+            if chained_ok:
+                total = len(substeps) + 1
+                for idx, T_wp in enumerate(substeps):
+                    _wait_move(
+                        robot.move_linear_to_tcp_pose(T_wp, linear_speed=linear_speed),
+                        f"{step_name}[{idx + 1}/{total}]",
+                        timeout_s,
+                    )
+    _wait_move(
+        robot.move_linear_to_tcp_pose(T_target, linear_speed=linear_speed),
+        step_name,
+        timeout_s,
+    )
+
+
 def approach_cup(robot, plan: CupGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
     """Horizontal MoveL from the pre-grasp pose until the fingertips are ``cup_overshoot_m`` past the cup centre."""
-    _wait_move(
-        robot.move_linear_to_tcp_pose(plan.T_grasp, linear_speed=cfg.cup_linear_speed),
-        "cup_grasp",
-        cfg.move_timeout_s,
-    )
+    _move_linear_checked(robot, plan.T_grasp, cfg.cup_linear_speed, "cup_grasp", cfg.move_timeout_s)
 
 
 def grab_cup(gripper, pct: float | None = None, speed: float | None = None) -> None:
@@ -1491,7 +1548,7 @@ def execute_cup_grasp(
     grab_cup(gripper, plan.squeeze_pct, speed=cfg.finger_speed)
     if on_grasped is not None:
         on_grasped()
-    _wait_move(robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.cup_linear_speed), "cup_lift", cfg.move_timeout_s)
+    _move_linear_checked(robot, plan.T_lift, cfg.cup_linear_speed, "cup_lift", cfg.move_timeout_s)
 
 
 def carry_lid_over_cup(
@@ -1571,11 +1628,7 @@ def execute_place_cup(
         )
 
     # 2. Lower vertically to table height + cup_grasp_height_m (+ release clearance), wrist horizontal.
-    _wait_move(
-        robot.move_linear_to_tcp_pose(place_plan.T_release, linear_speed=cfg.linear_speed),
-        "cup_place_release",
-        cfg.move_timeout_s,
-    )
+    _move_linear_checked(robot, place_plan.T_release, cfg.linear_speed, "cup_place_release", cfg.move_timeout_s)
 
     # 3. Open fingers to release the cup.
     if gripper is not None:
@@ -1586,11 +1639,7 @@ def execute_place_cup(
         on_released()
 
     # 4. Back away horizontally so the open fingers clear the side of the cup cleanly.
-    _wait_move(
-        robot.move_linear_to_tcp_pose(place_plan.T_retreat, linear_speed=cfg.linear_speed),
-        "cup_place_retreat",
-        cfg.move_timeout_s,
-    )
+    _move_linear_checked(robot, place_plan.T_retreat, cfg.linear_speed, "cup_place_retreat", cfg.move_timeout_s)
 
 
 def execute_place_object(

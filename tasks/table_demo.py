@@ -67,6 +67,23 @@ from tasks.perception_client import (
     VisionGestureSource,
 )
 
+try:
+    from airo_robots.exceptions import (
+        InvalidTrajectoryException,
+        RobotConfigurationException,
+        RobotSafetyViolationException,
+        TrajectoryConstraintViolationException,
+    )
+    _MOVE_ERRORS: tuple[type[Exception], ...] = (
+        RuntimeError,
+        RobotConfigurationException,
+        RobotSafetyViolationException,
+        TrajectoryConstraintViolationException,
+        InvalidTrajectoryException,
+    )
+except ImportError:  # pragma: no cover - optional hardware driver dependency
+    _MOVE_ERRORS = (RuntimeError,)
+
 TOPIC_TASK_STATE = "task/state"
 
 # ===========================================================================
@@ -495,7 +512,7 @@ def set_the_table(
                             if verify_grab_fn is not None:
                                 mv_kw["verify_grab_fn"] = verify_grab_fn
                             moved = move_object(robot, gripper, label, from_pose, to_pose, table_z, **mv_kw)
-                        except RuntimeError as exc:
+                        except _MOVE_ERRORS as exc:
                             print(f"  [Error] Could not place '{label}': {exc}. Skipping to next item.")
                             moved = False
                             break
@@ -535,7 +552,7 @@ def set_the_table(
                 except MotionInterrupted:
                     _retry_after_stop(pause_monitor, "lid")  # either way: lid skipped this time
                     return
-                except RuntimeError as exc:
+                except _MOVE_ERRORS as exc:
                     print(f"  [Error] Could not put lid on coffee_cup: {exc}. Skipping lid.")
                 else:
                     current_poses["lid"] = cup_pose
@@ -685,7 +702,7 @@ def _interactive_loop(robot, gripper, current_poses, table_z, gestures, *, footp
                         if not _retry_after_stop(pause_monitor, label):
                             print("  [Safety] Move aborted -> back to idle.")
                             break
-                    except RuntimeError as exc:
+                    except _MOVE_ERRORS as exc:
                         print(f"  [Error] Can't move '{label}' there: {exc}. Try another spot.")
                         break
             finally:
@@ -761,7 +778,7 @@ def clean_the_table(
                     if not _retry_after_stop(pause_monitor, label):
                         print("  [Safety] Aborting cleanup on user gesture.")
                         return
-                except RuntimeError as exc:
+                except _MOVE_ERRORS as exc:
                     print(f"  [Error] Could not return '{label}': {exc}. Continuing cleanup.")
                     break
             if moved:
@@ -1019,7 +1036,7 @@ def watch_and_move_objects(
                     obstacles=detected_poses,
                     verify_grab_fn=get_objects_fn if (verify_pick and not dry_run) else None,
                 )
-            except RuntimeError as exc:
+            except _MOVE_ERRORS as exc:
                 print(f"  [Watch] Could not move '{lbl}' from ({ox:+.3f}, {oy:+.3f}) m: {exc}")
                 warned_unreachable.add(warn_key)
                 continue

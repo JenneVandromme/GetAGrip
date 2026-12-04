@@ -692,3 +692,80 @@ def test_scrape_preload_keeps_touch_exact_and_disables_under_hover():
     cfg_hover = ScrapeGraspConfig(surface_z_offset_m=0.020)
     plan_hover = plan_scrape_grasp("onderleggertje", [0.20, -0.45], table_z=-0.072, arm_xy=[0.0, -0.45], cfg=cfg_hover)
     assert plan_hover.comp.z_preload_m == 0.0
+
+
+def test_cup_check_plan_reachability_samples_intermediate_approach():
+    from tasks.hard_code_per_object import check_plan_reachability
+
+    cfg = ScrapeGraspConfig(camera_xy=(-0.65, -0.35), cup_roll_deg=0.0)
+    plan = plan_cup_grasp([0.15, -0.35], table_z=-0.07, cfg=cfg)
+    mid_x = 0.5 * (plan.T_pregrasp[0, 3] + plan.T_grasp[0, 3])
+
+    class _MidDeadRobot:
+        class _SDK:
+            def GetJointSoftLimitDeg(self, flag=1):
+                return 0, [-175.0, 175.0] * 6
+
+        def __init__(self):
+            self.robot = self._SDK()
+
+        def get_joint_configuration(self):
+            return np.zeros(6)
+
+        def inverse_kinematics(self, T, seed=None):
+            # Both endpoints pass, but the middle of the 18 cm approach has no IK solution.
+            if abs(float(T[0, 3]) - mid_x) < 0.04:
+                return None
+            return np.zeros(6)
+
+    _, issues = check_plan_reachability(_MidDeadRobot(), plan)
+    assert any("cup_approach_" in iss for iss in issues)
+
+
+def test_approach_cup_steps_via_midpoint_when_full_jump_fails_live_seed():
+    from tasks.hard_code_per_object import approach_cup
+
+    cfg = ScrapeGraspConfig(camera_xy=(-0.65, -0.35), cup_roll_deg=0.0)
+    plan = plan_cup_grasp([0.15, -0.35], table_z=-0.07, cfg=cfg)
+
+    class _Action:
+        def wait(self, timeout=None):
+            return type("S", (), {"name": "SUCCEEDED"})()
+
+    class _StepRobot:
+        def __init__(self):
+            self._tcp = plan.T_pregrasp.copy()
+            self._q = np.zeros(6)
+            self.moves: list[np.ndarray] = []
+
+        def get_tcp_pose(self):
+            return self._tcp.copy()
+
+        def get_joint_configuration(self):
+            return self._q.copy()
+
+        def is_tcp_pose_reachable(self, T):
+            # Reject a jump > 10 cm from current TCP, mimicking local GetInverseKinRef convergence failure
+            return float(np.linalg.norm(T[:3, 3] - self._tcp[:3, 3])) <= 0.10
+
+        def inverse_kinematics(self, T, seed=None):
+            seed_arr = self._q if seed is None else np.asarray(seed, dtype=float)
+            # Represent step-size sensitivity: succeed if target is within 10 cm of pose implied by seed[0]
+            cur_x = float(plan.T_pregrasp[0, 3]) + float(seed_arr[0])
+            if abs(float(T[0, 3]) - cur_x) > 0.10:
+                return None
+            q = seed_arr.copy()
+            q[0] = float(T[0, 3]) - float(plan.T_pregrasp[0, 3])
+            return q
+
+        def move_linear_to_tcp_pose(self, T, linear_speed=None):
+            assert self.is_tcp_pose_reachable(T)
+            self.moves.append(T.copy())
+            self._tcp = T.copy()
+            self._q[0] = float(T[0, 3]) - float(plan.T_pregrasp[0, 3])
+            return _Action()
+
+    r = _StepRobot()
+    approach_cup(r, plan, cfg)
+    assert len(r.moves) == 3  # 18 cm jump > 12 cm -> 1/3, 2/3, T_grasp
+    assert np.allclose(r.moves[-1], plan.T_grasp)

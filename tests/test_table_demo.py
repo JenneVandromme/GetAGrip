@@ -589,3 +589,32 @@ def test_set_the_table_verify_parks_and_keeps_observed_pose_on_missed_pick(monke
     # Two attempts, parking before each verification scan, and pose stays at observed start_xy (not to_pose!)
     assert events == ["move", "park", "verify", "move", "park", "verify"]
     assert np.allclose(poses["paper_plate"].xy, start_xy)
+
+
+def test_set_and_clean_skip_on_robot_configuration_exception(monkeypatch):
+    from airo_robots.exceptions import RobotConfigurationException
+    import tasks.table_demo as demo_mod
+    from tasks.table_demo import clean_the_table, set_the_table
+
+    calls = []
+
+    def fake_move(robot, gripper, label, from_pose, to_pose, table_z, **kw):
+        calls.append(label)
+        if label == "coffee_cup":
+            raise RobotConfigurationException("pose is not reachable")
+        return True
+
+    monkeypatch.setattr(demo_mod, "move_object", fake_move)
+    poses = {"paper_plate": ObjectPose(-0.20, -0.50), "coffee_cup": ObjectPose(-0.27, -0.54)}
+    start_poses = {k: ObjectPose(v.x, v.y) for k, v in poses.items()}
+    targets = {"paper_plate": ObjectPose(0.20, -0.45), "coffee_cup": ObjectPose(0.07, -0.58)}
+
+    set_the_table(_FakeRobot(), _FakeGripper(), poses, -0.07, targets=targets)
+    assert calls == ["paper_plate", "coffee_cup"]
+    assert np.allclose(poses["paper_plate"].xy, [0.20, -0.45])
+    assert np.allclose(poses["coffee_cup"].xy, [-0.27, -0.54])  # skipped cleanly without crashing
+
+    calls.clear()
+    clean_the_table(_FakeRobot(), _FakeGripper(), poses, start_poses, -0.07)
+    assert calls == ["coffee_cup", "paper_plate"]
+    assert np.allclose(poses["paper_plate"].xy, [-0.20, -0.50])

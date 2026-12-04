@@ -420,7 +420,17 @@ def _resolve_reachable_grasp_plan(
         q_lift = None
         if isinstance(gp, CupGraspPlan) and qf is not None:
             q_gr = robot.inverse_kinematics(gp.T_grasp, qf)
+            if q_gr is None:
+                T_mid = gp.T_grasp.copy()
+                T_mid[:3, 3] = 0.5 * (gp.T_pregrasp[:3, 3] + gp.T_grasp[:3, 3])
+                q_mid = robot.inverse_kinematics(T_mid, qf)
+                q_gr = robot.inverse_kinematics(gp.T_grasp, q_mid) if q_mid is not None else None
             q_lift = robot.inverse_kinematics(gp.T_lift, q_gr) if q_gr is not None else None
+            if q_lift is None and q_gr is not None:
+                T_lift_mid = gp.T_lift.copy()
+                T_lift_mid[:3, 3] = 0.5 * (gp.T_grasp[:3, 3] + gp.T_lift[:3, 3])
+                q_lm = robot.inverse_kinematics(T_lift_mid, q_gr)
+                q_lift = robot.inverse_kinematics(gp.T_lift, q_lm) if q_lm is not None else None
             if q_lift is not None:
                 q_place_seed = q_lift
         q_ab, p_iss = check_place_reachability(robot, pp, q_seed=q_place_seed)
