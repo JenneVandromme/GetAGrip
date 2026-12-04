@@ -250,6 +250,8 @@ def step_grasp(a) -> None:
                 "--hover-mm", str(a.hover_mm), "--speed", str(a.speed), "--ip", a.ip]
     if lbl in DUTCH:
         cmd += ["--object", DUTCH[lbl]]
+    if a.inset_mm is not None:
+        cmd += ["--inset-mm", str(a.inset_mm)]
     if a.sim:
         cmd += ["--sim"]
     if run(cmd) != 0:
@@ -280,6 +282,7 @@ def main() -> None:
     p.add_argument("--frames", type=int, default=3)
     p.add_argument("--object", default="paper_plate", help="grasp: which label from logs/objects.json")
     p.add_argument("--hover-mm", type=float, default=20.0, help="grasp/demo/plan: stay this high above the table")
+    p.add_argument("--inset-mm", type=float, default=None, help="grasp: fixed finger this far inside the border (default 40)")
     p.add_argument("--speed", type=int, default=20, help="grasp/demo: Fairino global speed %% (default 20)")
     p.add_argument("--dry-run", action="store_true", help="demo: plan only, no motion")
     p.add_argument("--gripper-name", default="MEGAGRIPPER")

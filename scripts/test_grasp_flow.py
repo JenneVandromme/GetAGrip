@@ -339,6 +339,8 @@ def main() -> None:
                    help="normalized (0..1) object-detection ROI rect (default: vision/calib/roi.json if present)")
     p.add_argument("--no-roi", action="store_true", help="disable image ROI filter for direct --camera")
     p.add_argument("--hover-mm", type=float, default=0.0, help="scrape: stop this many mm above the table (first test: 20)")
+    p.add_argument("--inset-mm", type=float, default=None,
+                   help="scrape: fixed (right) finger this far inside the object border (default 40)")
     p.add_argument("--no-lift", action="store_true", help="don't lift between grip and release")
     p.add_argument("--no-arm", action="store_true", help="no arm/camera: gripper only, you do the arm moves by hand")
     p.add_argument("--ip", default="192.168.58.2")
@@ -368,7 +370,8 @@ def main() -> None:
 
     cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0,
                             finger_end_pct=LID_CLOSE_PCT if args.flow in ("lid", "lid2") else 100.0,
-                            finger_speed=LID2_CLOSE_SPEED if args.flow == "lid2" else 150.0)
+                            finger_speed=LID2_CLOSE_SPEED if args.flow == "lid2" else 150.0,
+                            **({"right_finger_inset_m": args.inset_mm / 1000.0} if args.inset_mm is not None else {}))
     objs = _acquire_objects(args)
     if objs is not None:
         # Fail fast if the requested object was not detected before connecting to the arm.
@@ -420,7 +423,7 @@ def main() -> None:
             print("Stopped.")
         finally:
             if log:
-                save_log(log, SimpleNamespace(period=cfg.period))
+                save_log(log, SimpleNamespace(period=cfg.period, arm_lag=cfg.arm_lag, finger_delay=cfg.finger_delay))
             if gripper is not None:
                 gripper.disconnect()
 

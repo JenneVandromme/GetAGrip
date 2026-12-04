@@ -30,3 +30,17 @@ Area: infra
   Open: (a) the paper plate rim is not visible in depth (top 0 mm), so the 12 mm height rule relabels a conf-0.85 plate as
   onderleggertje; (b) real-controller IK: "no IK solution" for the cup pregrasp at (+0.12,-0.55) while sim plans it (cup IK
   is seeded with the CURRENT joints; the arm was parked high); (c) 10:05 ethernet link to the arm went DOWN (no carrier).
+- 2026-12-04 10:25: after merging 41b6563 (plate/onderlegger by chroma) + 766cae2 (ROI): all read-only steps PASS on the real
+  setup (net, arm, bus with gripper connected, vision 5 objects, plan all reachable via the pose IK seeds). Cup IK needs the
+  `poses/demo.json` elbow branch: play `demo` first so the first MoveJ is not a ~100 deg J5/J6 jump. Next: motion steps.
+- 2026-12-04 10:35: camera is now shared. `zed_node/app.py` runs on the robot laptop (HD720/NEURAL, :8554, `/frame.npz`), and
+  perception_node is a client of it (`--camera zed:127.0.0.1`). Other laptops: `--camera zed:192.168.58.10`.
+  Same resolution/depth mode as direct USB, so table.json (incl. depth_scale) applies. First real scrape (napkin) gripped and
+  lifted OK; finger_close timing: arm lag 116 ms (cfg 85), fingers +68 ms (cfg 10). The TCP is ~5 cm off the napkin centre
+  BY DESIGN (edge scrape: right finger 4 cm inside the border).
+- 2026-12-04 10:50: **table_z was 18 mm too high.** At `--hover-mm 0` the TCP went to table_z (-54.2 mm), but the open
+  fingertips stayed ~20 mm above the table. Measured: open fingers touching the table = TCP z -0.072. Likely cause: the
+  calibrate_click touches were made with CLOSED fingers (tip 16 mm lower than open, `closed_z_offset_m`). Fix: table_z and
+  T_base_cam z both shifted by -17.8 mm (a pure vertical shift; camera x/y and depth_scale stay valid). Napkin grasp vs a
+  hand-placed reference: -3 mm along the closing direction (40 mm inset OK), 25 mm along the long edge (harmless).
+  **Next calibration: touch the table with the fingers OPEN (0 %), or redo this shift afterwards.**
