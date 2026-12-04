@@ -72,3 +72,4 @@ Area: infra
   Transitions from the recorded poses to cup_ready all need big J5/J6 swings, so DRAG the arm near cup_ready by hand first.
 - 2026-12-04 11:45: cup grasp stopped short of the cup on the real arm: `cup_overshoot_m` 5 -> 8 cm (TCP 8 cm past the cup centre; place uses the same offset, so the cup still lands centred).
 - 2026-12-04 11:55: cup grasp works end to end on the real arm (connector up, 8 cm overshoot, 8 cm height). Cup approach + lift after grabbing now MoveL at `cup_linear_speed` 1.2 m/s (60 % of max, times the global override; was 0.02 m/s = 1 %, i.e. ~1 cm/s at global 50 %). Team choice over a 0.2 m/s middle option.
+- 2026-12-04 12:00: `pipeline_steps.py grasp` used the saved logs/objects.json, so after the cup was moved it went to the OLD spot. It now passes `--bus` (fresh perception_node scan right before planning); `--last-scan` keeps the old behaviour.

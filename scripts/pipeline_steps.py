@@ -247,10 +247,15 @@ DUTCH = {"paper_plate": "bord", "onderleggertje": "onderlegger", "paper_napkin":
 def step_grasp(a) -> None:
     from tasks.hard_code_per_object import canonical_label
 
-    if not OBJECTS_JSON.exists():
-        fail("no logs/objects.json", "run the vision step first")
     lbl = canonical_label(a.object)
-    cmd = PY + ["scripts/test_grasp_flow.py", "--flow", FLOW_OF[lbl], "--from-json", str(OBJECTS_JSON),
+    if a.last_scan:  # old behaviour: reuse logs/objects.json (stale if anything moved since)
+        if not OBJECTS_JSON.exists():
+            fail("no logs/objects.json", "run the vision step first")
+        src = ["--from-json", str(OBJECTS_JSON)]
+    else:  # fresh scan from perception_node right before planning
+        print("  fresh scan via perception_node: the arm must be OUT of the camera view now")
+        src = ["--bus"]
+    cmd = PY + ["scripts/test_grasp_flow.py", "--flow", FLOW_OF[lbl], *src,
                 "--hover-mm", str(a.hover_mm), "--speed", str(a.speed), "--ip", a.ip]
     if lbl in DUTCH:
         cmd += ["--object", DUTCH[lbl]]
@@ -304,6 +309,8 @@ def main() -> None:
                    help="grasp: lift after grabbing, before release (default 100); plan: applied to the cup only")
     p.add_argument("--speed", type=int, default=50, help="grasp/demo: Fairino global speed %% (default 50)")
     p.add_argument("--dry-run", action="store_true", help="demo: plan only, no motion")
+    p.add_argument("--last-scan", action="store_true",
+                   help="grasp: reuse logs/objects.json instead of a fresh scan (stale if objects moved)")
     p.add_argument("--gripper-name", default="MEGAGRIPPER")
     a = p.parse_args()
 
