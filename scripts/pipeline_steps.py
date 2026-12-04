@@ -195,8 +195,10 @@ def step_plan(a) -> None:
     if not OBJECTS_JSON.exists():
         fail(f"{OBJECTS_JSON.relative_to(REPO)} missing", "run the vision step first")
     objs = load_json(OBJECTS_JSON)
-    cfg = ScrapeGraspConfig(surface_z_offset_m=a.hover_mm / 1000.0,
-                            **({"lift_height_m": a.lift_mm / 1000.0} if a.lift_mm is not None else {}))
+    from dataclasses import replace
+
+    cfg = ScrapeGraspConfig(surface_z_offset_m=a.hover_mm / 1000.0)
+    cup_cfg = replace(cfg, lift_height_m=a.lift_mm / 1000.0) if a.lift_mm is not None else cfg  # high lift: cup only
     n_bad = 0
     with connect(a.ip, a.sim, False) as robot:
         arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
@@ -210,7 +212,8 @@ def step_plan(a) -> None:
             try:
                 _resolve_reachable_grasp_plan(
                     robot, lbl, src, float(o.table_z), arm_xy=arm_xy, stack_z_m=0.0, to_pose=dst,
-                    place_stack_z_m=PLATE_ON_ONDERLEGGER_Z_M if lbl == "paper_plate" else 0.0, cfg=cfg,
+                    place_stack_z_m=PLATE_ON_ONDERLEGGER_Z_M if lbl == "paper_plate" else 0.0,
+                    cfg=cup_cfg if lbl == "coffee_cup" else cfg,
                 )
                 ok(f"{lbl:16s} ({src.x:+.2f},{src.y:+.2f}) -> ({dst.x:+.2f},{dst.y:+.2f})")
             except Exception as exc:
@@ -276,6 +279,17 @@ READ_ONLY = {"net": step_net, "arm": step_arm, "bus": step_bus, "vision": step_v
 MOVING = {"gripper": step_gripper, "grasp": step_grasp, "demo": step_demo}
 
 
+def _quiet_ik_warnings() -> None:
+    """The planner tries many approach angles; every miss logs an airo IK WARNING. Keep only errors."""
+    try:
+        from loguru import logger
+
+        logger.remove()
+        logger.add(sys.stderr, level="ERROR")
+    except Exception:
+        pass
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("step", choices=[*READ_ONLY, *MOVING, "all"])
@@ -286,12 +300,14 @@ def main() -> None:
     p.add_argument("--object", default="paper_plate", help="grasp: which label from logs/objects.json")
     p.add_argument("--hover-mm", type=float, default=20.0, help="grasp/demo/plan: stay this high above the table")
     p.add_argument("--inset-mm", type=float, default=None, help="grasp: fixed finger this far inside the border (default 40)")
-    p.add_argument("--lift-mm", type=float, default=None, help="grasp/plan: lift after grabbing, before release (default 100)")
+    p.add_argument("--lift-mm", type=float, default=None,
+                   help="grasp: lift after grabbing, before release (default 100); plan: applied to the cup only")
     p.add_argument("--speed", type=int, default=50, help="grasp/demo: Fairino global speed %% (default 50)")
     p.add_argument("--dry-run", action="store_true", help="demo: plan only, no motion")
     p.add_argument("--gripper-name", default="MEGAGRIPPER")
     a = p.parse_args()
 
+    _quiet_ik_warnings()
     steps = list(READ_ONLY) if a.step == "all" else [a.step]
     for name in steps:
         print(f"\n=== {name} ===")
