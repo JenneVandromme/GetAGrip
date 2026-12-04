@@ -218,3 +218,37 @@ def test_end_to_end_move_object_and_safe_park_in_sim(sim_robot):
     park_wps = move_to_joint_safe(sim_robot, q_park, TABLE_Z, poses, cfg, step_name="park")
     assert len(park_wps) >= 1
     assert np.allclose(sim_robot.get_joint_configuration(), q_park, atol=0.05)
+
+
+def test_backward_profile_exclusion_zone(sim_robot):
+    """Arm, wrist, and gripper are blocked from going backwards (y > 0) AND low (z <= 0.02 m)."""
+    checker = get_collision_checker()
+
+    # 1. Wrist low behind robot (y > 0, wrist2 center z ~ 0.021 m -> bottom dips below 0.02 m)
+    q_wrist_back_low = np.radians([-90.0, -30.0, 100.0, 0.0, 0.0, 0.0])
+    res_bad = checker.check_config(q_wrist_back_low, [], TABLE_Z, check_table=False, check_self=True)
+    assert not res_bad.free
+    assert "back_profile" in res_bad.reason
+
+    # 2. Same backward J1 = -90 deg, but lifted high above the profile -> allowed
+    q_back_high = np.radians([-90.0, -85.0, 80.0, -90.0, 0.0, 0.0])
+    res_high = checker.check_config(q_back_high, [], TABLE_Z, check_table=True, check_self=True)
+    assert res_high.free, f"High backward pose should be clear: {res_high.reason}"
+
+    # 3. 0-IK TCP screener also blocks poses inside y > 0, z <= 0.02 m
+    T_back_low = np.eye(4, dtype=float)
+    T_back_low[:3, 3] = [0.0, 0.25, 0.01]
+    res_tcp = checker.check_tcp_and_held_pose(T_back_low, [], TABLE_Z, fingers_open=True)
+    assert not res_tcp.free
+    assert "back_profile" in res_tcp.reason
+
+    # 4. Planner strictly refuses a goal inside the backward profile exclusion zone
+    q_demo = np.radians(json.loads((REPO / "poses" / "demo.json").read_text())["joints_deg"][0])
+    with pytest.raises(RuntimeError):
+        plan_joint_path(sim_robot, q_demo, q_wrist_back_low, [], TABLE_Z, fingers_open=True)
+
+    # 5. Moving from a tight/excluded start OUT to demo pose succeeds along a valid path
+    wps_escape = plan_joint_path(sim_robot, q_wrist_back_low, q_demo, [], TABLE_Z, fingers_open=True)
+    assert len(wps_escape) >= 1
+    assert checker.check_config(wps_escape[-1], [], TABLE_Z, fingers_open=True).free
+

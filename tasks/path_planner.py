@@ -85,6 +85,24 @@ class Obstacle3D:
     is_box: bool = False
 
 
+# Backward mounting-profile exclusion zone in robot base frame [m]:
+# The arm stands on a 4.5 cm profile whose top sits at z = 0.0 m; add +2 cm safety margin
+# and block the entire backward half-space (y > 0) below z = 0.02 m so no arm link, wrist,
+# gripper, or held object can swing behind the base and collide with the profile.
+BACK_PROFILE_Y_MIN_M = 0.0
+BACK_PROFILE_Z_TOP_M = 0.02
+BACK_PROFILE_EXCLUSION = Obstacle3D(
+    label="back_profile",
+    xy=np.array([0.0, 0.75], dtype=float),  # covers x in [-1.50, 1.50], y in [0.0, 1.50]
+    z_bottom=-0.50,
+    z_top=BACK_PROFILE_Z_TOP_M,
+    yaw=0.0,
+    hx=1.50,
+    hy=0.75,
+    is_box=True,
+)
+
+
 @dataclass(frozen=True)
 class HeldObject:
     """Rigid geometry of an object currently gripped in the Halberd fingers (expressed in TCP frame)."""
@@ -564,6 +582,8 @@ class WholeBodyCollisionChecker:
         check_table: bool = True,
         finger_table_margin_m: float = 0.005,
         check_self: bool = True,
+        check_exclusion: bool = True,
+        excl_floor_m: float = 0.0,
     ) -> CollisionResult:
         """Whole-body 3D clearance check for one joint configuration ``q_rad``."""
         with self._lock:
@@ -655,6 +675,32 @@ class WholeBodyCollisionChecker:
                         min_clr = min(d_fa, margin_m - (0.005 - d_fa))
                         worst_reason = f"{name} vs forearm ({d_fa * 1000:.1f}mm)"
 
+        # 2b. Backward mounting-profile exclusion zone (y > 0, z <= 0.02 m across full width)
+        excl_hit = False
+        if check_exclusion:
+            excl = BACK_PROFILE_EXCLUSION
+            if float(table_z) - 0.20 < excl.z_bottom:
+                excl = Obstacle3D(
+                    label=excl.label,
+                    xy=excl.xy,
+                    z_bottom=float(table_z) - 0.20,
+                    z_top=excl.z_top,
+                    yaw=excl.yaw,
+                    hx=excl.hx,
+                    hy=excl.hy,
+                    is_box=True,
+                )
+            for name, pts, rads, _, _ in parts:
+                d_excl = float((_signed_dist_points_to_obstacle(pts, excl) - rads).min())
+                if d_excl < excl_floor_m:
+                    excl_hit = True
+                    c_rep = min(d_excl, margin_m + d_excl)
+                    if c_rep < min_clr or "back_profile" not in worst_reason:
+                        if c_rep < min_clr:
+                            min_clr = c_rep
+                        if not worst_reason or c_rep <= min_clr:
+                            worst_reason = f"{name} vs back_profile (excl={d_excl * 1000:.1f}mm)"
+
         # 3. Table obstacles check (every moving link + gripper + held object vs every obstacle)
         if obstacles:
             all_pts = np.vstack([p[1] for p in parts])
@@ -674,7 +720,7 @@ class WholeBodyCollisionChecker:
                     hit_part = next(n for n, a, b in part_slices if a <= i_min < b)
                     worst_reason = f"{hit_part} vs {obs.label} (clr={c_min * 1000:.1f}mm)"
 
-        is_free = min_clr >= margin_m
+        is_free = (min_clr >= margin_m) and not excl_hit
         return CollisionResult(free=is_free, clearance_m=min_clr, reason="" if is_free else worst_reason)
 
     def check_tcp_and_held_pose(
@@ -711,13 +757,21 @@ class WholeBodyCollisionChecker:
 
         min_clr = float((all_pts[:, 2] - all_rads - float(table_z)).min()) + margin_m - 0.005
         reason = "" if min_clr >= margin_m else "gripper/held vs table"
+        d_excl = float((_signed_dist_points_to_obstacle(all_pts, BACK_PROFILE_EXCLUSION) - all_rads).min())
+        excl_hit = d_excl < 0.0
+        if excl_hit:
+            c_rep = min(d_excl, margin_m + d_excl)
+            if c_rep < min_clr:
+                min_clr = c_rep
+            reason = f"gripper/held vs back_profile (excl={d_excl * 1000:.1f}mm)"
         for obs in obstacles:
             clrs = _signed_dist_points_to_obstacle(all_pts, obs) - all_rads
             c_min = float(clrs.min())
             if c_min < min_clr:
                 min_clr = c_min
                 reason = f"gripper/held vs {obs.label} (clr={c_min * 1000:.1f}mm)"
-        return CollisionResult(free=min_clr >= margin_m, clearance_m=min_clr, reason="" if min_clr >= margin_m else reason)
+        is_free = (min_clr >= margin_m) and not excl_hit
+        return CollisionResult(free=is_free, clearance_m=min_clr, reason="" if is_free else reason)
 
     def in_soft_limits(
         self,
@@ -757,12 +811,20 @@ class WholeBodyCollisionChecker:
         order = _bisection_indices(n_steps)
         # If escaping a tight start (q0) toward a clear target (q1), allow non-worsening clearance
         # along the escape move (e.g. lifting straight up beside a tall cup) as long as q1 is clear!
+        excl_start_floor = 0.0
         if start_escape_clr is not None and goal_escape_clr is None:
             r_end = self.check_config(
                 q1, obstacles, table_z, held=held, fingers_open=fingers_open,
                 margin_m=margin_m, check_table=check_table,
             )
             start_esc_floor = min(margin_m, start_escape_clr - 0.002) if r_end.free else None
+            if start_esc_floor is not None:
+                r_excl0 = self.check_config(
+                    q0, (), table_z, held=held, fingers_open=fingers_open,
+                    margin_m=0.0, check_table=False, check_self=False, check_exclusion=True,
+                )
+                if not r_excl0.free:
+                    excl_start_floor = r_excl0.clearance_m - 0.002
         else:
             start_esc_floor = None
 
@@ -780,10 +842,13 @@ class WholeBodyCollisionChecker:
             s = idx / (n_steps - 1)
             q = (1.0 - s) * q0 + s * q1
             eff_margin = margin_m
+            eff_excl_floor = 0.0
             if start_esc_floor is not None and s < 0.85:
                 eff_margin = start_esc_floor
+                eff_excl_floor = excl_start_floor
             elif start_escape_clr is not None and s <= 0.18:
                 eff_margin = min(margin_m, start_escape_clr - 0.002 + (margin_m - start_escape_clr) * (s / 0.18))
+                eff_excl_floor = excl_start_floor
             if goal_esc_floor is not None and s > 0.15:
                 eff_margin = min(eff_margin, goal_esc_floor)
             elif goal_escape_clr is not None and s >= 0.82:
@@ -796,6 +861,7 @@ class WholeBodyCollisionChecker:
                 fingers_open=fingers_open,
                 margin_m=eff_margin,
                 check_table=check_table,
+                excl_floor_m=eff_excl_floor,
             )
             if res.clearance_m < min_clr:
                 min_clr = res.clearance_m
@@ -1071,6 +1137,12 @@ def _plan_joint_path_single_margin(
     """Run Tier 0 -> Tier 1 -> Tier 2 at one fixed clearance margin. Returns [q_via..., q_goal] or None."""
     r0 = checker.check_config(q_start, obstacles, table_z, held=held, fingers_open=fingers_open, margin_m=margin_m)
     r1 = checker.check_config(q_goal, obstacles, table_z, held=held, fingers_open=fingers_open, margin_m=margin_m)
+    # Never accept a goal that enters the backward mounting-profile exclusion zone
+    if not checker.check_config(
+        q_goal, (), table_z, held=held, fingers_open=fingers_open,
+        margin_m=0.0, check_table=False, check_self=False, check_exclusion=True,
+    ).free:
+        return None
     start_esc = r0.clearance_m if not r0.free else None
     goal_esc = r1.clearance_m if not r1.free else None
 
@@ -1513,6 +1585,8 @@ def plan_cartesian_path(
             zt = z_base + dz
             z_low_reach = zt - (held.cup_grasp_height_m if (held and held.is_horizontal) else 0.03)
             blocking = [o for o in obstacles if o.z_top + m_clr > z_low_reach]
+            if z_low_reach < BACK_PROFILE_Z_TOP_M + m_clr:
+                blocking.append(BACK_PROFILE_EXCLUSION)
             xy_pts = _astar_2d_xy(p0[:2], p1[:2], blocking, inflate_m=inflate)
             if not xy_pts or len(xy_pts) < 2:
                 continue
@@ -1560,8 +1634,8 @@ def check_grasp_plan_collisions(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     margin_m: float = 0.012,
 ) -> list[str]:
-    """Check ALL robot links + gripper along a grasp plan's local waypoints against sibling obstacles."""
-    if not obstacles or q_first_rad is None:
+    """Check ALL robot links + gripper along a grasp plan's local waypoints against obstacles, self, and back_profile."""
+    if q_first_rad is None:
         return []
     checker = get_collision_checker()
     held = held_object_from_plan(plan, cfg)
@@ -1575,8 +1649,6 @@ def check_grasp_plan_collisions(
         if o.label != canon
         and not (canon == "paper_plate" and o.label == "onderleggertje" and float(np.linalg.norm(o.xy - c_xy)) <= 0.04)
     ]
-    if not sib_obs:
-        return []
 
     if isinstance(plan, CupGraspPlan):
         steps = [
@@ -1627,8 +1699,8 @@ def check_place_plan_collisions(
     held: HeldObject | None = None,
     margin_m: float = 0.012,
 ) -> list[str]:
-    """Check ALL robot links + gripper + held object at place above/release/retreat against sibling obstacles."""
-    if not obstacles or q_above_rad is None:
+    """Check ALL robot links + gripper + held object at place above/release/retreat against obstacles, self, and back_profile."""
+    if q_above_rad is None:
         return []
     checker = get_collision_checker()
     canon = canonical_label(place_plan.label)
@@ -1638,8 +1710,6 @@ def check_place_plan_collisions(
         if o.label != canon
         and not (canon == "paper_plate" and o.label == "onderleggertje" and float(np.linalg.norm(o.xy - t_xy)) <= 0.04)
     ]
-    if not sib_obs:
-        return []
 
     steps = [
         ("place_above", place_plan.T_above, False, held),

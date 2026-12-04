@@ -297,7 +297,7 @@ def _best_scrape_plan(robot, args, label, arm_xy, cfg, objs, plan, sibling_obs=(
                     a = np.radians(30.0 * (k - 1))
                     cand = _build_plan(args, label, arm_xy=c + 0.35 * np.array([np.cos(a), np.sin(a)]), cfg=cfg, objs=objs)
                 q, iss = check_plan_reachability(robot, cand)
-                if not iss and q is not None and obs_3d:
+                if not iss and q is not None:
                     iss = check_grasp_plan_collisions(robot, cand, q, obs_3d, cfg=cfg, margin_m=col_margin)
                 if first is None:
                     first = (cand, q, iss)
@@ -455,8 +455,8 @@ def main() -> None:
                     sibling_obs.append(TableObstacle(label=o.label, xy=np.asarray(o.position[:2], dtype=float), yaw=o.yaw))
 
         plan, q_hover, issues = resolve_plan_reachability(robot, plan, cfg)
-        if not issues and q_hover is not None and sibling_obs and not isinstance(plan, LidOnCupPlan):
-            obs_3d = obstacles_3d_from_any(sibling_obs, plan.table_z, exclude_labels=(plan.label,))
+        if not issues and q_hover is not None and not isinstance(plan, LidOnCupPlan):
+            obs_3d = obstacles_3d_from_any(sibling_obs, plan.table_z, exclude_labels=(plan.label,)) if sibling_obs else []
             issues = check_grasp_plan_collisions(robot, plan, q_hover, obs_3d, cfg=cfg)
 
         q_path = None

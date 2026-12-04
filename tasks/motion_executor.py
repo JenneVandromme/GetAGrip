@@ -405,7 +405,7 @@ def _resolve_reachable_grasp_plan(
         qf, iss = check_plan_reachability(robot, gp)
         if iss:
             return qf, iss
-        if obs_3d and qf is not None:
+        if qf is not None:
             col_iss = check_grasp_plan_collisions(robot, gp, qf, obs_3d, cfg=cfg, margin_m=col_margin_m)
             if col_iss:
                 return qf, col_iss
@@ -439,7 +439,7 @@ def _resolve_reachable_grasp_plan(
         if p_iss:
             return qf, iss + p_iss
         # For non-rotatable grasps (cup & napkin), ensure the paired place pose is also whole-body collision-free
-        if obs_3d and q_ab is not None and canon in ("coffee_cup", "paper_napkin"):
+        if q_ab is not None and canon in ("coffee_cup", "paper_napkin"):
             p_col = check_place_plan_collisions(
                 robot, pp, q_ab, obs_3d, held=held_object_from_plan(gp, cfg), margin_m=col_margin_m,
             )
@@ -511,10 +511,16 @@ def _resolve_place_plan_and_q(
         return base_plan, None
 
     canon = canonical_label(grasp_plan.label)
-    if not obs_3d or canon not in ("paper_plate", "onderleggertje"):
+    if canon not in ("paper_plate", "onderleggertje"):
+        def _checked(plan_cand):
+            q_ab = _check_reachability_if_supported(robot, plan_cand, is_place=True)
+            col_iss = check_place_plan_collisions(robot, plan_cand, q_ab, obs_3d, held=held, margin_m=0.012)
+            if col_iss:
+                raise RuntimeError("Place plan failed collision check: " + "; ".join(col_iss))
+            return plan_cand, q_ab
+
         try:
-            q_above = _check_reachability_if_supported(robot, base_plan, is_place=True)
-            return base_plan, q_above
+            return _checked(base_plan)
         except RuntimeError:
             if not (isinstance(base_plan, PlacePlan) and cfg.place_sweep_ratio > 0.0):
                 raise
@@ -526,12 +532,12 @@ def _resolve_place_plan_and_q(
                     current_closing_dir=held_dir, stack_z_m=stack_z_m, cfg=replace(cfg, place_sweep_ratio=ratio),
                 )
                 try:
-                    return alt, _check_reachability_if_supported(robot, alt, is_place=True)
+                    return _checked(alt)
                 except RuntimeError as exc:
                     last_exc = exc
             raise last_exc  # type: ignore[misc]
 
-    # For round flat objects, try 0 deg first, then +/-30..180 deg so wrist/fingers never bump a nearby cup!
+    # For round flat objects, try 0 deg first, then +/-30..180 deg so wrist/fingers never bump a nearby cup or back_profile!
     base_ang = float(np.arctan2(held_dir[1], held_dir[0]))
     offsets_deg = (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)
     first_err: str | None = None

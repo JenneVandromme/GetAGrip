@@ -355,8 +355,7 @@ def attach_palm_listen(robot, gestures, q_home, *, listen_pose: str = "listen", 
         if float(np.max(np.abs(np.asarray(robot.get_joint_configuration()) - q))) < np.radians(0.5):
             return  # already there
         print(f"  [Gesture] arm -> {what}")
-        _wait_move(robot.move_to_joint_configuration(np.asarray(q), joint_speed=cfg.joint_speed), what,
-                   cfg.move_timeout_s)
+        move_to_joint_safe(robot, np.asarray(q), -0.072, None, cfg, step_name=what)
 
     gestures.on_wake = lambda: go(q_listen, f"listen pose ({listen_pose})")
     gestures.on_idle = lambda: go(q_home, "start pose")
