@@ -235,6 +235,16 @@ PROGRAMS = [
         ],
     },
     {
+        "id": "pipeline_steps", "title": "Pipeline bring-up, step by step", "category": "Dev", "script": "scripts/pipeline_steps.py",
+        "robot": True,
+        "about": "net -> arm -> bus -> vision -> plan (read-only, stops at first FAIL), then gripper / grasp / demo (asks before moving).",
+        "variants": [
+            {"label": "All read-only steps", "args": ["all"]},
+            {"label": "Vision scan", "args": ["vision"]},
+            {"label": "Reach plan", "args": ["plan"]},
+        ],
+    },
+    {
         "id": "vision_bench", "title": "Vision depth-noise bench", "category": "Vision", "script": "scripts/vision_replay_bench.py",
         "robot": False,
         "about": "Offline depth-noise stress test of vision.locate.Locator + inspection of recorded ZED venue clips (writes logs/vision_bench_report.md).",

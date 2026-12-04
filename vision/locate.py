@@ -45,11 +45,15 @@ PROTOTYPES = {
 # nearest prototype among the labels that fit (YOLOE calls lace doilies "plate" at 640 px; depth settles it).
 HEIGHT_RANGE = {
     "coffee_cup": (0.045, 0.18),
-    "paper_plate": (0.012, 0.06),
+    "paper_plate": (0.0, 0.06),  # plate vs doily is decided by colour (FLAT_ROUND_CHROMA), not height: depth noise ~ 8 mm
     "paper_napkin": (0.0, 0.03),
-    "onderleggertje": (0.0, 0.012),
+    "onderleggertje": (0.0, 0.06),
     "lid": (0.006, 0.030),
 }
+# Plate (kraft, coloured) vs onderleggertje (white lace): decided by median Lab chroma of the mask. >= this -> plate.
+# Tune on site: the live HUD (vision.locate.draw) prints c=<chroma> per object; use the midpoint between the two.
+FLAT_ROUND = ("paper_plate", "onderleggertje")
+FLAT_ROUND_CHROMA = 12.0
 # Physically plausible table-plane footprint bounds per label: (min_area_m2, max_area_m2, min_short_m, max_long_m).
 SIZE_RANGE = {
     "coffee_cup": (0.0015, 0.018, 0.035, 0.17),
@@ -189,6 +193,8 @@ class Locator:
 
         self.T = np.asarray(calib.T_base_cam, float)
         self.table_z = calib.table_z
+        self.depth_scale = float(getattr(calib, "depth_scale", 1.0))
+        self.depth_offset = float(getattr(calib, "depth_offset", 0.0))
         self.bg = background
         self.protos = prototypes if prototypes is not None else load_prototypes()
         self.workspace, self.min_height, self.max_height = workspace, min_height, max_height
@@ -210,6 +216,7 @@ class Locator:
     def geometry(self, depth: np.ndarray, K) -> tuple[np.ndarray, np.ndarray]:
         """Per pixel: robot-frame xyz from depth (NaN if invalid), and xy where the ray hits the table plane."""
         h, w = depth.shape
+        depth = depth * self.depth_scale + self.depth_offset
         K = np.asarray(K, float)
         u, v = np.meshgrid(np.arange(w), np.arange(h))
         rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)], -1)
@@ -324,6 +331,8 @@ class Locator:
         xy[raised] = P[blob][raised, :2]
         if h_top > self.min_height:  # drop table-plane points that are really the object's side seen at an angle
             keep = raised | ~np.isfinite(h)
+            if h_top >= 0.03 and raised.sum() > 20:
+                keep = raised  # tall (cup): no-depth pixels hit the table plane far BEHIND it -> stretched footprint
             xy = xy[keep] if keep.sum() > 20 else xy
         hull = cv2.convexHull(xy.astype(np.float32))
         area = float(cv2.contourArea(hull))
@@ -364,6 +373,8 @@ class Locator:
                 return None
             self.classify(d, ok)
             d.score = score  # keep the model's detection score; SeenObject.relabelled flags the change
+        if d.label in FLAT_ROUND:
+            d.label = "paper_plate" if d.chroma >= FLAT_ROUND_CHROMA else "onderleggertje"
         return d
 
     def classify(self, d: Detection, labels: list[str] | None = None) -> None:
@@ -378,7 +389,7 @@ def draw(bgr: np.ndarray, dets: list[Detection]) -> np.ndarray:
     out = bgr.copy()
     for i, d in enumerate(dets):
         cv2.drawContours(out, [d.contour], -1, (0, 255, 255), 2)
-        txt = f"{i}:{d.label} {d.score:.2f} ({d.xy[0]:.3f},{d.xy[1]:.3f}) h={d.height * 1000:.0f}mm"
+        txt = f"{i}:{d.label} {d.score:.2f} ({d.xy[0]:.3f},{d.xy[1]:.3f}) h={d.height * 1000:.0f}mm c={d.chroma:.0f}"
         p = (int(d.center_px[0]) - 60, int(d.center_px[1]))
         cv2.putText(out, txt, p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
         cv2.putText(out, txt, p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
