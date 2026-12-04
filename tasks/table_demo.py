@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -76,6 +77,107 @@ CLEANUP_ORDER: tuple[str, ...] = tuple(reversed(SET_ORDER))
 
 
 # ===========================================================================
+# ASYNC OPEN-PALM PAUSE MONITOR & VISUAL CLOSED-LOOP VERIFICATION
+# ===========================================================================
+class OpenPalmPauseMonitor:
+    """Listens asynchronously to `vision/gestures` on the IPC bus for OPEN PALM safety pause/resume."""
+
+    def __init__(self, bus=None) -> None:
+        self._bus = bus
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._paused = False
+        self._aborted = False
+        self._armed = False
+        if bus is not None:
+            try:
+                from vision.node import TOPIC_GESTURES
+
+                bus.subscribe(TOPIC_GESTURES, self._on_gesture)
+            except Exception:
+                pass
+
+    def set_armed(self, armed: bool) -> None:
+        with self._cond:
+            self._armed = armed
+            if not armed:
+                self._paused = False
+                self._cond.notify_all()
+
+    def _on_gesture(self, data: Any) -> None:
+        if not isinstance(data, dict):
+            return
+        pose = data.get("pose")
+        with self._cond:
+            if not self._armed:
+                return
+            if pose == "open_palm" and not self._paused:
+                self._paused = True
+                print("\n  [Safety] OPEN PALM detected — PAUSING after current step! (THUMBS UP = resume, THUMBS DOWN = abort)")
+                self._cond.notify_all()
+            elif self._paused and pose == "thumbs_up":
+                self._paused = False
+                print("  [Safety] THUMBS UP — resuming task!")
+                self._cond.notify_all()
+            elif self._paused and pose == "thumbs_down":
+                self._paused = False
+                self._aborted = True
+                print("  [Safety] THUMBS DOWN — aborting remaining steps cleanly!")
+                self._cond.notify_all()
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    @property
+    def aborted(self) -> bool:
+        with self._lock:
+            return self._aborted
+
+    def checkpoint(self) -> bool:
+        """Block while paused; returns False if user aborted with thumbs_down, True to keep running."""
+        with self._cond:
+            while self._paused and not self._aborted:
+                self._cond.wait(timeout=0.25)
+            return not self._aborted
+
+
+def _verify_object_moved(
+    get_objects_fn: Callable[[], list] | None,
+    label: str,
+    from_pose: ObjectPose,
+    to_pose: ObjectPose,
+    *,
+    target_tol_m: float = 0.08,
+    still_at_start_tol_m: float = 0.04,
+) -> tuple[bool, ObjectPose | None]:
+    """Optional closed-loop check via vision after placing ``label``.
+
+    Returns ``(ok, observed_pose)``: ``ok=False`` only when the object is clearly still sitting at ``from_pose``
+    and not near ``to_pose`` (indicating a missed flat scrape worth retrying once).
+    """
+    if get_objects_fn is None:
+        return True, None
+    try:
+        objs = get_objects_fn()
+    except Exception:
+        return True, None
+    canon = canonical_label(label)
+    match = next((o for o in objs if canonical_label(o.label) == canon), None)
+    if match is None:
+        return True, None
+    obs = ObjectPose(float(match.position[0]), float(match.position[1]), match.yaw)
+    d_target = float(np.linalg.norm(obs.xy - to_pose.xy))
+    d_start = float(np.linalg.norm(obs.xy - from_pose.xy))
+    if d_target <= target_tol_m:
+        return True, obs
+    if d_start <= still_at_start_tol_m and float(np.linalg.norm(to_pose.xy - from_pose.xy)) > 0.06:
+        return False, obs
+    return True, obs
+
+
+# ===========================================================================
 # PIPELINE HELPERS & STATE MACHINE STEPS
 # ===========================================================================
 def move_object(
@@ -92,6 +194,7 @@ def move_object(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
+    obstacles: dict[str, ObjectPose] | None = None,
 ) -> bool:
     """Grab ``label`` at ``from_pose`` and drop it at ``to_pose``. Returns True if moved, False if skipped."""
     return _exec_move_object(
@@ -107,6 +210,7 @@ def move_object(
         close_fn=close_fn,
         dry_run=dry_run,
         scene_tracker=scene_tracker,
+        obstacles=obstacles,
         grab_fn=grab_object,
         drop_fn=drop_held_object,
     )
@@ -195,38 +299,59 @@ def set_the_table(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
+    pause_monitor: OpenPalmPauseMonitor | None = None,
+    verify_rescan_fn: Callable[[], list] | None = None,
 ) -> None:
     """Move all detected objects into their set-table positions in ``SET_ORDER``."""
     print("\n=== STEP 1: SETTING THE TABLE ===")
-    for label in SET_ORDER:
-        if label not in current_poses:
-            print(f"  [Skip] '{label}' was not detected on the table.")
-            continue
-        if label not in targets:
-            print(f"  [Skip] No set-table target configured for '{label}'.")
-            continue
+    if pause_monitor is not None:
+        pause_monitor.set_armed(True)
+    try:
+        for label in SET_ORDER:
+            if pause_monitor is not None and not pause_monitor.checkpoint():
+                print("  [Safety] Aborting set_the_table on user gesture.")
+                return
+            if label not in current_poses:
+                print(f"  [Skip] '{label}' was not detected on the table.")
+                continue
+            if label not in targets:
+                print(f"  [Skip] No set-table target configured for '{label}'.")
+                continue
 
-        from_pose = current_poses[label]
-        to_pose = targets[label]
-        ond_at_target = (
-            "onderleggertje" in current_poses
-            and float(np.linalg.norm(current_poses["onderleggertje"].xy - to_pose.xy)) <= 0.04
-        )
-        place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and ond_at_target) else 0.0
-
-        print(f"\n-> Placing {label} at ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
-              + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
-        try:
-            moved = move_object(
-                robot, gripper, label, from_pose, to_pose, table_z,
-                place_stack_z_m=place_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-                scene_tracker=scene_tracker,
+            from_pose = current_poses[label]
+            to_pose = targets[label]
+            ond_at_target = (
+                "onderleggertje" in current_poses
+                and float(np.linalg.norm(current_poses["onderleggertje"].xy - to_pose.xy)) <= 0.04
             )
-        except RuntimeError as exc:
-            print(f"  [Error] Could not place '{label}': {exc}. Skipping to next item.")
-            continue
-        if moved:
-            current_poses[label] = to_pose
+            place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and ond_at_target) else 0.0
+
+            print(f"\n-> Placing {label} at ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
+                  + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
+            for attempt in range(2):
+                try:
+                    moved = move_object(
+                        robot, gripper, label, from_pose, to_pose, table_z,
+                        place_stack_z_m=place_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+                        scene_tracker=scene_tracker, obstacles=current_poses,
+                    )
+                except RuntimeError as exc:
+                    print(f"  [Error] Could not place '{label}': {exc}. Skipping to next item.")
+                    moved = False
+                    break
+                if not moved or dry_run or verify_rescan_fn is None:
+                    break
+                ok, obs = _verify_object_moved(verify_rescan_fn, label, from_pose, to_pose)
+                if ok:
+                    break
+                if attempt == 0:
+                    print(f"  [Verify] '{label}' still near start ({obs.x:+.3f}, {obs.y:+.3f}) — retrying grasp once!")
+                    from_pose = obs or from_pose
+            if moved:
+                current_poses[label] = to_pose
+    finally:
+        if pause_monitor is not None:
+            pause_monitor.set_armed(False)
 
     print("\n=== TABLE IS SET ===")
 
@@ -270,7 +395,7 @@ def handle_interactive_taps(
                 grasp_plan = grab_object(
                     robot, gripper, label, from_pose, table_z,
                     stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-                    scene_tracker=scene_tracker,
+                    scene_tracker=scene_tracker, obstacles=current_poses,
                 )
             except RuntimeError as exc:
                 print(f"  [Error] Grab refused for '{label}': {exc}. Pick another spot.")
@@ -334,30 +459,40 @@ def clean_the_table(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
+    pause_monitor: OpenPalmPauseMonitor | None = None,
 ) -> None:
     """Return every object to its saved start pose in ``CLEANUP_ORDER`` (opposite of setting order)."""
     print("\n=== STEP 3: CLEANING THE TABLE ===")
-    for label in CLEANUP_ORDER:
-        if label not in start_poses or label not in current_poses:
-            continue
+    if pause_monitor is not None:
+        pause_monitor.set_armed(True)
+    try:
+        for label in CLEANUP_ORDER:
+            if pause_monitor is not None and not pause_monitor.checkpoint():
+                print("  [Safety] Aborting cleanup on user gesture.")
+                return
+            if label not in start_poses or label not in current_poses:
+                continue
 
-        from_pose = current_poses[label]
-        to_pose = start_poses[label]
-        pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and _is_plate_on_onderlegger(current_poses)) else 0.0
+            from_pose = current_poses[label]
+            to_pose = start_poses[label]
+            pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and _is_plate_on_onderlegger(current_poses)) else 0.0
 
-        print(f"\n-> Returning {label} to start position ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
-              + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
-        try:
-            moved = move_object(
-                robot, gripper, label, from_pose, to_pose, table_z,
-                pick_stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-                scene_tracker=scene_tracker,
-            )
-        except RuntimeError as exc:
-            print(f"  [Error] Could not return '{label}': {exc}. Continuing cleanup.")
-            continue
-        if moved:
-            current_poses[label] = to_pose
+            print(f"\n-> Returning {label} to start position ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
+                  + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
+            try:
+                moved = move_object(
+                    robot, gripper, label, from_pose, to_pose, table_z,
+                    pick_stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+                    scene_tracker=scene_tracker, obstacles=current_poses,
+                )
+            except RuntimeError as exc:
+                print(f"  [Error] Could not return '{label}': {exc}. Continuing cleanup.")
+                continue
+            if moved:
+                current_poses[label] = to_pose
+    finally:
+        if pause_monitor is not None:
+            pause_monitor.set_armed(False)
 
     print("\n=== TABLE CLEANUP DONE ===")
 
@@ -377,6 +512,7 @@ class TableDemoPipeline:
         close_fn: Callable | None = None,
         dry_run: bool = False,
         bus=None,
+        verify_rescan: bool = False,
     ) -> None:
         self.robot = robot
         self.gripper = gripper
@@ -387,6 +523,8 @@ class TableDemoPipeline:
         self.close_fn = close_fn
         self.dry_run = dry_run
         self.bus = bus
+        self.verify_rescan = verify_rescan
+        self.pause_monitor = OpenPalmPauseMonitor(bus) if bus is not None else None
         self.phase = "idle"
         self.start_poses: dict[str, ObjectPose] = {}
         self.current_poses: dict[str, ObjectPose] = {}
@@ -427,6 +565,8 @@ class TableDemoPipeline:
             set_the_table(
                 self.robot, self.gripper, self.current_poses, self.table_z, self.targets,
                 cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
+                pause_monitor=self.pause_monitor,
+                verify_rescan_fn=self.get_objects_fn if self.verify_rescan else None,
             )
             if footprints:
                 for lbl, pose in self.current_poses.items():
@@ -443,6 +583,7 @@ class TableDemoPipeline:
             clean_the_table(
                 self.robot, self.gripper, self.current_poses, self.start_poses, self.table_z,
                 cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run, scene_tracker=tracker,
+                pause_monitor=self.pause_monitor,
             )
         finally:
             if tracker is not None:
@@ -547,12 +688,13 @@ def watch_and_move_objects(
                 f"-> moving to ({tgt.x:+.3f}, {tgt.y:+.3f}) m{yaw_note}"
             )
             _pub(f"watch_moving:{lbl}", detected, tz)
+            detected_poses = {
+                k: ObjectPose(float(v.position[0]), float(v.position[1]), v.yaw)
+                for k, v in detected.items()
+            }
             tracker = SceneObjectTracker(robot, tz) if not dry_run else None
             if tracker is not None:
-                tracker.set_all_resting({
-                    k: ObjectPose(float(v.position[0]), float(v.position[1]), v.yaw)
-                    for k, v in detected.items()
-                })
+                tracker.set_all_resting(detected_poses)
             try:
                 ok = move_object(
                     robot,
@@ -567,6 +709,7 @@ def watch_and_move_objects(
                     close_fn=close_fn,
                     dry_run=dry_run,
                     scene_tracker=tracker,
+                    obstacles=detected_poses,
                 )
             except RuntimeError as exc:
                 print(f"  [Watch] Could not move '{lbl}' from ({ox:+.3f}, {oy:+.3f}) m: {exc}")
@@ -669,6 +812,10 @@ def main() -> None:
     p.add_argument("--sim", action="store_true", help="run on the simulated Fairino FR3")
     p.add_argument("--viewer", action="store_true", help="with --sim: show the MuJoCo viewer")
     p.add_argument("--no-gripper", action="store_true", help="skip connecting to the Halberd BLE gripper")
+    p.add_argument("--real-gripper", action="store_true",
+                   help="with --sim: drive the real physical MEGAGRIPPER over BLE alongside the simulated arm!")
+    p.add_argument("--verify-rescan", action="store_true",
+                   help="re-scan vision after each set_table move and retry once if an object did not move")
     p.add_argument("--gripper-name", default="MEGAGRIPPER", help="Halberd BLE name (default MEGAGRIPPER)")
     p.add_argument("--speed", type=int, default=30, help="Fairino global speed override %% (default 30, 1..100)")
     p.add_argument("--joint-speed", type=float, default=0.3, help="MoveJ speed [rad/s] (default 0.3)")
@@ -855,7 +1002,8 @@ def main() -> None:
             if not args.no_gripper:
                 from robot.gripper_node import connect_gripper
 
-                gripper = connect_gripper(args.gripper_name, bus=bus, sim=args.sim)
+                use_sim_gripper = bool(args.sim and not args.real_gripper)
+                gripper = connect_gripper(args.gripper_name, bus=bus, sim=use_sim_gripper)
 
             if args.fake_detections:
                 preview_objs = make_fake_detections()
@@ -872,6 +1020,7 @@ def main() -> None:
                     run_handshake(
                         robot,
                         gestures=gestures,
+                        gripper=gripper,
                         offer_pose=args.offer_pose,
                         sim=args.sim,
                         joint_speed=args.joint_speed,
@@ -885,7 +1034,10 @@ def main() -> None:
                         robot, gripper, get_objects, poll_interval_s=args.watch_interval, cfg=cfg, bus=bus
                     )
                 else:
-                    run_demo(robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus)
+                    TableDemoPipeline(
+                        robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus,
+                        verify_rescan=args.verify_rescan,
+                    ).run()
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
         finally:

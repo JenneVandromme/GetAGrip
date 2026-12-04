@@ -154,10 +154,46 @@ def _drag_switch(sdk, on: bool) -> None:
     raise RuntimeError("automatic mode refused after drag")
 
 
+def _set_handshake_fingers(gripper, state: str) -> None:
+    """Drive optional Halberd gripper during handshake: 'open' (offer), 'hold' (35 % gentle), 'closed'."""
+    if gripper is None:
+        return
+    try:
+        if state == "open":
+            gripper.set_speed(100)
+            gripper.open(wait=False)
+        elif state == "hold":
+            if hasattr(gripper, "handshake_grip"):
+                gripper.handshake_grip(wait=False)
+            else:
+                gripper.set_speed(80)
+                gripper.set_both(35.0, 35.0, wait=False)
+        elif state == "closed":
+            gripper.set_speed(100)
+            gripper.close(wait=False)
+    except Exception as exc:
+        print(f"  [Handshake] WARNING: gripper {state} failed ({exc})")
+
+
+def friendly_nod(robot, *, joint_speed: float = 0.4, deg: float = 8.0) -> None:
+    """Small polite wrist (J5) nod to acknowledge a guest or command."""
+    try:
+        q = np.asarray(robot.get_joint_configuration(), dtype=float)
+        if q.shape != (6,):
+            return
+        q_down = q.copy()
+        q_down[4] += np.radians(deg)
+        _wait_move(robot.move_to_joint_configuration(q_down, joint_speed=joint_speed))
+        _wait_move(robot.move_to_joint_configuration(q, joint_speed=joint_speed))
+    except Exception:
+        pass
+
+
 def run_handshake(
     robot,
     gestures=None,
     *,
+    gripper=None,
     offer_pose: str = "handshake",
     sim: bool = False,
     joint_speed: float = 0.3,
@@ -165,8 +201,9 @@ def run_handshake(
     payload: float | None = None,
     cog=(0.0, 0.0, 50.0),
     friction: list[float] | None = None,
+    nod_on_complete: bool = True,
 ) -> bool:
-    """Run one handshake cycle: wait open palm -> offer pose -> drag shake -> return to start."""
+    """Run one handshake cycle: wait open palm -> open & offer hand -> drag shake (soft close on touch) -> release & return."""
     sdk = robot.robot
     q_start = np.asarray(robot.get_joint_configuration())
     q_offer = resolve_offer_joints(robot, sdk, offer_pose=offer_pose, sim=sim)
@@ -188,9 +225,11 @@ def run_handshake(
             input("  [Handshake] Show OPEN PALM [press Enter to offer hand]: ")
 
         print("  [Handshake] Offering hand...")
+        _set_handshake_fingers(gripper, "open")
         _wait_move(robot.move_to_joint_configuration(q_offer, joint_speed=joint_speed))
         _drag_switch(sdk, True)
         done = False
+        fingers_closed_for_shake = False
         try:
             shake = ShakeDetector(robot.get_tcp_pose()[:3, 3])
             t0 = time.perf_counter()
@@ -212,18 +251,25 @@ def run_handshake(
                     else:
                         sim_anchor = None
                 st = shake.update(now, T[:3, 3])
+                if st in ("touched", "shaking") and not fingers_closed_for_shake:
+                    _set_handshake_fingers(gripper, "hold")
+                    fingers_closed_for_shake = True
                 waited = now - t0
                 if st == "done":
                     done = True
+                    _set_handshake_fingers(gripper, "open")
                     print("  [Handshake] Nice to meet you!")
                     break
                 if (st == "waiting" and waited > shake_timeout) or waited > 3 * shake_timeout:
+                    _set_handshake_fingers(gripper, "open")
                     print("  [Handshake] No handshake detected, returning to start.")
                     break
                 time.sleep(0.03)
         finally:
             _drag_switch(sdk, False)
         _wait_move(robot.move_to_joint_configuration(q_start, joint_speed=joint_speed))
+        if done and nod_on_complete:
+            friendly_nod(robot, joint_speed=joint_speed)
         return done
     finally:
         if friction_on:
