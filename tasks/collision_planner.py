@@ -21,6 +21,7 @@ from tasks.hard_code_per_object import (
     SERVIETTE_WIDTH_M,
     ScrapeGraspConfig,
     canonical_label,
+    is_plate_on_onderlegger_xy,
     object_half_extent_m,
     round_scrape_outward_candidates,
 )
@@ -113,8 +114,8 @@ def scrape_clearance_m(
 
     min_clr = 1.0
     for obs in obstacles:
-        # Plate sitting directly on top of onderleggertje shares its centre: don't treat doily under plate as blocking
-        if canon == "paper_plate" and obs.label == "onderleggertje" and float(np.linalg.norm(obs.xy - c_xy)) <= 0.04:
+        # Plate sitting on top of onderleggertje: don't treat the doily under the plate as blocking
+        if canon == "paper_plate" and obs.label == "onderleggertje" and is_plate_on_onderlegger_xy(c_xy, obs.xy):
             continue
         clr = min(
             point_clearance_to_obstacle(left_xy, obs) - 0.015,

@@ -252,3 +252,44 @@ def test_backward_profile_exclusion_zone(sim_robot):
     assert len(wps_escape) >= 1
     assert checker.check_config(wps_escape[-1], [], TABLE_Z, fingers_open=True).free
 
+
+def test_plate_on_onderlegger_off_center_cleanup_and_blocked_place_guard(sim_robot):
+    """Off-center plate on onderleggertje (up to 9 cm) is still recognized as stacked and passes grasp/place checks."""
+    from tasks.motion_executor import PLATE_ON_ONDERLEGGER_Z_M, _is_plate_on_onderlegger, _resolve_place_plan_and_q
+
+    cfg = ScrapeGraspConfig()
+    # Simulate 5.5 cm combined placement/vision offset between plate and occluded onderleggertje
+    poses = {
+        "onderleggertje": ObjectPose(0.20, -0.45),
+        "paper_plate": ObjectPose(0.255, -0.45),
+        "paper_napkin": ObjectPose(0.20, -0.24, yaw=0.0),
+        "coffee_cup": ObjectPose(0.07, -0.58),
+    }
+    assert _is_plate_on_onderlegger(poses)
+
+    obs = [TableObstacle(lbl, p.xy, p.yaw) for lbl, p in poses.items() if lbl != "paper_plate"]
+    obs_3d = obstacles_3d_from_any(poses, TABLE_Z, exclude_labels=("paper_plate",))
+    target_clear = ObjectPose(-0.20, -0.42)
+    gp, qf = _resolve_reachable_grasp_plan(
+        sim_robot, "paper_plate", poses["paper_plate"], TABLE_Z,
+        arm_xy=np.array([0.0, -0.45]), stack_z_m=PLATE_ON_ONDERLEGGER_Z_M,
+        to_pose=target_clear, place_stack_z_m=0.0, cfg=cfg, obstacles=obs,
+    )
+    assert qf is not None
+    pp, qa = _resolve_place_plan_and_q(
+        sim_robot, gp, target_clear, TABLE_Z, stack_z_m=0.0,
+        cfg=cfg, obs_3d=obs_3d, held=held_object_from_plan(gp, cfg),
+    )
+    assert qa is not None and pp is not None
+
+    # If the cleanup destination overlaps onderleggertje (12 cm away, not stacked), reject BEFORE picking up
+    target_blocked = ObjectPose(0.08, -0.45)
+    ond_only_obs = [TableObstacle("onderleggertje", poses["onderleggertje"].xy, None)]
+    with pytest.raises(RuntimeError, match="onderleggertje"):
+        _resolve_reachable_grasp_plan(
+            sim_robot, "paper_plate", poses["paper_plate"], TABLE_Z,
+            arm_xy=np.array([0.0, -0.45]), stack_z_m=PLATE_ON_ONDERLEGGER_Z_M,
+            to_pose=target_blocked, place_stack_z_m=0.0, cfg=cfg, obstacles=ond_only_obs,
+        )
+
+

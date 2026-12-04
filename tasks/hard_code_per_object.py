@@ -121,6 +121,17 @@ SCRAPE_PRELOAD_SCALE: dict[str, float] = {
     "paper_plate": 0.0,
 }
 
+# Center-to-center XY tolerance [m] for recognizing paper_plate resting on top of onderleggertje.
+# Slightly under ONDERLEGGER_DIAMETER_M / 2 (9.4 cm) so off-center stacking + placement drift still match.
+PLATE_ON_ONDERLEGGER_TOL_M = 0.09
+
+
+def is_plate_on_onderlegger_xy(plate_xy, onderlegger_xy, tol_m: float = PLATE_ON_ONDERLEGGER_TOL_M) -> bool:
+    """True when ``plate_xy`` sits on top of ``onderlegger_xy`` within ``tol_m`` center distance."""
+    p = np.asarray(plate_xy, dtype=float).reshape(2)
+    d = np.asarray(onderlegger_xy, dtype=float).reshape(2)
+    return float(np.linalg.norm(p - d)) <= float(tol_m)
+
 SUPPORTED_SCRAPE_LABELS: tuple[str, ...] = ("paper_plate", "onderleggertje", "paper_napkin")
 SUPPORTED_LABELS: tuple[str, ...] = ("paper_plate", "onderleggertje", "paper_napkin", "coffee_cup")
 

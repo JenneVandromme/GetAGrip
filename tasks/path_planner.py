@@ -52,6 +52,7 @@ from tasks.hard_code_per_object import (
     ScrapeGraspPlan,
     canonical_label,
     closed_z_offset_m,
+    is_plate_on_onderlegger_xy,
     object_half_extent_m,
 )
 
@@ -219,7 +220,7 @@ def obstacles_3d_from_any(
 
     for o in raw_table:
         stack_z = 0.0
-        if o.label == "paper_plate" and ond_xy is not None and float(np.linalg.norm(o.xy - ond_xy)) <= 0.04:
+        if o.label == "paper_plate" and ond_xy is not None and is_plate_on_onderlegger_xy(o.xy, ond_xy):
             stack_z = 0.002
         elif o.label == "lid" and cup_xy is not None and float(np.linalg.norm(o.xy - cup_xy)) <= 0.04:
             stack_z = CUP_HEIGHT_M
@@ -1647,7 +1648,7 @@ def check_grasp_plan_collisions(
     sib_obs = [
         o for o in obstacles
         if o.label != canon
-        and not (canon == "paper_plate" and o.label == "onderleggertje" and float(np.linalg.norm(o.xy - c_xy)) <= 0.04)
+        and not (canon == "paper_plate" and o.label == "onderleggertje" and is_plate_on_onderlegger_xy(c_xy, o.xy))
     ]
 
     if isinstance(plan, CupGraspPlan):
@@ -1708,7 +1709,7 @@ def check_place_plan_collisions(
     sib_obs = [
         o for o in obstacles
         if o.label != canon
-        and not (canon == "paper_plate" and o.label == "onderleggertje" and float(np.linalg.norm(o.xy - t_xy)) <= 0.04)
+        and not (canon == "paper_plate" and o.label == "onderleggertje" and is_plate_on_onderlegger_xy(t_xy, o.xy))
     ]
 
     steps = [

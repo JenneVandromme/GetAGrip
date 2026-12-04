@@ -25,6 +25,7 @@ from tasks.hard_code_per_object import (
     CUP_HEIGHT_M,
     LID_DIAMETER_M,
     ONDERLEGGER_DIAMETER_M,
+    PLATE_ON_ONDERLEGGER_TOL_M,
     ROUND_SCRAPE_DIAMETERS_M,
     SERVIETTE_LENGTH_M,
     SERVIETTE_WIDTH_M,
@@ -41,6 +42,7 @@ from tasks.hard_code_per_object import (
     execute_grasp,
     execute_lid_on_cup,
     execute_place_object,
+    is_plate_on_onderlegger_xy,
     open_fingers,
     plan_cup_grasp,
     plan_lid_on_cup,
@@ -108,12 +110,11 @@ class ObjectPose:
         return np.array([self.x, self.y], dtype=float)
 
 
-def _is_plate_on_onderlegger(current_poses: dict[str, ObjectPose], tol_m: float = 0.04) -> bool:
+def _is_plate_on_onderlegger(current_poses: dict[str, ObjectPose], tol_m: float = PLATE_ON_ONDERLEGGER_TOL_M) -> bool:
     """True when paper_plate is currently sitting on top of onderleggertje."""
     if "paper_plate" not in current_poses or "onderleggertje" not in current_poses:
         return False
-    dist = float(np.linalg.norm(current_poses["paper_plate"].xy - current_poses["onderleggertje"].xy))
-    return dist <= tol_m
+    return is_plate_on_onderlegger_xy(current_poses["paper_plate"].xy, current_poses["onderleggertje"].xy, tol_m=tol_m)
 
 
 def _is_lid_on_cup(current_poses: dict[str, ObjectPose], tol_m: float = 0.04) -> bool:
@@ -448,11 +449,24 @@ def _resolve_reachable_grasp_plan(
                     break
         if p_iss:
             return qf, iss + p_iss
-        # For non-rotatable grasps (cup & napkin), ensure the paired place pose is also whole-body collision-free
-        if q_ab is not None and canon in ("coffee_cup", "paper_napkin"):
-            p_col = check_place_plan_collisions(
-                robot, pp, q_ab, obs_3d, held=held_object_from_plan(gp, cfg), margin_m=col_margin_m,
-            )
+        # Ensure the paired place pose is also whole-body collision-free (rotating round objects if needed)
+        if q_ab is not None:
+            held = held_object_from_plan(gp, cfg)
+            p_col = check_place_plan_collisions(robot, pp, q_ab, obs_3d, held=held, margin_m=col_margin_m)
+            if p_col and canon in ("paper_plate", "onderleggertje"):
+                base_ang = float(np.arctan2(hdir[1], hdir[0]))
+                for deg in (30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180):
+                    cdir = np.array([np.cos(base_ang + np.radians(deg)), np.sin(base_ang + np.radians(deg))], dtype=float)
+                    alt_pp = plan_place_object(
+                        canon, to_pose.xy, table_z, target_yaw=to_pose.yaw,
+                        current_closing_dir=cdir, stack_z_m=place_stack_z_m, cfg=cfg,
+                    )
+                    q_ab_alt, p_iss_alt = check_place_reachability(robot, alt_pp, q_seed=q_place_seed)
+                    if not p_iss_alt and q_ab_alt is not None and not check_place_plan_collisions(
+                        robot, alt_pp, q_ab_alt, obs_3d, held=held, margin_m=col_margin_m,
+                    ):
+                        p_col = []
+                        break
             if p_col:
                 return qf, p_col
         if isinstance(gp, CupGraspPlan):
@@ -522,30 +536,26 @@ def _resolve_place_plan_and_q(
 
     canon = canonical_label(grasp_plan.label)
     if canon not in ("paper_plate", "onderleggertje"):
-        def _checked(plan_cand):
-            q_ab = _check_reachability_if_supported(robot, plan_cand, is_place=True)
-            col_iss = check_place_plan_collisions(robot, plan_cand, q_ab, obs_3d, held=held, margin_m=0.012)
-            if col_iss:
-                raise RuntimeError("Place plan failed collision check: " + "; ".join(col_iss))
-            return plan_cand, q_ab
-
-        try:
-            return _checked(base_plan)
-        except RuntimeError:
-            if not (isinstance(base_plan, PlacePlan) and cfg.place_sweep_ratio > 0.0):
-                raise
-            # Near workspace edge the full anti-fold lead may exceed FR3 reach: gracefully shorten sweep.
-            last_exc: RuntimeError | None = None
-            for ratio in (0.5 * cfg.place_sweep_ratio, 0.0):
-                alt = plan_place_object(
+        ratios = (cfg.place_sweep_ratio, 0.5 * cfg.place_sweep_ratio, 0.0) if (
+            isinstance(base_plan, PlacePlan) and cfg.place_sweep_ratio > 0.0
+        ) else (cfg.place_sweep_ratio,)
+        last_exc: RuntimeError | None = None
+        for col_margin in (0.012, 0.002):
+            for idx_r, ratio in enumerate(ratios):
+                cand = base_plan if idx_r == 0 else plan_place_object(
                     grasp_plan.label, to_pose.xy, table_z, target_yaw=to_pose.yaw,
                     current_closing_dir=held_dir, stack_z_m=stack_z_m, cfg=replace(cfg, place_sweep_ratio=ratio),
                 )
                 try:
-                    return _checked(alt)
+                    q_ab = _check_reachability_if_supported(robot, cand, is_place=True)
+                    col_iss = check_place_plan_collisions(robot, cand, q_ab, obs_3d, held=held, margin_m=col_margin)
+                    if col_iss:
+                        raise RuntimeError("Place plan failed collision check: " + "; ".join(col_iss))
+                    return cand, q_ab
                 except RuntimeError as exc:
-                    last_exc = exc
-            raise last_exc  # type: ignore[misc]
+                    if last_exc is None:
+                        last_exc = exc
+        raise last_exc  # type: ignore[misc]
 
     # For round flat objects, try 0 deg first, then +/-30..180 deg so wrist/fingers never bump a nearby cup or back_profile!
     base_ang = float(np.arctan2(held_dir[1], held_dir[0]))
@@ -825,7 +835,10 @@ def grab_object(
         # For a cup grasp, ALSO include the target cup itself so the arm never sweeps through the cup on the way to pregrasp!
         q_path: list[np.ndarray] | None = None
         if _supports_reachability(robot) and q_first is not None:
-            transit_obs = obstacles_3d_from_any(obs_list, table_z)
+            transit_obs = [
+                o for o in obstacles_3d_from_any(obs_list, table_z)
+                if not (canon == "paper_plate" and o.label == "onderleggertje" and is_plate_on_onderlegger_xy(cur_pose.xy, o.xy))
+            ]
             if isinstance(grasp_plan, CupGraspPlan):
                 transit_obs.append(obstacle_3d_from_table_obstacle(TableObstacle("coffee_cup", cur_pose.xy), table_z))
             q_now = np.asarray(robot.get_joint_configuration(), dtype=float)
@@ -933,7 +946,7 @@ def drop_held_object(
         # Exclude doily right under target when placing paper_plate onto it
         transit_obs = [
             o for o in obs_3d
-            if not (canon == "paper_plate" and o.label == "onderleggertje" and float(np.linalg.norm(o.xy - to_pose.xy)) <= 0.04)
+            if not (canon == "paper_plate" and o.label == "onderleggertje" and is_plate_on_onderlegger_xy(to_pose.xy, o.xy))
         ]
         t0 = time.perf_counter()
         if isinstance(place_plan, CupPlacePlan):

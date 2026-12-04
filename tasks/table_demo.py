@@ -42,6 +42,7 @@ from tasks.hard_code_per_object import (
     ScrapeGraspConfig,
     canonical_label,
     default_camera_xy,
+    is_plate_on_onderlegger_xy,
 )
 from tasks.motion_executor import (
     OBJECT_MESH_SPECS,
@@ -491,7 +492,7 @@ def set_the_table(
                     to_pose = targets[label]
                     ond_at_target = (
                         "onderleggertje" in current_poses
-                        and float(np.linalg.norm(current_poses["onderleggertje"].xy - to_pose.xy)) <= 0.04
+                        and is_plate_on_onderlegger_xy(to_pose.xy, current_poses["onderleggertje"].xy)
                     )
                     place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and ond_at_target) else 0.0
 
@@ -673,7 +674,7 @@ def _interactive_loop(robot, gripper, current_poses, table_z, gestures, *, footp
                 if (
                     label == "paper_plate"
                     and "onderleggertje" in current_poses
-                    and float(np.linalg.norm(to_pose.xy - current_poses["onderleggertje"].xy)) <= 0.04
+                    and is_plate_on_onderlegger_xy(to_pose.xy, current_poses["onderleggertje"].xy)
                 )
                 else 0.0
             )
@@ -755,6 +756,15 @@ def clean_the_table(
             )
             to_pose = start_poses[label]
             pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and _is_plate_on_onderlegger(current_poses)) else 0.0
+            place_stack_z = (
+                PLATE_ON_ONDERLEGGER_Z_M
+                if (
+                    label == "paper_plate"
+                    and "onderleggertje" in current_poses
+                    and is_plate_on_onderlegger_xy(to_pose.xy, current_poses["onderleggertje"].xy)
+                )
+                else 0.0
+            )
 
             print(f"\n-> Returning {label} to start position ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
                   + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
@@ -764,6 +774,7 @@ def clean_the_table(
                 try:
                     mv_kw = {
                         "pick_stack_z_m": pick_stack_z,
+                        "place_stack_z_m": place_stack_z,
                         "cfg": cfg,
                         "close_fn": close_fn,
                         "dry_run": dry_run,
@@ -1001,8 +1012,8 @@ def watch_and_move_objects(
 
             from_pose = ObjectPose(x=ox, y=oy, yaw=obj.yaw, footprint=getattr(obj, "footprint", None))
             ond = detected.get("onderleggertje")
-            ond_at_from = ond is not None and float(np.hypot(ond.position[0] - ox, ond.position[1] - oy)) <= 0.04
-            ond_at_tgt = ond is not None and float(np.hypot(ond.position[0] - tgt.x, ond.position[1] - tgt.y)) <= 0.04
+            ond_at_from = ond is not None and is_plate_on_onderlegger_xy((ox, oy), ond.position[:2])
+            ond_at_tgt = ond is not None and is_plate_on_onderlegger_xy(tgt.xy, ond.position[:2])
             pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (lbl == "paper_plate" and ond_at_from) else 0.0
             place_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (lbl == "paper_plate" and ond_at_tgt) else 0.0
 

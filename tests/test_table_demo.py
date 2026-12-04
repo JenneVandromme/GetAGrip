@@ -618,3 +618,31 @@ def test_set_and_clean_skip_on_robot_configuration_exception(monkeypatch):
     clean_the_table(_FakeRobot(), _FakeGripper(), poses, start_poses, -0.07)
     assert calls == ["coffee_cup", "paper_plate"]
     assert np.allclose(poses["paper_plate"].xy, [-0.20, -0.50])
+
+
+def test_clean_the_table_detects_off_center_plate_on_onderleggertje(monkeypatch):
+    import tasks.table_demo as demo_mod
+    from tasks.motion_executor import PLATE_ON_ONDERLEGGER_Z_M
+    from tasks.table_demo import clean_the_table
+
+    seen_kw = []
+
+    def fake_move(robot, gripper, label, from_pose, to_pose, table_z, **kw):
+        seen_kw.append((label, kw.get("pick_stack_z_m", 0.0), kw.get("place_stack_z_m", 0.0)))
+        return True
+
+    monkeypatch.setattr(demo_mod, "move_object", fake_move)
+    poses = {
+        "onderleggertje": ObjectPose(0.20, -0.45),
+        "paper_plate": ObjectPose(0.26, -0.45),  # 6 cm off-center, still resting on 18.8 cm onderleggertje
+    }
+    start_poses = {
+        "onderleggertje": ObjectPose(-0.24, -0.36),
+        "paper_plate": ObjectPose(-0.22, -0.56),
+    }
+    clean_the_table(_FakeRobot(), _FakeGripper(), poses, start_poses, -0.07)
+    assert seen_kw == [
+        ("paper_plate", PLATE_ON_ONDERLEGGER_Z_M, 0.0),
+        ("onderleggertje", 0.0, 0.0),
+    ]
+
