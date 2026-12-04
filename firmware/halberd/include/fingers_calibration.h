@@ -17,11 +17,12 @@
 // (not re-measured with halberd_calibrate.py; if a servo buzzes/strains when closed, lower it).
 // 2026-12-04 08:09: calibrated Day 2 with scooper finger — both fingers fully open at 0 deg,
 // fully closed at 151 deg; max opening width verified OK.
+// 2026-12-04 12:55: both closed limits set to 152 deg (user request, after the wrist incident).
 // =====================================================================================
 const float LEFT_OPEN_DEG    = 0.0f;
-const float LEFT_CLOSED_DEG  = 151.0f;
+const float LEFT_CLOSED_DEG  = 152.0f;
 const float RIGHT_OPEN_DEG   = 0.0f;
-const float RIGHT_CLOSED_DEG = 151.0f;
+const float RIGHT_CLOSED_DEG = 152.0f;
 
 const uint8_t LEFT_SERVO_PIN  = SERVO_1;
 const uint8_t RIGHT_SERVO_PIN = SERVO_2;
