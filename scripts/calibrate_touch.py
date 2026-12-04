@@ -97,10 +97,16 @@ def save_check(img, found, touched_px, path: Path, targets=None) -> None:
     out = img.copy()
     for i, uv in found.items():
         cv2.circle(out, tuple(int(round(c)) for c in uv), 3, (0, 255, 0), -1)
-    for n, i in enumerate(targets or [], 1):
+    pts = np.array(list(found.values()), dtype=float)
+    gap = min(np.linalg.norm(p - pts, axis=1)[np.linalg.norm(p - pts, axis=1) > 0].min() for p in pts) if len(pts) > 1 else 40
+    r = int(np.clip(gap * 0.4, 9, 18))  # badge radius: never wider than the corner spacing, so badges can't overlap
+    for n, i in enumerate(targets or [], 1):  # numbered badge on the corner (the number = order of the prompts)
         u, v = (int(round(c)) for c in found[i])
-        cv2.circle(out, (u, v), 14, (0, 0, 255), 2)
-        cv2.putText(out, f"{n} (id {i})", (u + 16, v + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        cv2.circle(out, (u, v), r, (0, 0, 255), -1)
+        cv2.circle(out, (u, v), r, (255, 255, 255), 2)
+        scale = r / 18 * 0.9
+        (tw, th), _ = cv2.getTextSize(str(n), cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        cv2.putText(out, str(n), (u - tw // 2, v + th // 2), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2)
     for u, v in touched_px:
         cv2.drawMarker(out, (int(round(u)), int(round(v))), (255, 0, 255), cv2.MARKER_CROSS, 16, 2)
     cv2.imwrite(str(path), out)
