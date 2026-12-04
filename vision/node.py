@@ -178,7 +178,7 @@ class PerceptionNode:
                 try:
                     from vision.hands import HandDetector
 
-                    self.hand_det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=self.mirror)
+                    self.hand_det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=self.mirror, roi=self.roi)
                 except Exception as exc:
                     print(f"[perception_node] HandDetector unavailable ({exc}); continuing without hands.")
                     self.hand_det = None
@@ -378,6 +378,10 @@ class PerceptionNode:
         vis = draw_hands(img, hands, boxes=False, depth=depth_disp, K=self.cam.K) if hands else img.copy()
         if self.roi is not None:
             self.roi.draw(vis, mirrored=self.mirror)
+        hb = self.hand_det.hand_box(vis.shape[:2]) if self.hand_det is not None and hasattr(self.hand_det, "hand_box") else None
+        if hb is not None:
+            cv2.rectangle(vis, (hb[0], hb[1]), (hb[2] - 1, hb[3] - 1), (0, 255, 120), 1, cv2.LINE_AA)
+            cv2.putText(vis, "HAND ROI", (hb[0] + 6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 120), 1, cv2.LINE_AA)
         last = getattr(self.locator, "last_detections", None) if self.locator is not None else None
         if last and not self.mirror:  # masks + labels (+ chroma) of the last object scan, same overlay as zed_live
             from vision.overlay import detections_to_segments, draw_segments

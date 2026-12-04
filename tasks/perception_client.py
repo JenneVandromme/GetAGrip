@@ -271,7 +271,11 @@ class VisionGestureSource:
             if self._own_cam:
                 self.cam.close()
             raise
-        self.det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=mirror) if det is None else det
+        if det is None:
+            from vision.roi import load_optional_roi
+            hand_roi = load_optional_roi() if str(camera_spec).startswith("zed") else None  # ROI is ZED-only
+            det = HandDetector(num_hands=2, min_confidence=0.5, mirrored=mirror, roi=hand_roi)
+        self.det = det
         self.hold = PoseHold(hold_time=hold_time)
         self.flow = GestureFlow()
         self.mirror = mirror
