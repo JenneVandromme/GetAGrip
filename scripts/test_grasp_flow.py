@@ -68,6 +68,9 @@ from tasks.hard_code_per_object import (
 )
 
 
+MAX_FIRST_JUMP_DEG = 90.0  # refuse a first MoveJ that turns any joint more than this
+
+
 def wait_for_y(what: str) -> None:
     """Block until the user types y; q aborts (KeyboardInterrupt -> armed() stops the arm)."""
     while True:
@@ -403,6 +406,11 @@ def main() -> None:
         print_plan(plan, cfg)
 
         issues += preflight(robot, st)
+        if q_hover is not None:  # big one-shot MoveJ = wrist swings through the arm/gripper (seen 2026-12-04)
+            jump = np.degrees(np.abs(np.asarray(q_hover) - robot.get_joint_configuration()))
+            if jump.max() > MAX_FIRST_JUMP_DEG:
+                issues.append(f"first move turns J{int(jump.argmax()) + 1} by {jump.max():.0f} deg (> {MAX_FIRST_JUMP_DEG:.0f}): "
+                              "drag the arm by hand near the start pose first (cup: play cup_ready; flat: touch2 pose)")
         if issues:
             print("\nNOT moving, because:")
             for issue in issues:
