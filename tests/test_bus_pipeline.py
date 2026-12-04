@@ -203,6 +203,7 @@ def test_perception_node_and_pipeline_over_bus():
                     gestures=p_client,
                     cfg=cfg,
                     bus=t_bus,
+                    rescan_each_move=False,
                 )
             finally:
                 stop_p.set()
