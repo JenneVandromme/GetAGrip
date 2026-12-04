@@ -448,3 +448,44 @@ def test_interactive_survives_unreachable_drop_and_grab(monkeypatch):
     handle_interactive_gestures(_FakeRobot(), _FakeGripper(), poses, -0.07, _Gestures(), cfg=cfg)
     assert calls["drop"] == 2
     assert poses["paper_plate"] == ObjectPose(0.10, -0.45)
+
+
+def test_table_demo_places_lid_on_cup_and_rides_together(monkeypatch):
+    import tasks.table_demo as demo_mod
+    from tasks.hard_code_per_object import CUP_HEIGHT_M
+    from tasks.table_demo import SceneObjectTracker, make_fake_detections
+
+    lid_calls = []
+
+    def fake_lid(robot, plan, gripper=None, cfg=None, close_fn=None, q_hover=None, on_grasped=None, on_released=None):
+        lid_calls.append((tuple(plan.center_xy), tuple(plan.cup_xy)))
+        if on_grasped is not None:
+            on_grasped()
+        if on_released is not None:
+            on_released()
+        return []
+
+    monkeypatch.setattr(demo_mod, "execute_lid_on_cup", fake_lid)
+    monkeypatch.setattr(demo_mod, "execute_grasp", lambda robot, plan, gripper=None, cfg=None, close_fn=None, q_first=None, on_grasped=None: on_grasped() if on_grasped else [])
+    monkeypatch.setattr(demo_mod, "execute_place_object", lambda robot, plan, gripper=None, cfg=None, q_above=None, on_released=None: on_released() if on_released else None)
+
+    gestures = _ScriptedGestures(events=[GestureEvent(kind="thumbs_up")], drop_taps=[])
+    start_poses, final_poses = run_demo(_FakeRobot(), _FakeGripper(), make_fake_detections, gestures=gestures)
+    assert "lid" in start_poses
+    assert len(lid_calls) == 1
+    assert np.allclose(lid_calls[0][1], (TABLE_SETTING_TARGETS["coffee_cup"].x, TABLE_SETTING_TARGETS["coffee_cup"].y))
+    # Cleanup moved coffee_cup back to its start pose with the lid riding on top of it
+    assert final_poses["coffee_cup"] == start_poses["coffee_cup"]
+    assert final_poses["lid"] == start_poses["coffee_cup"]
+
+    # SceneObjectTracker carries lid on top of coffee_cup when cup is attached & detached
+    tracker = SceneObjectTracker(_FakeRobot(), -0.0702)
+    cup_a = ObjectPose(0.24, -0.50)
+    cup_b = ObjectPose(-0.18, -0.58)
+    tracker.set_all_resting({"coffee_cup": cup_a, "lid": cup_a})
+    assert np.isclose(tracker._poses["lid"][2, 3], -0.0702 + CUP_HEIGHT_M)
+    tracker.attach("coffee_cup", cup_a)
+    assert {lbl for lbl, _ in tracker._held} == {"coffee_cup", "lid"}
+    tracker.detach("coffee_cup", cup_b)
+    assert np.allclose(tracker._poses["lid"][:3, 3], [cup_b.x, cup_b.y, -0.0702 + CUP_HEIGHT_M])
+    tracker.close()

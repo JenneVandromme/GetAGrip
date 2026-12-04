@@ -219,7 +219,7 @@ class ScrapeGraspConfig:
     finger: ParallelogramFinger = field(default_factory=ParallelogramFinger)
     joint_speed: float = 0.3                # rad/s for move_to_joint_configuration (MoveJ)
     linear_speed: float = 0.02              # m/s for linear moves (MoveL)
-    move_timeout_s: float = 60.0            # seconds per arm motion
+    move_timeout_s: float = 120.0           # covers long MoveL cup transits even at slow real-robot speed (30%, 2 cm/s)            # seconds per arm motion
 
 
 @dataclass(frozen=True)
@@ -1131,6 +1131,7 @@ def execute_lid_on_cup(
     close_fn: Callable | None = None,
     q_hover: np.ndarray | None = None,
     on_grasped: Callable | None = None,
+    on_released: Callable | None = None,
 ) -> list[tuple]:
     """Lid: hover -> open fingers -> down (open tips 6 mm above table) -> close to 52 % (arm rises, no scrape)
     -> lift -> over the cup -> down to 1 cm above the rim -> release both at max speed
@@ -1147,6 +1148,8 @@ def execute_lid_on_cup(
         on_grasped()
     carry_lid_over_cup(robot, plan, cfg)
     release_both_fast(gripper)
+    if on_released is not None:
+        on_released()
     move_vertical(robot, LID2_UP_M, cfg, step_name="lid_up")
     close_fingers(gripper)
     tap(robot, cfg)
@@ -1613,33 +1616,49 @@ def main() -> None:
             return
 
         gripper = None
+        tracker = None
         log: list[tuple] = []
         try:
-            if not args.no_gripper and not args.sim:
-                from robot.halberd_gripper import HalberdFingers
+            if not args.no_gripper:
+                if args.sim:
+                    from sim.fairino.fake_gripper import FakeHalberdFingers
 
-                print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
-                gripper = HalberdFingers.connect(args.gripper_name)
-                print(f"gripper {args.gripper_name}: left {gripper.left:.0f} %, right {gripper.right:.0f} %")
+                    gripper = FakeHalberdFingers.connect(args.gripper_name)
+                else:
+                    from robot.halberd_gripper import HalberdFingers
 
-            close_fn = None
-            if args.sim and isinstance(plan, (ScrapeGraspPlan, LidOnCupPlan)):
-                def _sim_close(r, g, pl):
-                    _wait_move(
-                        r.move_linear_to_tcp_pose(pl.comp.pose_at(pl.comp.duration), linear_speed=cfg.linear_speed),
-                        "sim_close",
-                        cfg.move_timeout_s,
-                    )
-                close_fn = _sim_close
+                    print(f"\nConnecting to gripper {args.gripper_name} (BLE scan ~5 s)...")
+                    gripper = HalberdFingers.connect(args.gripper_name)
+                    print(f"gripper {args.gripper_name}: left {gripper.left:.0f} %, right {gripper.right:.0f} %")
+
+            on_grasped = None
+            on_released = None
+            if isinstance(plan, LidOnCupPlan):
+                from tasks.table_demo import ObjectPose, SceneObjectTracker
+
+                tracker = SceneObjectTracker(robot, plan.table_z)
+                lid_pose = ObjectPose(float(plan.center_xy[0]), float(plan.center_xy[1]))
+                cup_pose = ObjectPose(float(plan.cup_xy[0]), float(plan.cup_xy[1]))
+                tracker.set_all_resting({"lid": lid_pose, "coffee_cup": cup_pose})
+                on_grasped = lambda: tracker.attach("lid", lid_pose)  # noqa: E731
+                on_released = lambda: tracker.detach("lid", cup_pose, stack_z_m=CUP_HEIGHT_M)  # noqa: E731
 
             with armed(sdk, args.speed, gripper):
-                log = execute_grasp(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first)
-                if drop_plan is not None:
-                    execute_place_object(robot, drop_plan, gripper=gripper, cfg=cfg, q_above=q_place_above)
+                if isinstance(plan, LidOnCupPlan):
+                    log = execute_lid_on_cup(
+                        robot, plan, gripper=gripper, cfg=cfg, q_hover=q_first,
+                        on_grasped=on_grasped, on_released=on_released,
+                    )
+                else:
+                    log = execute_grasp(robot, plan, gripper=gripper, cfg=cfg, q_first=q_first)
+                    if drop_plan is not None:
+                        execute_place_object(robot, drop_plan, gripper=gripper, cfg=cfg, q_above=q_place_above)
             print("Done.")
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
         finally:
+            if tracker is not None:
+                tracker.close()
             if log:
                 save_log(log, args)
             if gripper is not None:

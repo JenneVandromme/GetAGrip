@@ -109,3 +109,9 @@ Measured object dimensions (cm):
   centre, fingertips 1 cm above the rim (cup 9.4 cm); release both at max speed; up 5 cm; close fully; tap down 5 cm
   and back up at 0.1 m/s. Lid detection is a placeholder (`locate_lid` raises): lid position typed, cup from
   `--cup-xy` or the camera. Runs end to end in the sim; not run on the real arm. `table_demo` still skips the lid.
+- 2026-12-03 23:39: integrated lid-on-cup into the G.R.I.P. Control UI simulation: added 3D lid disc
+  (`LID_DIAMETER_M = 7.5 cm`) + `CUP_HEIGHT_M = 9.4 cm` cup height + companion-riding in `SceneObjectTracker`,
+  wired `put_lid_on_cup` into `tasks/table_demo.py` (`set_the_table` + `make_fake_detections`), updated
+  `coffee_cup` set-table target to `(0.24, -0.50)` with `--cup-standoff 0.06` so horizontal cup grasp/place
+  and top-down lid-on-cup all pass Fairino FR3 IK, wired `FakeHalberdFingers` + `SceneObjectTracker` in
+  `tasks/hard_code_per_object.py --sim`, and added a 1-click "Lid onto cup" preset in `ui/programs.py`.

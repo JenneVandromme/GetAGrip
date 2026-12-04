@@ -9,18 +9,32 @@ PROGRAMS = [
     {
         "id": "table_demo", "title": "Full table demo", "category": "Demo", "module": "tasks.table_demo",
         "robot": True, "camera": True, "input": True, "moves": True,
-        "about": "Set table -> interactive gesture pointing to move items -> reverse-order cleanup (optional --handshake). "
+        "about": "Set table (onderlegger, plate, napkin, cup + lid-on-cup with tap) -> interactive gesture pointing -> reverse cleanup. "
                  "GestureFlow dialogue: hold OPEN PALM to wake -> THUMBS UP (set/clean up) or POINT item -> POINT drop -> THUMBS UP.",
         "variants": [
-            {"label": "ZED + terminal", "args": ["--camera", "zed"]},
-            {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
+            {"label": "SIM (terminal input)",
+             "args": ["--fake-detections", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
             {"label": "SIM + webcam gestures",
              "args": ["--fake-detections", "--gesture-camera", "0",
                       "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
-            {"label": "SIM (terminal input)",
-             "args": ["--fake-detections", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
+            {"label": "ZED + terminal", "args": ["--camera", "zed"]},
+            {"label": "ZED + gestures", "args": ["--camera", "zed", "--gesture-camera", "zed"]},
         ],
         "placeholder": "--handshake --hover-mm 20",
+    },
+    {
+        "id": "lid_on_cup", "title": "Lid onto cup", "category": "Demo", "module": "tasks.hard_code_per_object",
+        "robot": True, "input": True, "moves": True,
+        "about": "Grab the lid (centred, no scrape), carry it over the cup, drop onto the rim, close fingers, and tap it down.",
+        "variants": [
+            {"label": "SIM (demo layout)",
+             "args": ["--object", "lid", "--xy", "-0.02", "-0.32", "--cup-xy", "0.24", "-0.50",
+                      "--table-z", "-0.0702", "--speed", "80", "--joint-speed", "1.5", "--linear-speed", "0.25"]},
+            {"label": "Dry run (plan only)",
+             "args": ["--object", "lid", "--xy", "-0.02", "-0.32", "--cup-xy", "0.24", "-0.50",
+                      "--table-z", "-0.0702", "--dry-run"], "moves": False},
+        ],
+        "placeholder": "--xy -0.02 -0.32 --cup-xy 0.24 -0.50 --hover-mm 20",
     },
     {
         "id": "handshake", "title": "Handshake", "category": "Demo", "script": "scripts/handshake.py",

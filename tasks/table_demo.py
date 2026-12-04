@@ -41,6 +41,8 @@ from tasks.hard_code_per_object import (
     CLOSING_AXES,
     CUP_DIAMETER_BOTTOM_M,
     CUP_DIAMETER_TOP_M,
+    CUP_HEIGHT_M,
+    LID_DIAMETER_M,
     ONDERLEGGER_DIAMETER_M,
     SERVIETTE_LENGTH_M,
     SERVIETTE_WIDTH_M,
@@ -50,7 +52,9 @@ from tasks.hard_code_per_object import (
     check_place_reachability,
     check_plan_reachability,
     execute_grasp,
+    execute_lid_on_cup,
     execute_place_object,
+    plan_lid_on_cup,
     plan_object_grasp,
     plan_place_object,
     print_place_plan,
@@ -82,8 +86,8 @@ TABLE_SETTING_TARGETS: dict[str, ObjectPose] = {
     "onderleggertje": ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_plate":    ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_napkin":   ObjectPose(x=-0.16, y=-0.45, yaw=float(np.radians(90.0))),  # long side along Y
-    # Cup uses a horizontal wrist (310 mm flange+tool reaches forward), so r ~ 0.58-0.65 m is ideal.
-    "coffee_cup":     ObjectPose(x=0.18, y=-0.58),                                # horizontal side grasp
+    # Reachable for BOTH horizontal cup grasp (with 6 cm standoff) AND vertical top-down lid-on-cup!
+    "coffee_cup":     ObjectPose(x=0.24, y=-0.50),                                # horizontal side grasp
 }
 
 # Exact order for setting the table; cleanup runs in the reverse order.
@@ -112,8 +116,13 @@ OBJECT_MESH_SPECS: dict[str, dict] = {
     },
     "coffee_cup": {
         "shape": "cylinder",
-        "dims": {"top_diameter": CUP_DIAMETER_TOP_M, "bottom_diameter": CUP_DIAMETER_BOTTOM_M, "height": 0.110},
+        "dims": {"top_diameter": CUP_DIAMETER_TOP_M, "bottom_diameter": CUP_DIAMETER_BOTTOM_M, "height": CUP_HEIGHT_M},
         "color": 0xff9f5a,
+    },
+    "lid": {
+        "shape": "disc",
+        "dims": {"diameter": LID_DIAMETER_M, "height": 0.010},
+        "color": 0xf4f7fb,
     },
 }
 
@@ -139,24 +148,28 @@ class SceneObjectTracker:
         self._table_z = float(table_z)
         self._lock = threading.Lock()
         self._poses: dict[str, np.ndarray] = {}  # label -> 4x4 T_base_obj (origin = bottom center)
-        self._held: tuple[str, np.ndarray] | None = None  # (label, T_tcp_obj)
+        self._held: list[tuple[str, np.ndarray]] = []  # [(label, T_tcp_obj), ...]
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def set_resting(self, label: str, pose: ObjectPose, stack_z_m: float = 0.0) -> None:
         canon = canonical_label(label)
         with self._lock:
-            if self._held is not None and self._held[0] == canon:
-                self._held = None
+            self._held = [(lbl, T) for lbl, T in self._held if lbl != canon]
             self._poses[canon] = _pose_to_matrix(pose, self._table_z + stack_z_m)
         self.publish()
 
     def set_all_resting(self, poses: dict[str, ObjectPose]) -> None:
         with self._lock:
-            self._held = None
+            self._held = []
             for lbl, pose in poses.items():
                 canon = canonical_label(lbl)
-                sz = PLATE_ON_ONDERLEGGER_Z_M if (canon == "paper_plate" and _is_plate_on_onderlegger(poses)) else 0.0
+                if canon == "paper_plate" and _is_plate_on_onderlegger(poses):
+                    sz = PLATE_ON_ONDERLEGGER_Z_M
+                elif canon == "lid" and _is_lid_on_cup(poses):
+                    sz = CUP_HEIGHT_M
+                else:
+                    sz = 0.0
                 self._poses[canon] = _pose_to_matrix(pose, self._table_z + sz)
         self.publish()
 
@@ -166,17 +179,33 @@ class SceneObjectTracker:
             return
         canon = canonical_label(label)
         T_tcp = np.asarray(self._robot.get_tcp_pose(), dtype=float)
+        T_tcp_inv = np.linalg.inv(T_tcp)
         T_obj = _pose_to_matrix(pose, self._table_z + stack_z_m)
-        T_tcp_obj = np.linalg.inv(T_tcp) @ T_obj
         with self._lock:
             self._poses[canon] = T_obj
-            self._held = (canon, T_tcp_obj)
+            held: list[tuple[str, np.ndarray]] = [(canon, T_tcp_inv @ T_obj)]
+            # If the lid is resting on top of the coffee cup, let it ride along with the cup!
+            if canon == "coffee_cup" and "lid" in self._poses:
+                T_lid = self._poses["lid"]
+                if (
+                    float(np.linalg.norm(T_lid[:2, 3] - T_obj[:2, 3])) <= 0.04
+                    and float(T_lid[2, 3]) >= self._table_z + CUP_HEIGHT_M - 0.02
+                ):
+                    held.append(("lid", T_tcp_inv @ T_lid))
+            self._held = held
         self._ensure_thread()
         self.publish()
 
     def detach(self, label: str, to_pose: ObjectPose, stack_z_m: float = 0.0) -> None:
-        """Release ``label`` onto the table at ``to_pose``."""
-        self.set_resting(label, to_pose, stack_z_m=stack_z_m)
+        """Release ``label`` (and any companion lid riding on ``coffee_cup``) onto the table at ``to_pose``."""
+        canon = canonical_label(label)
+        with self._lock:
+            lid_riding = canon == "coffee_cup" and any(lbl == "lid" for lbl, _ in self._held)
+            self._held = []
+            self._poses[canon] = _pose_to_matrix(to_pose, self._table_z + stack_z_m)
+            if lid_riding:
+                self._poses["lid"] = _pose_to_matrix(ObjectPose(to_pose.x, to_pose.y), self._table_z + CUP_HEIGHT_M)
+        self.publish()
 
     def _ensure_thread(self) -> None:
         if self._thread is not None or self._robot is None:
@@ -185,17 +214,20 @@ class SceneObjectTracker:
         def _loop() -> None:
             while not self._stop.wait(1.0 / 30.0):
                 with self._lock:
-                    held = self._held
-                if held is None:
+                    held = list(self._held)
+                if not held:
                     continue
-                lbl, T_tcp_obj = held
                 try:
                     T_tcp = np.asarray(self._robot.get_tcp_pose(), dtype=float)
                 except Exception:
                     continue
                 with self._lock:
-                    if self._held is not None and self._held[0] == lbl:
-                        self._poses[lbl] = T_tcp @ T_tcp_obj
+                    if not self._held:
+                        continue
+                    held_labels = {lbl for lbl, _ in self._held}
+                    for lbl, T_tcp_obj in held:
+                        if lbl in held_labels:
+                            self._poses[lbl] = T_tcp @ T_tcp_obj
                 self.publish()
 
         self._thread = threading.Thread(target=_loop, daemon=True, name="ui-objects")
@@ -608,6 +640,14 @@ def _is_plate_on_onderlegger(current_poses: dict[str, ObjectPose], tol_m: float 
     return dist <= tol_m
 
 
+def _is_lid_on_cup(current_poses: dict[str, ObjectPose], tol_m: float = 0.04) -> bool:
+    """True when lid is currently sitting on top of coffee_cup."""
+    if "lid" not in current_poses or "coffee_cup" not in current_poses:
+        return False
+    dist = float(np.linalg.norm(current_poses["lid"].xy - current_poses["coffee_cup"].xy))
+    return dist <= tol_m
+
+
 def _check_reachability_if_supported(robot, plan, *, is_place: bool = False):
     """Run Fairino IK + soft-limit validation when ``robot`` exposes ``inverse_kinematics`` and Fairino limits."""
     sdk = getattr(robot, "robot", None)
@@ -728,6 +768,36 @@ def move_object(
     return True
 
 
+def put_lid_on_cup(
+    robot,
+    gripper,
+    lid_pose: ObjectPose,
+    cup_pose: ObjectPose,
+    table_z: float,
+    *,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    close_fn: Callable | None = None,
+    dry_run: bool = False,
+    scene_tracker: SceneObjectTracker | None = None,
+):
+    """Grab the lid, carry it over ``cup_pose``, release onto the rim, close fingers, and tap it down."""
+    arm_xy = None if dry_run else np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
+    lid_plan = plan_lid_on_cup(lid_pose.xy, cup_pose.xy, table_z, arm_xy=arm_xy, cfg=cfg)
+    if dry_run:
+        print(f"  [Dry-run] Put lid ({lid_pose.x:+.3f}, {lid_pose.y:+.3f}) -> cup ({cup_pose.x:+.3f}, {cup_pose.y:+.3f}):")
+        print_plan(lid_plan, cfg)
+        return lid_plan
+
+    q_hover = _check_reachability_if_supported(robot, lid_plan, is_place=False)
+    on_grasped = (lambda: scene_tracker.attach("lid", lid_pose)) if scene_tracker is not None else None
+    on_released = (lambda: scene_tracker.detach("lid", cup_pose, stack_z_m=CUP_HEIGHT_M)) if scene_tracker is not None else None
+    execute_lid_on_cup(
+        robot, lid_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_hover,
+        on_grasped=on_grasped, on_released=on_released,
+    )
+    return lid_plan
+
+
 def set_the_table(
     robot,
     gripper,
@@ -740,7 +810,7 @@ def set_the_table(
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
 ) -> None:
-    """Move all detected objects into their set-table positions in ``SET_ORDER``."""
+    """Move all detected objects into their set-table positions in ``SET_ORDER`` (plus lid onto cup if present)."""
     print("\n=== STEP 1: SETTING THE TABLE ===")
     for label in SET_ORDER:
         if label not in current_poses:
@@ -763,6 +833,16 @@ def set_the_table(
         )
         if moved:
             current_poses[label] = to_pose
+
+    if "lid" in current_poses and "coffee_cup" in current_poses and not _is_lid_on_cup(current_poses):
+        lid_pose = current_poses["lid"]
+        cup_pose = current_poses["coffee_cup"]
+        print(f"\n-> Putting lid onto coffee_cup at ({cup_pose.x:+.3f}, {cup_pose.y:+.3f}) m")
+        put_lid_on_cup(
+            robot, gripper, lid_pose, cup_pose, table_z,
+            cfg=cfg, close_fn=close_fn, dry_run=dry_run, scene_tracker=scene_tracker,
+        )
+        current_poses["lid"] = cup_pose
 
     print("\n=== TABLE IS SET ===")
 
@@ -900,7 +980,10 @@ def handle_interactive_taps(
                     continue
                 if footprints is not None and label in footprints:
                     footprints[label] = footprints[label] + (to_pose.xy - from_pose.xy)
+                lid_rode_along = (label == "coffee_cup" and _is_lid_on_cup(current_poses))
                 current_poses[label] = to_pose
+                if lid_rode_along:
+                    current_poses["lid"] = to_pose
                 if hasattr(gestures, "set_objects"):
                     gestures.set_objects(current_poses, table_z, footprints)
                 break
@@ -933,6 +1016,7 @@ def clean_the_table(
 
         print(f"\n-> Returning {label} to start position ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
               + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
+        lid_rode_along = (label == "coffee_cup" and _is_lid_on_cup(current_poses))
         moved = move_object(
             robot, gripper, label, from_pose, to_pose, table_z,
             pick_stack_z_m=pick_stack_z, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
@@ -940,6 +1024,8 @@ def clean_the_table(
         )
         if moved:
             current_poses[label] = to_pose
+            if lid_rode_along:
+                current_poses["lid"] = to_pose
 
     print("\n=== TABLE CLEANUP DONE ===")
 
@@ -1002,10 +1088,11 @@ def make_fake_detections(table_z: float = -0.0702) -> list:
         return SeenObject(label, 0.95, T, (l, w, h), yaw, table_z, np.zeros((4, 2)), time.time())
 
     return [
-        _mk("onderleggertje", 0.20, -0.45, 0.002, 0.188, 0.188),
-        _mk("paper_plate",   -0.20, -0.42, 0.020, 0.181, 0.181),
-        _mk("paper_napkin",   0.18, -0.34, 0.004, 0.103, 0.197, yaw=float(np.radians(11.5))),
-        _mk("coffee_cup",    -0.18, -0.58, 0.110, 0.070, 0.070),
+        _mk("onderleggertje", 0.20, -0.45, 0.002, ONDERLEGGER_DIAMETER_M, ONDERLEGGER_DIAMETER_M),
+        _mk("paper_plate",   -0.20, -0.42, 0.020, BORD_DIAMETER_M, BORD_DIAMETER_M),
+        _mk("paper_napkin",   0.18, -0.34, 0.004, SERVIETTE_WIDTH_M, SERVIETTE_LENGTH_M, yaw=float(np.radians(11.5))),
+        _mk("coffee_cup",    -0.18, -0.58, CUP_HEIGHT_M, CUP_DIAMETER_TOP_M, CUP_DIAMETER_TOP_M),
+        _mk("lid",           -0.02, -0.32, 0.010, LID_DIAMETER_M, LID_DIAMETER_M),
     ]
 
 
@@ -1027,6 +1114,8 @@ def main() -> None:
     p.add_argument("--dry-run", action="store_true", help="print all planned pick/place moves without moving hardware")
     p.add_argument("--yes", action="store_true", help="real robot: skip typed 'yes' confirmation")
     p.add_argument("--hover-mm", type=float, default=0.0, help="extra mm above table_z (first real test: 20)")
+    p.add_argument("--cup-standoff", type=float, default=0.06,
+                   help="horizontal pre-grasp standoff before cup [m] (default 0.06 so cup+lid overlap workspace)")
     p.add_argument("--closing-axis", default="-x", choices=tuple(CLOSING_AXES),
                    help="tool-frame axis from left finger to right finger (default -x, verified 2026-12-03 15:17)")
     p.add_argument("--ip", default="192.168.58.2", help="Fairino controller IP (default 192.168.58.2)")
@@ -1034,9 +1123,9 @@ def main() -> None:
     p.add_argument("--viewer", action="store_true", help="with --sim: show the MuJoCo viewer")
     p.add_argument("--no-gripper", action="store_true", help="skip connecting to the Halberd BLE gripper")
     p.add_argument("--gripper-name", default="MEGAGRIPPER", help="Halberd BLE name (default MEGAGRIPPER)")
-    p.add_argument("--speed", type=int, default=30, help="Fairino global speed override %% (default 30, 1..100)")
-    p.add_argument("--joint-speed", type=float, default=0.3, help="MoveJ speed [rad/s] (default 0.3)")
-    p.add_argument("--linear-speed", type=float, default=0.02, help="MoveL speed [m/s] (default 0.02)")
+    p.add_argument("--speed", type=int, default=None, help="Fairino global speed override %% (default 30 real / 80 sim)")
+    p.add_argument("--joint-speed", type=float, default=None, help="MoveJ speed [rad/s] (default 0.3 real / 1.5 sim)")
+    p.add_argument("--linear-speed", type=float, default=None, help="MoveL speed [m/s] (default 0.02 real / 0.25 sim)")
     p.add_argument("--finger-speed", type=float, default=150.0, help="finger speed [%%/s] (default 150)")
     p.add_argument("--finger-delay", type=float, default=0.01, help="BLE + servo start delay [s] (default 0.01)")
     p.add_argument("--arm-lag", type=float, default=0.085, help="arm ServoCart lag [s] (default 0.085)")
@@ -1057,8 +1146,16 @@ def main() -> None:
     if not args.camera and not args.from_json and not args.fake_detections:
         raise SystemExit("Provide --camera <spec>, --from-json <path>, or --fake-detections")
 
+    if args.speed is None:
+        args.speed = 80 if args.sim else 30
+    if args.joint_speed is None:
+        args.joint_speed = 1.5 if args.sim else 0.3
+    if args.linear_speed is None:
+        args.linear_speed = 0.25 if args.sim else 0.02
+
     cfg = ScrapeGraspConfig(
         surface_z_offset_m=args.hover_mm / 1000.0,
+        cup_approach_standoff_m=args.cup_standoff,
         closing_axis=args.closing_axis,
         joint_speed=args.joint_speed,
         linear_speed=args.linear_speed,
@@ -1075,6 +1172,12 @@ def main() -> None:
             return make_fake_detections()
         if args.camera:
             from vision.api import ObjectLocator
+            from vision.calibration import DEFAULT_CALIB
+
+            calib_path = Path(args.calib) if args.calib else Path(DEFAULT_CALIB)
+            if args.sim and not calib_path.exists():
+                print(f"  [SIM] {calib_path} not found — using built-in fake table detections instead of --camera {args.camera}.")
+                return make_fake_detections()
 
             seg_kw = {"conf": args.conf} if args.seg == "yoloe" else None
             x0, x1, y0, y1 = args.workspace
