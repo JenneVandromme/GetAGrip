@@ -203,13 +203,65 @@ def fit_board_pose(touched: dict[int, tuple[float, float]]) -> tuple[np.ndarray,
     return origin, yaw, rms
 
 
-def detect_board(bgr: np.ndarray) -> dict[int, np.ndarray]:
-    """{corner id: subpixel (u, v)} of the ChArUco interior corners found in the image."""
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
-    cc, ids, _, _ = cv2.aruco.CharucoDetector(charuco_board()).detectBoard(gray)
+def _marker_xy() -> dict[int, np.ndarray]:
+    """{marker id: 4x2 corner positions on the board [m], board frame}."""
+    b = charuco_board()
+    return {int(i): np.asarray(o, np.float64)[:, :2] for i, o in zip(b.getIds().ravel(), b.getObjPoints())}
+
+
+def complete_board(gray: np.ndarray, scale: float = 2000, margin: float = 0.03, min_contrast: float = 35) -> dict[int, np.ndarray]:
+    """All 24 interior corners of a board seen at a shallow angle, where cv2's ChArUco interpolation finds only some.
+
+    Fit a homography board -> image from the ArUco markers that ARE found (>= 3, RANSAC), warp the board to a top-down
+    view, refine every predicted corner there (cornerSubPix) and keep it only if it is a real saddle (4 quadrants:
+    two diagonal pairs of opposite polarity). Corners are mapped back to image pixels. {} if the board isn't there."""
+    mxy = _marker_xy()
+    p = cv2.aruco.DetectorParameters()
+    p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    corners, ids, _ = cv2.aruco.ArucoDetector(dictionary(), p).detectMarkers(gray)
     if ids is None:
         return {}
-    return {int(i): c for i, c in zip(ids.ravel(), cc.reshape(-1, 2).astype(np.float64))}
+    pairs = [(mxy[int(i)], c.reshape(4, 2)) for i, c in zip(ids.ravel(), corners) if int(i) in mxy]
+    if len(pairs) < 3:
+        return {}
+    H, inl = cv2.findHomography(np.concatenate([a for a, _ in pairs]), np.concatenate([b for _, b in pairs]), cv2.RANSAC, 3.0)
+    if H is None or inl.sum() < 12:  # >= 3 markers must agree
+        return {}
+    S = np.array([[scale, 0, margin * scale], [0, scale, margin * scale], [0, 0, 1.0]])  # board metres -> warp px
+    M = S @ np.linalg.inv(H)  # image px -> warp px
+    w, h = BOARD_SQUARES[0] * BOARD_SQUARE_M, BOARD_SQUARES[1] * BOARD_SQUARE_M
+    warp = cv2.warpPerspective(gray, M, (int((w + 2 * margin) * scale), int((h + 2 * margin) * scale)), flags=cv2.INTER_CUBIC)
+    obj = charuco_board().getChessboardCorners()[:, :2].astype(np.float64)
+    pred = cv2.perspectiveTransform(obj.reshape(-1, 1, 2), S).reshape(-1, 2).astype(np.float32)
+    sq = int(BOARD_SQUARE_M * scale)  # one square in warp px
+    ref = pred.copy().reshape(-1, 1, 2)
+    cv2.cornerSubPix(warp, ref, (sq // 5, sq // 5), (-1, -1), (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 40, 0.01))
+    ref, q, f, keep = ref.reshape(-1, 2), sq // 4, warp.astype(np.float32), {}
+    for i, (a, b) in enumerate(zip(pred, ref)):
+        x, y = int(round(b[0])), int(round(b[1]))
+        if np.linalg.norm(a - b) > 0.2 * sq or min(x, y) < q + 2 or x + q + 2 >= warp.shape[1] or y + q + 2 >= warp.shape[0]:
+            continue
+        tl, tr = f[y - q:y - 2, x - q:x - 2].mean(), f[y - q:y - 2, x + 2:x + q].mean()
+        bl, br = f[y + 2:y + q, x - q:x - 2].mean(), f[y + 2:y + q, x + 2:x + q].mean()
+        d = abs((tl + br) / 2 - (tr + bl) / 2)
+        if d >= min_contrast and abs(tl - br) <= 0.6 * d and abs(tr - bl) <= 0.6 * d:
+            keep[i] = b
+    if not keep:
+        return {}
+    pts = cv2.perspectiveTransform(np.array([keep[i] for i in sorted(keep)], np.float64).reshape(-1, 1, 2), np.linalg.inv(M))
+    return {i: pt for i, pt in zip(sorted(keep), pts.reshape(-1, 2))}
+
+
+def detect_board(bgr: np.ndarray) -> dict[int, np.ndarray]:
+    """{corner id: subpixel (u, v)} of the ChArUco interior corners found in the image. What cv2 finds directly is kept;
+    if corners are missing (board seen at a shallow angle) the rest comes from ``complete_board``."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    cc, ids, _, _ = cv2.aruco.CharucoDetector(charuco_board()).detectBoard(gray)
+    found = {} if ids is None else {int(i): c for i, c in zip(ids.ravel(), cc.reshape(-1, 2).astype(np.float64))}
+    if len(found) < len(charuco_board().getChessboardCorners()):
+        for i, uv in complete_board(gray).items():
+            found.setdefault(i, uv)
+    return found
 
 
 def pose_from_points(px, xyz, K) -> tuple[np.ndarray, float]:
