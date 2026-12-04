@@ -628,3 +628,67 @@ def test_flat_place_anti_fold_sweep_direction_and_diameter_height(label, extent_
     assert place.sweep_offset_m > 0.0
     # Final release pose puts the object center exactly on target_center_xy
     assert np.allclose(place.T_release[:2, 3] + place.center_offset_m * place.closing_dir, [0.05, -0.45])
+
+
+def test_left_claw_always_outside_and_right_finger_inside_with_footprint():
+    """Left claw (+x_tcp for closing_axis='-x') must stay outside footprint; right finger (-x_tcp) inside."""
+    # 1. Folded/narrowed napkin along long axis (visible half-length 76 mm vs nominal 98.5 mm)
+    c_xy = np.array([0.20, -0.45])
+    narrow_fp = np.array([
+        [0.20 - 0.076, -0.45 - 0.050],
+        [0.20 + 0.076, -0.45 - 0.050],
+        [0.20 + 0.076, -0.45 + 0.050],
+        [0.20 - 0.076, -0.45 + 0.050],
+    ])
+    T = np.eye(4)
+    T[:3, 3] = [c_xy[0], c_xy[1], -0.066]
+    nap_obj = SeenObject("paper_napkin", 0.9, T, (0.152, 0.100, 0.004), 0.0, -0.07, narrow_fp, 0.0)
+    plan_n = plan_from_seen_object(nap_obj, arm_xy=[0.50, -0.45])
+    # outward_dir is [+1, 0]; visible edge is at +0.076 -> right finger must stay strictly inside (< +0.076),
+    # left claw strictly outside (> +0.076 + 0.020)
+    r_proj = float(np.dot(plan_n.right_finger_xy - c_xy, plan_n.outward_dir))
+    l_proj = float(np.dot(plan_n.left_finger_xy - c_xy, plan_n.outward_dir))
+    assert r_proj < 0.076
+    assert l_proj > 0.076 + 0.020
+    # TCP +x points toward left_finger_xy (outside), TCP -x points toward right_finger_xy (inside)
+    assert np.allclose(plan_n.T_touch[:2, 0], plan_n.outward_dir)
+    assert np.allclose(-plan_n.T_touch[:2, 0], plan_n.closing_dir)
+
+    # 2. Extended footprint on one side -> left claw pushes out to stay at least 20 mm outside footprint
+    ang = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    wide_fp = np.column_stack([c_xy[0] + 0.115 * np.cos(ang), c_xy[1] + 0.115 * np.sin(ang)])
+    plate_obj = SeenObject("paper_plate", 0.9, T, (0.23, 0.23, 0.02), None, -0.07, wide_fp, 0.0)
+    plan_p = plan_from_seen_object(plate_obj, arm_xy=[0.0, -0.45])
+    l_proj_p = float(np.dot(plan_p.left_finger_xy - c_xy, plan_p.outward_dir))
+    r_proj_p = float(np.dot(plan_p.right_finger_xy - c_xy, plan_p.outward_dir))
+    assert l_proj_p >= 0.115 + 0.019
+    assert r_proj_p < 0.115
+    assert np.allclose(plan_p.T_touch[:2, 0], plan_p.outward_dir)
+
+
+def test_scrape_preload_keeps_touch_exact_and_disables_under_hover():
+    from tasks.finger_compensation import FingerCompensation
+
+    cfg_live = ScrapeGraspConfig()
+    plan_live = plan_scrape_grasp("onderleggertje", [0.20, -0.45], table_z=-0.072, arm_xy=[0.0, -0.45], cfg=cfg_live)
+    assert np.isclose(plan_live.T_touch[2, 3], -0.072)
+    assert np.isclose(plan_live.comp.z_preload_m, cfg_live.scrape_preload_m)
+    # Ramps from 0 at T_touch to full -scrape_preload_m once closure is past 25 %
+    assert np.allclose(plan_live.comp.pose_at(0.0)[:3, 3], plan_live.T_touch[:3, 3])
+    unloaded = FingerCompensation(
+        plan_live.T_touch,
+        start=cfg_live.finger_start_pct,
+        end=cfg_live.finger_end_pct,
+        speed=cfg_live.finger_speed,
+        fixed="right",
+        finger=cfg_live.finger,
+        closing_axis=plan_live.comp.closing_axis,
+    )
+    assert np.isclose(
+        unloaded.pose_at(plan_live.comp.duration)[2, 3] - plan_live.comp.pose_at(plan_live.comp.duration)[2, 3],
+        cfg_live.scrape_preload_m,
+    )
+
+    cfg_hover = ScrapeGraspConfig(surface_z_offset_m=0.020)
+    plan_hover = plan_scrape_grasp("onderleggertje", [0.20, -0.45], table_z=-0.072, arm_xy=[0.0, -0.45], cfg=cfg_hover)
+    assert plan_hover.comp.z_preload_m == 0.0

@@ -111,6 +111,7 @@ class FingerCompensation:
     finger: ParallelogramFinger = field(default_factory=ParallelogramFinger)
     closing_axis: tuple[float, float, float] = (0.0, 1.0, 0.0)  # TCP frame, left finger -> right finger
     approach_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)  # TCP frame, flange -> fingertips
+    z_preload_m: float = 0.0  # optional downward scrape preload [m] along +approach_axis (ramped in over first 25% close)
 
     def __post_init__(self) -> None:
         self.T_start = np.asarray(self.T_start, float)
@@ -145,7 +146,15 @@ class FingerCompensation:
 
     def offset_at(self, t) -> np.ndarray:
         """TCP translation from T_start (base frame, m) that cancels the fixed tip's motion; shape (..., 3)."""
-        return self._p0 - self._fixed_tip(self.pct_at(t))
+        pct = self.pct_at(t)
+        off = self._p0 - self._fixed_tip(pct)
+        if self.z_preload_m:
+            # Gradually seat the scraping claw downward over the first 25% of finger travel so T_start stays exact at t=0.
+            span = abs(self.end - self.start)
+            u = np.clip(np.abs(pct - self.start) / span, 0.0, 1.0) if span > 1e-9 else np.ones_like(pct, dtype=float)
+            ramp = np.minimum(1.0, u / 0.25)
+            off = off + np.multiply.outer(self.z_preload_m * ramp, self._down_dir)
+        return off
 
     def pose_at(self, t: float) -> np.ndarray:
         T = self.T_start.copy()

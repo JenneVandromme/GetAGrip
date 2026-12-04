@@ -272,7 +272,7 @@ def detect_and_save_initial_poses(
         if label in saved:
             continue
         x, y, _ = obj.position
-        saved[label] = ObjectPose(x=float(x), y=float(y), yaw=obj.yaw)
+        saved[label] = ObjectPose(x=float(x), y=float(y), yaw=obj.yaw, footprint=getattr(obj, "footprint", None))
         yaw_str = "round" if obj.yaw is None else f"yaw={np.degrees(obj.yaw):.1f} deg"
         print(f"  - {label:15s}: ({x:+.3f}, {y:+.3f}) m  [{yaw_str}]  (conf {obj.confidence:.2f})")
 
@@ -401,7 +401,8 @@ def make_park_fn(
 
 
 def refresh_pose(rescan_fn: Callable[[], list] | None, park_fn: Callable[[], None] | None,
-                 label: str, last_pose: ObjectPose) -> ObjectPose:
+                 label: str, last_pose: ObjectPose,
+                 other_poses: dict[str, ObjectPose] | None = None) -> ObjectPose:
     """Look again right before moving ``label``: park, rescan, take the detection of ``label`` closest to its last pose."""
     if rescan_fn is None:
         return last_pose
@@ -417,8 +418,18 @@ def refresh_pose(rescan_fn: Callable[[], list] | None, park_fn: Callable[[], Non
         print(f"  [Vision] '{label}' not seen in the fresh scan; using last known pose ({last_pose.x:+.3f}, {last_pose.y:+.3f})")
         return last_pose
     o = min(cands, key=lambda o: float(np.hypot(*(np.asarray(o.position[:2]) - last_pose.xy))))
-    new = ObjectPose(float(o.position[0]), float(o.position[1]), o.yaw)
-    d_mm = float(np.hypot(*(new.xy - last_pose.xy))) * 1000.0
+    oxy = np.asarray(o.position[:2], dtype=float)
+    d_m = float(np.linalg.norm(oxy - last_pose.xy))
+    if d_m > 0.12 and other_poses:
+        near_other = any(
+            k != label and float(np.linalg.norm(oxy - p.xy)) < 0.06
+            for k, p in other_poses.items()
+        )
+        if near_other:
+            print(f"  [Vision] '{label}' candidate ({oxy[0]:+.3f}, {oxy[1]:+.3f}) belongs to another tracked object; keeping ({last_pose.x:+.3f}, {last_pose.y:+.3f})")
+            return last_pose
+    new = ObjectPose(float(o.position[0]), float(o.position[1]), o.yaw, footprint=getattr(o, "footprint", None))
+    d_mm = d_m * 1000.0
     print(f"  [Vision] fresh scan: {label} at ({new.x:+.3f}, {new.y:+.3f}) m ({d_mm:.0f} mm from last known)")
     return new
 
@@ -458,7 +469,9 @@ def set_the_table(
 
             while True:
                 try:
-                    from_pose = current_poses[label] = refresh_pose(rescan_fn, park_fn, label, current_poses[label])
+                    from_pose = current_poses[label] = refresh_pose(
+                        rescan_fn, park_fn, label, current_poses[label], other_poses=current_poses,
+                    )
                     to_pose = targets[label]
                     ond_at_target = (
                         "onderleggertje" in current_poses
@@ -468,6 +481,8 @@ def set_the_table(
 
                     print(f"\n-> Placing {label} at ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m"
                           + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
+                    verified_ok = True
+                    verified_obs: ObjectPose | None = None
                     for attempt in range(2):
                         try:
                             mv_kw: dict[str, Any] = {
@@ -487,14 +502,20 @@ def set_the_table(
                             break
                         if not moved or dry_run or verify_rescan_fn is None:
                             break
-                        ok, obs = _verify_object_moved(verify_rescan_fn, label, from_pose, to_pose)
-                        if ok:
+                        if park_fn is not None:
+                            park_fn()
+                        verified_ok, verified_obs = _verify_object_moved(verify_rescan_fn, label, from_pose, to_pose)
+                        if verified_ok:
                             break
                         if attempt == 0:
-                            print(f"  [Verify] '{label}' still near start ({obs.x:+.3f}, {obs.y:+.3f}) — retrying grasp once!")
-                            from_pose = obs or from_pose
+                            obs_str = f"({verified_obs.x:+.3f}, {verified_obs.y:+.3f})" if verified_obs else "start"
+                            print(f"  [Verify] '{label}' still near start {obs_str} — retrying grasp once!")
+                            from_pose = verified_obs or from_pose
                     if moved:
-                        current_poses[label] = to_pose
+                        if verified_ok:
+                            current_poses[label] = to_pose
+                        else:
+                            current_poses[label] = verified_obs or from_pose
                     break
                 except MotionInterrupted:
                     if not _retry_after_stop(pause_monitor, label):
@@ -573,6 +594,7 @@ def handle_interactive_taps(
     verify_grab_fn: Callable[[], list] | None = None,
     pause_monitor: OpenPalmPauseMonitor | None = None,
     rescan_fn: Callable[[], list] | None = None,
+    park_fn: Callable[[], None] | None = None,
 ) -> None:
     """Wait for hand gestures: point selects the closest object, point again = destination, thumbs up = move it
     (open palm stops the arm). Thumbs up without a selection ends (-> cleanup). With ``rescan_fn``: every OPEN PALM
@@ -589,16 +611,19 @@ def handle_interactive_taps(
 
         gestures.on_wake = wake_and_rescan
     try:
+        loop_rescan = None if (rescan_fn is not None and prev_wake is not None) else rescan_fn
         _interactive_loop(robot, gripper, current_poses, table_z, gestures, footprints=footprints,
                           max_pick_dist_m=max_pick_dist_m, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-                          scene_tracker=scene_tracker, verify_grab_fn=verify_grab_fn, pause_monitor=pause_monitor)
+                          scene_tracker=scene_tracker, verify_grab_fn=verify_grab_fn, pause_monitor=pause_monitor,
+                          rescan_fn=loop_rescan, park_fn=park_fn)
     finally:
         if rescan_fn is not None and prev_wake is not None:
             gestures.on_wake = prev_wake
 
 
 def _interactive_loop(robot, gripper, current_poses, table_z, gestures, *, footprints, max_pick_dist_m, cfg,
-                      close_fn, dry_run, scene_tracker, verify_grab_fn, pause_monitor) -> None:
+                      close_fn, dry_run, scene_tracker, verify_grab_fn, pause_monitor,
+                      rescan_fn=None, park_fn=None) -> None:
     while True:
         event = gestures.wait_for_gesture()
         if event.kind == "thumbs_up":
@@ -612,7 +637,9 @@ def _interactive_loop(robot, gripper, current_poses, table_z, gestures, *, footp
             if label is None:
                 print(f"\n  [Gesture] No object within {max_pick_dist_m:.2f} m of ({event.xy[0]:+.3f}, {event.xy[1]:+.3f}) — try again.")
                 continue
-            from_pose = current_poses[label]
+            from_pose = current_poses[label] = refresh_pose(
+                rescan_fn, park_fn, label, current_poses[label], other_poses=current_poses,
+            )
             print(f"\n  [Gesture] {event.kind.upper()} at ({event.xy[0]:+.3f}, {event.xy[1]:+.3f}) -> selected '{label}'"
                   " (arm waits: POINT where it should go, then THUMBS UP)")
             # 2nd point = destination, THUMBS UP confirms (THUMBS DOWN / OPEN PALM / timeout = cancel)
@@ -707,7 +734,9 @@ def clean_the_table(
             if label not in start_poses or label not in current_poses:
                 continue
 
-            from_pose = current_poses[label] = refresh_pose(rescan_fn, park_fn, label, current_poses[label])
+            from_pose = current_poses[label] = refresh_pose(
+                rescan_fn, park_fn, label, current_poses[label], other_poses=current_poses,
+            )
             to_pose = start_poses[label]
             pick_stack_z = PLATE_ON_ONDERLEGGER_Z_M if (label == "paper_plate" and _is_plate_on_onderlegger(current_poses)) else 0.0
 
@@ -853,7 +882,7 @@ class TableDemoPipeline:
                 self.robot, self.gripper, self.current_poses, self.table_z, self.gestures,
                 footprints=footprints, cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
                 scene_tracker=tracker, verify_grab_fn=verify_grab_fn, pause_monitor=self.pause_monitor,
-                rescan_fn=None if self.dry_run else self.get_objects_fn,
+                rescan_fn=None if self.dry_run else self.get_objects_fn, park_fn=park_fn,
             )
 
             self._transition("cleanup")
@@ -954,7 +983,7 @@ def watch_and_move_objects(
             if warn_key in warned_unreachable:
                 continue
 
-            from_pose = ObjectPose(x=ox, y=oy, yaw=obj.yaw)
+            from_pose = ObjectPose(x=ox, y=oy, yaw=obj.yaw, footprint=getattr(obj, "footprint", None))
             ond = detected.get("onderleggertje")
             ond_at_from = ond is not None and float(np.hypot(ond.position[0] - ox, ond.position[1] - oy)) <= 0.04
             ond_at_tgt = ond is not None and float(np.hypot(ond.position[0] - tgt.x, ond.position[1] - tgt.y)) <= 0.04
@@ -1108,8 +1137,8 @@ def main() -> None:
     p.add_argument("--joint-speed", type=float, default=None, help="MoveJ speed [rad/s] (default 0.3 real / 1.5 sim)")
     p.add_argument("--linear-speed", type=float, default=None, help="MoveL speed [m/s] (default 0.02 real / 0.25 sim)")
     p.add_argument("--finger-speed", type=float, default=150.0, help="finger speed [%%/s] (default 150)")
-    p.add_argument("--finger-delay", type=float, default=0.01, help="BLE + servo start delay [s] (default 0.01)")
-    p.add_argument("--arm-lag", type=float, default=0.085, help="arm ServoCart lag [s] (default 0.085)")
+    p.add_argument("--finger-delay", type=float, default=0.068, help="BLE + servo start delay [s] (default 0.068)")
+    p.add_argument("--arm-lag", type=float, default=0.116, help="arm ServoCart lag [s] (default 0.116)")
     p.add_argument("--period", type=float, default=0.008, help="ServoCart period [s] (default 0.008)")
     p.add_argument("--gesture-camera", default=None,
                    help="camera spec for live hand gestures + pointing (e.g. 'zed', 'zed:wolf.local', '0'); default: terminal input")

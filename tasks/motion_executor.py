@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 import numpy as np
@@ -101,6 +101,7 @@ class ObjectPose:
     x: float
     y: float
     yaw: float | None = None  # radians; None for round objects
+    footprint: np.ndarray | None = field(default=None, compare=False, repr=False)
 
     @property
     def xy(self) -> np.ndarray:
@@ -327,11 +328,13 @@ def _resolve_reachable_grasp_plan(
         candidates = [plan_cup_grasp(c_xy, table_z, approach_dir=d, cfg=cfg) for d in ranked_dirs]
     else:
         c_xy = from_pose.xy
+        fp = from_pose.footprint
         if obs:
             ranked_out = rank_scrape_outward_dirs(canon, c_xy, from_pose.yaw, arm_xy, obs, cfg)
             candidates = [
                 plan_object_grasp(
-                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m,
+                    cfg=cfg, outward_dir=u, footprint=fp,
                 )
                 for u in ranked_out
             ]
@@ -344,7 +347,8 @@ def _resolve_reachable_grasp_plan(
                     long_dir = -long_dir
             candidates = [
                 plan_object_grasp(
-                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m,
+                    cfg=cfg, outward_dir=u, footprint=fp,
                 )
                 for u in (long_dir, -long_dir)
             ]
@@ -359,7 +363,8 @@ def _resolve_reachable_grasp_plan(
             ]
             candidates = [
                 plan_object_grasp(
-                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m,
+                    cfg=cfg, outward_dir=u, footprint=fp,
                 )
                 for u in out_dirs
             ]
@@ -369,7 +374,8 @@ def _resolve_reachable_grasp_plan(
             ) + [c_xy + np.array([dx, dy]) for dx, dy in ((0.0, 0.3), (0.0, -0.3), (0.3, 0.0), (-0.3, 0.0))]
             candidates = [
                 plan_object_grasp(
-                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=axy, stack_z_m=stack_z_m, cfg=cfg
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=axy, stack_z_m=stack_z_m,
+                    cfg=cfg, footprint=fp,
                 )
                 for axy in alt_arms
             ]
@@ -384,7 +390,10 @@ def _resolve_reachable_grasp_plan(
 
     if not candidates:
         candidates = [
-            plan_object_grasp(canon, from_pose.xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg)
+            plan_object_grasp(
+                canon, from_pose.xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m,
+                cfg=cfg, footprint=from_pose.footprint,
+            )
         ]
 
     if not _supports_reachability(robot):
@@ -670,10 +679,12 @@ def verify_object_picked(
         if height_above_surface - expected_rest_h > still_z_tol_m:
             return True, None
 
+        fp_obs = getattr(best, "footprint", None)
         obs_pose = ObjectPose(
             x=float(pos[0]),
             y=float(pos[1]),
             yaw=best.yaw if best.yaw is not None else from_pose.yaw,
+            footprint=fp_obs if fp_obs is not None else from_pose.footprint,
         )
         if confirmed and float(np.linalg.norm(obs_pose.xy - confirmed[-1].xy)) > steady_xy_tol_m:
             # Object is moving between scans -> not stationary on table -> assume picked / moved.
@@ -684,7 +695,12 @@ def verify_object_picked(
             time.sleep(scan_interval_s)
 
     avg_xy = np.mean([p.xy for p in confirmed], axis=0)
-    final_obs = ObjectPose(x=float(avg_xy[0]), y=float(avg_xy[1]), yaw=confirmed[-1].yaw)
+    final_obs = ObjectPose(
+        x=float(avg_xy[0]),
+        y=float(avg_xy[1]),
+        yaw=confirmed[-1].yaw,
+        footprint=confirmed[-1].footprint,
+    )
     return False, final_obs
 
 

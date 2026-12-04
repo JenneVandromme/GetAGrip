@@ -514,6 +514,10 @@ def test_refresh_pose_uses_fresh_scan_closest_detection():
     assert parked == [1] and np.allclose(new.xy, [0.01, -0.59])
     # not seen -> keep the last known pose
     assert refresh_pose(lambda: [], None, "coffee_cup", last) is last
+    # sibling object >12 cm away that belongs to another tracked object -> keep last known pose
+    others = {"coffee_cup": last, "other_cup": ObjectPose(0.40, -0.10)}
+    far_only = lambda: [mk("coffee_cup", 0.40, -0.10)]
+    assert refresh_pose(far_only, None, "coffee_cup", last, other_poses=others) is last
 
 
 def test_interactive_wake_rescans_before_point():
@@ -554,3 +558,34 @@ def test_interactive_wake_rescans_before_point():
     assert calls[0] == "listen" and ("selected", "coffee_cup") in calls
     assert np.allclose(poses["coffee_cup"].xy, [0.30, -0.30])
     assert g.on_wake is G.on_wake  # hook restored afterwards
+
+
+def test_set_the_table_verify_parks_and_keeps_observed_pose_on_missed_pick(monkeypatch):
+    import tasks.table_demo as demo_mod
+    from tasks.table_demo import set_the_table
+    from vision.api import SeenObject
+
+    events = []
+    monkeypatch.setattr(demo_mod, "move_object", lambda *a, **kw: events.append("move") or True)
+
+    start_xy = (0.25, -0.60)
+    poses = {"paper_plate": ObjectPose(*start_xy)}
+
+    def verify_scan():
+        events.append("verify")
+        T = np.eye(4)
+        T[:3, 3] = [start_xy[0], start_xy[1], -0.05]
+        return [SeenObject("paper_plate", 0.9, T, (0.18, 0.18, 0.02), None, -0.07, np.zeros((4, 2)), 0.0)]
+
+    set_the_table(
+        _FakeRobot(),
+        _FakeGripper(),
+        poses,
+        -0.07,
+        targets={"paper_plate": ObjectPose(0.20, -0.45)},
+        verify_rescan_fn=verify_scan,
+        park_fn=lambda: events.append("park"),
+    )
+    # Two attempts, parking before each verification scan, and pose stays at observed start_xy (not to_pose!)
+    assert events == ["move", "park", "verify", "move", "park", "verify"]
+    assert np.allclose(poses["paper_plate"].xy, start_xy)

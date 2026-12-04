@@ -252,3 +252,49 @@ def test_tracker_uses_median_b_star_inside_lace_band():
         d.closing_yaw, d.length, d.width, d.area_m2 = 0.0, 0.18, 0.18, 0.0257
         out = tr.update([d])
     assert out[0].label == "paper_plate"
+
+
+def test_measure_corrects_oblique_cup_self_occlusion_and_keeps_flat_sheets_on_plane():
+    from vision.calibration import TableCalibration
+    from vision.locate import Locator
+
+    T_cam = look_at((-0.65, -0.35, 0.48), (0.15, -0.45, -0.07))
+    cal = TableCalibration(H=np.eye(3).tolist(), image_size=(W, H), rms_error_mm=0.0, n_points=4,
+                           table_z=-0.07, T_base_cam=T_cam.tolist())
+    loc = Locator(cal)
+
+    u, v = np.meshgrid(np.arange(W), np.arange(H))
+    rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)], -1) @ T_cam[:3, :3].T
+    depth = (-0.07 - T_cam[2, 3]) / rays[..., 2]
+    P_tbl = rays * depth[..., None] + T_cam[:3, 3]
+    bgr = np.full((H, W, 3), 220, np.uint8)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    # 1. Self-occluded coffee_cup at (0.05, -0.50): only front 46 mm of the 70 mm cylinder visible along camera ray
+    cup_true = np.array([0.05, -0.50])
+    ray = (cup_true - T_cam[:2, 3])
+    ray /= np.linalg.norm(ray)
+    perp = np.array([-ray[1], ray[0]])
+    s_cup = (-0.07 + 0.094 - T_cam[2, 3]) / rays[..., 2]
+    xy_cup = (rays * s_cup[..., None] + T_cam[:3, 3])[..., :2]
+    rel = xy_cup - cup_true
+    cup_front = (np.abs(rel @ perp) <= 0.035) & ((rel @ ray) >= -0.035) & ((rel @ ray) <= 0.011) & (
+        np.linalg.norm(rel, axis=-1) <= 0.035
+    )
+    d_cup = depth.copy()
+    d_cup[cup_front] = s_cup[cup_front]
+    P_c, pl_c = loc.geometry(d_cup, K)
+    det_cup = loc.measure(cup_front, "coffee_cup", 0.9, lab, P_c, pl_c, P_c[..., 2] - (-0.07))
+    assert det_cup is not None
+    # Corrected center should be within 3 mm of true cup axis (uncorrected was ~12 mm toward camera)
+    assert np.hypot(det_cup.xy[0] - cup_true[0], det_cup.xy[1] - cup_true[1]) < 0.004
+
+    # 2. Thin flat napkin (4 mm) with 8 mm stereo depth noise should stay on plane_xy (no radial stretch)
+    nap_mask = (np.abs(P_tbl[..., 0] - 0.25) <= 0.10) & (np.abs(P_tbl[..., 1] + 0.50) <= 0.0515)
+    rng = np.random.default_rng(1)
+    d_nap = depth + rng.normal(0.0, 0.004, depth.shape)
+    P_n, pl_n = loc.geometry(d_nap, K)
+    det_nap = loc.measure(nap_mask, "paper_napkin", 0.85, lab, P_n, pl_n, P_n[..., 2] - (-0.07))
+    assert det_nap is not None
+    assert abs(det_nap.width - 0.103) < 0.006
+    assert np.hypot(det_nap.xy[0] - 0.25, det_nap.xy[1] + 0.50) < 0.004

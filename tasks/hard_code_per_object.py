@@ -248,6 +248,7 @@ class ScrapeGraspConfig:
     place_sweep_ratio: float = 0.5          # flat place: T_above shifted ratio * extent toward right finger (+closing_dir)
     release_clearance_m: float = 0.5 * CM   # 5 mm above table on release (clears 2.7 mm mid-open finger dip)
     surface_z_offset_m: float = 0.0         # extra z offset above table_z (e.g. 0.020 for 20 mm hover test)
+    scrape_preload_m: float = 0.0025        # downward scrape preload [m] during close when surface_z_offset_m <= 0 (cancels 158.8° over-lift & table tilt)
     tcp_to_fingertip_z_m: float = 0.0       # vertical distance from TCP to fingertips (0 if TCP is at tips)
 
     # Horizontal side grasp (coffee_cup)
@@ -270,8 +271,8 @@ class ScrapeGraspConfig:
     finger_start_pct: float = 0.0           # 0 % = fully open
     finger_end_pct: float = 100.0           # 100 % = fully closed
     finger_speed: float = 150.0             # %/s (0.67 s full close)
-    finger_delay: float = 0.01              # s between BLE command and finger motion
-    arm_lag: float = 0.085                  # s arm lags behind ServoCart stream (measured 84-88 ms)
+    finger_delay: float = 0.068             # s between BLE command and finger motion (measured 68 ms at robot 2026-12-04)
+    arm_lag: float = 0.116                  # s arm lags behind ServoCart stream (measured 116 ms at robot 2026-12-04)
     period: float = 0.008                   # s ServoCart streaming period (0.001..0.016)
     finger: ParallelogramFinger = field(default_factory=ParallelogramFinger)
     joint_speed: float = 0.3                # rad/s for move_to_joint_configuration (MoveJ)
@@ -733,6 +734,44 @@ def plan_place_cup(
     )
 
 
+def _footprint_edge_extent_m(center_xy: np.ndarray, outward_dir: np.ndarray, footprint) -> float | None:
+    """Distance [m] from ``center_xy`` along ``outward_dir`` to the outer edge of ``footprint`` (or None)."""
+    if footprint is None:
+        return None
+    fp = np.asarray(footprint, dtype=float).reshape(-1, 2)
+    if len(fp) < 3 or not np.all(np.isfinite(fp)) or float(np.ptp(fp, axis=0).max()) < 1e-3:
+        return None
+    c = np.asarray(center_xy, dtype=float).reshape(2)
+    u = np.asarray(outward_dir, dtype=float).reshape(2)
+    u_norm = float(np.linalg.norm(u))
+    if u_norm < 1e-9:
+        return None
+    u = u / u_norm
+
+    hits: list[float] = []
+    n = len(fp)
+    for i in range(n):
+        a = fp[i] - c
+        b = fp[(i + 1) % n] - c
+        d = b - a
+        denom = float(u[0] * d[1] - u[1] * d[0])
+        if abs(denom) < 1e-9:
+            continue
+        t = float(a[0] * d[1] - a[1] * d[0]) / denom
+        s = float(a[0] * u[1] - a[1] * u[0]) / denom
+        if t > 0.0 and -1e-6 <= s <= 1.0 + 1e-6:
+            hits.append(t)
+    if hits:
+        return max(hits)
+    # If center lies slightly outside a noisy polygon, fall back to max forward projection near the ray
+    perp = np.array([-u[1], u[0]], dtype=float)
+    rel = fp - c
+    fwd = rel @ u
+    lat = np.abs(rel @ perp)
+    near = (fwd > 0.0) & (lat <= 0.04)
+    return float(fwd[near].max()) if np.any(near) else None
+
+
 def plan_scrape_grasp(
     label: str,
     center_xy,
@@ -742,8 +781,15 @@ def plan_scrape_grasp(
     stack_z_m: float = 0.0,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     outward_dir=None,
+    footprint=None,
 ) -> ScrapeGraspPlan:
-    """Plan hover, touch, compensated-close, and lift poses for a flat object in robot base frame."""
+    """Plan hover, touch, compensated-close, and lift poses for a flat object in robot base frame.
+
+    Always places the left (scraping) claw OUTSIDE the object border along ``outward_dir`` and the
+    right (fixed) finger INSIDE the object border, adapting to ``footprint`` when provided so the
+    left claw never descends on top of an extended fold and the right finger never lands beside a
+    narrowed/occluded edge.
+    """
     canon = canonical_label(label)
     if canon == "coffee_cup":
         raise ValueError("coffee_cup uses horizontal side grasp: call plan_cup_grasp() or plan_object_grasp()")
@@ -766,7 +812,20 @@ def plan_scrape_grasp(
     else:
         raise ValueError(f"Unsupported object label: {canon!r}")
 
-    center_offset_m = half_extent - cfg.right_finger_inset_m
+    effective_extent = half_extent
+    edge_r = _footprint_edge_extent_m(c_xy, outward_dir, footprint)
+    if edge_r is not None:
+        # 1. If the visible/folded edge is closer than nominal, pull inward so the right finger stays inside.
+        if edge_r < half_extent - 0.005:
+            effective_extent = max(edge_r, 0.50 * half_extent)
+        # 2. Ensure the left scraping claw stays at least 20 mm outside the observed footprint edge.
+        min_left_outside_m = 0.020
+        left_dist = (effective_extent - cfg.right_finger_inset_m) + cfg.open_finger_span_m
+        if left_dist < edge_r + min_left_outside_m:
+            needed = edge_r + min_left_outside_m + cfg.right_finger_inset_m - cfg.open_finger_span_m
+            effective_extent = min(edge_r + 0.005, max(effective_extent, needed))
+
+    center_offset_m = effective_extent - cfg.right_finger_inset_m
     closing_dir = -outward_dir  # left -> right finger (direction the object sticks out from closed pinch)
     right_finger_xy = c_xy + center_offset_m * outward_dir
     left_finger_xy = right_finger_xy + cfg.open_finger_span_m * outward_dir
@@ -775,6 +834,7 @@ def plan_scrape_grasp(
     T_hover = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z + cfg.hover_height_m, cfg)
     T_touch = tcp_pose_from_fingers(right_finger_xy, left_finger_xy, touch_z, cfg)
 
+    preload_m = cfg.scrape_preload_m if cfg.surface_z_offset_m <= 0.0 else 0.0
     comp = FingerCompensation(
         T_touch,
         start=cfg.finger_start_pct,
@@ -783,6 +843,7 @@ def plan_scrape_grasp(
         fixed="right",
         finger=cfg.finger,
         closing_axis=CLOSING_AXES[cfg.closing_axis],
+        z_preload_m=preload_m,
     )
     T_lift = comp.pose_at(comp.duration).copy()
     T_lift[2, 3] += cfg.lift_height_m
@@ -813,13 +874,22 @@ def plan_object_grasp(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     approach_dir=None,
     outward_dir=None,
+    footprint=None,
 ) -> ScrapeGraspPlan | CupGraspPlan:
     """Dispatch to ``plan_cup_grasp`` for ``coffee_cup`` or ``plan_scrape_grasp`` for flat objects."""
     canon = canonical_label(label)
     if canon == "coffee_cup":
         return plan_cup_grasp(center_xy, table_z, approach_dir=approach_dir, cfg=cfg)
     return plan_scrape_grasp(
-        canon, center_xy, table_z, yaw=yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=outward_dir
+        canon,
+        center_xy,
+        table_z,
+        yaw=yaw,
+        arm_xy=arm_xy,
+        stack_z_m=stack_z_m,
+        cfg=cfg,
+        outward_dir=outward_dir,
+        footprint=footprint,
     )
 
 
@@ -956,6 +1026,7 @@ def plan_from_seen_object(
         arm_xy=arm_xy,
         stack_z_m=stack_z_m,
         cfg=cfg,
+        footprint=getattr(obj, "footprint", None),
     )
 
 
@@ -1875,8 +1946,8 @@ def main() -> None:
     p.add_argument("--joint-speed", type=float, default=0.3, help="MoveJ speed [rad/s] (default 0.3)")
     p.add_argument("--linear-speed", type=float, default=0.02, help="MoveL speed [m/s] (default 0.02)")
     p.add_argument("--finger-speed", type=float, default=150.0, help="finger speed [%%/s] (default 150)")
-    p.add_argument("--finger-delay", type=float, default=0.01, help="BLE + servo start delay [s] (default 0.01)")
-    p.add_argument("--arm-lag", type=float, default=0.085, help="arm ServoCart lag [s] (default 0.085)")
+    p.add_argument("--finger-delay", type=float, default=0.068, help="BLE + servo start delay [s] (default 0.068)")
+    p.add_argument("--arm-lag", type=float, default=0.116, help="arm ServoCart lag [s] (default 0.116)")
     p.add_argument("--period", type=float, default=0.008, help="ServoCart period [s] (default 0.008)")
     args = p.parse_args()
 

@@ -27,6 +27,9 @@ from tasks.hard_code_per_object import (
     SERVIETTE_LENGTH_M,
     _choose_long_axis_outward_dir,
     _choose_round_outward_dir,
+    default_camera_xy,
+    default_open_span_m,
+    object_half_extent_m,
 )
 from vision.api import SeenObject
 
@@ -71,12 +74,12 @@ class MoveParams:
     closing_axis: str = "-x"  # TCP axis from left finger -> right finger
     fixed_finger: str = "right"
     right_inset_m: float = 0.04  # right finger placed this far inside object border
-    open_span_m: float = 0.07  # distance between open fingertips
+    open_span_m: float = field(default_factory=default_open_span_m)  # distance between open fingertips (~8.09 cm)
     start_pct: float = 0.0
     end_pct: float = 100.0
     finger_speed: float = 150.0  # %/s
-    arm_lag: float = 0.085  # s
-    finger_delay: float = 0.01  # s
+    arm_lag: float = 0.116  # s
+    finger_delay: float = 0.068  # s
     servo_period: float = 0.008  # s
 
 
@@ -183,6 +186,10 @@ def choose_strategy(obj: SeenObject, params: MoveParams) -> str:
 def _object_scrape_extent(obj: SeenObject) -> float:
     if obj.label == "paper_napkin":
         return float(obj.length) if obj.length > 0.04 else float(SERVIETTE_LENGTH_M)
+    try:
+        return 2.0 * object_half_extent_m(obj.label)
+    except (ValueError, NotImplementedError):
+        pass
     if obj.width > 0.04:
         return float(obj.width)
     if obj.label in ROUND_SCRAPE_DIAMETERS_M:
@@ -198,7 +205,7 @@ def _plan_scrape_for_arm(arm: FairinoArm, obj: SeenObject, p: MoveParams) -> tup
         yaw = 0.0 if obj.yaw is None else float(obj.yaw)
         primary_dir = _choose_long_axis_outward_dir(c_xy, yaw, arm_xy)
     else:
-        primary_dir = _choose_round_outward_dir(c_xy, arm_xy)
+        primary_dir = _choose_round_outward_dir(c_xy, arm_xy, camera_xy=default_camera_xy())
 
     extent = _object_scrape_extent(obj)
     inset = min(p.right_inset_m, 0.4 * extent)

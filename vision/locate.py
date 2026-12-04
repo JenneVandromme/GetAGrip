@@ -343,12 +343,13 @@ class Locator:
             top = xy
         else:
             # Flat object (plate, doily, napkin, lid): drop tall foreground occluder pixels (e.g. a cup rim >= 30 mm
-            # overlapping a napkin mask, which otherwise pulls the hull 15 cm toward the cup) and use P[..., :2]
-            # smoothly for all 0 < h < 30 mm (no discontinuous 8 mm step that squashed plates, while still correcting
-            # parallax on raised/tilted plate rims).
+            # overlapping a napkin mask, which otherwise pulls the hull 15 cm toward the cup). Only substitute P[..., :2]
+            # on genuinely raised objects (h_top >= 12 mm, e.g. plate rims) so stereo depth noise doesn't stretch thin
+            # sheets (napkin 4 mm, doily 2 mm) or jitter their yaw.
             xy = plane_xy[blob].copy()
-            pos = valid & (h > 0.0) & (h < 0.03)
-            xy[pos] = P[blob][pos, :2]
+            if h_top >= 0.012:
+                pos = valid & (h > 0.006) & (h < 0.03)
+                xy[pos] = P[blob][pos, :2]
             not_occl = ~(valid & (h >= 0.03))
             if not_occl.sum() > 20:
                 xy = xy[not_occl]
@@ -359,6 +360,24 @@ class Locator:
             return None
         per = cv2.arcLength(hull, True)
         (cx, cy), _, _ = cv2.minAreaRect((top if len(top) > 20 else xy).astype(np.float32))
+        if h_top >= 0.045 and len(top) > 20:
+            # Oblique camera only sees the camera-facing front wall/rim of a tall cup (back half is self-occluded),
+            # biasing minAreaRect toward the camera by ~10-12 mm; compensate along +ray when extent along ray < 62 mm.
+            cam_xy = np.asarray(self.T[:2, 3], dtype=float)
+            ray = np.array([cx, cy], dtype=float) - cam_xy
+            ray_norm = float(np.linalg.norm(ray))
+            if ray_norm > 0.05:
+                ray /= ray_norm
+                perp = np.array([-ray[1], ray[0]], dtype=float)
+                rel = top - cam_xy
+                u_r = rel @ ray
+                u_p = rel @ perp
+                extent_r = float(u_r.max() - u_r.min())
+                extent_p = float(u_p.max() - u_p.min())
+                if 0.025 <= extent_r < 0.062 and extent_p >= 0.045:
+                    shift_r = 0.5 * min(0.070 - extent_r, 0.024)
+                    cx += float(shift_r * ray[0])
+                    cy += float(shift_r * ray[1])
         (x0, x1), (y0, y1) = self.workspace
         if not (x0 < cx < x1 and y0 < cy < y1):
             return None

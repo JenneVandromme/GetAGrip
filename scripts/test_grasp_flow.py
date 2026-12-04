@@ -131,7 +131,7 @@ def run_cup(robot, plan, gripper, cfg, args, q_hover, q_path=None) -> list[tuple
     print("  -> open fingers");          open_fingers(gripper)
     print("  -> move towards cup");      approach_cup(robot, plan, cfg)
     wait_for_y("GRAB the cup")
-    grab_cup(gripper)
+    grab_cup(gripper, plan.squeeze_pct, speed=cfg.finger_speed)
     if not args.no_lift:
         print("  -> lift");              lift(robot, cfg, rotation=plan.T_grasp[:3, :3], speed=cfg.cup_linear_speed)
     wait_for_y("RELEASE (open fingers)")
