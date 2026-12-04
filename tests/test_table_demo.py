@@ -94,6 +94,9 @@ class _ScriptedGestures:
     def wait_for_triple_tap(self):
         return self._drop_taps.pop(0)
 
+    def wait_for_drop_xy(self, label=None):
+        return self._drop_taps.pop(0)
+
 
 def _seen(label: str, xy, table_z: float = -0.07, yaw: float | None = None, conf: float = 0.9) -> SeenObject:
     T = np.eye(4)
@@ -435,19 +438,20 @@ def test_interactive_survives_unreachable_drop_and_grab(monkeypatch):
         def __init__(self):
             self._ev = [
                 GestureEvent(kind="point", xy=(0.50, -0.50)),  # too far (> 0.20 m) -> ignored
-                GestureEvent(kind="point", xy=(0.05, -0.50)),  # valid grab
+                GestureEvent(kind="point", xy=(0.05, -0.50)),  # select plate; its drop spot is unreachable
+                GestureEvent(kind="point", xy=(0.05, -0.50)),  # select again
                 GestureEvent(kind="thumbs_up"),
             ]
-            self._drops = [(9.0, 9.0), (0.10, -0.45)]  # first drop fails IK, second succeeds
+            self._drops = [(9.0, 9.0), (0.10, -0.45)]  # first spot fails the IK check (before grabbing), second ok
 
         def wait_for_gesture(self):
             return self._ev.pop(0)
 
-        def wait_for_drop_xy(self):
+        def wait_for_drop_xy(self, label=None):
             return self._drops.pop(0)
 
     handle_interactive_gestures(_FakeRobot(), _FakeGripper(), poses, -0.07, _Gestures(), cfg=cfg)
-    assert calls["drop"] == 2
+    assert calls["drop"] >= 1
     assert poses["paper_plate"] == ObjectPose(0.10, -0.45)
 
 
