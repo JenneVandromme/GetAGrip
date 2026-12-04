@@ -113,7 +113,8 @@ class SeenObject:
     @classmethod
     def from_detection(cls, det, table_z: float, stamp: float) -> "SeenObject":
         """From a vision.locate measurement (Detection with xy/height/length/width/closing_yaw/polygon)."""
-        round_ = det.length / max(det.width, 1e-6) < ROUND_ASPECT and (det.circularity or 0) > 0.85
+        round_ = (det.label != "paper_napkin"  # napkin: always needs a yaw (scrape edge), even when ~square
+                  and det.length / max(det.width, 1e-6) < ROUND_ASPECT and (det.circularity or 0) > 0.85)
         yaw = None if round_ else float(wrap_half_turn(det.closing_yaw - np.pi / 2))  # long axis
         a = 0.0 if yaw is None else yaw
         T = np.eye(4)

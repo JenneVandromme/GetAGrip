@@ -22,7 +22,7 @@ use a perpendicular-to-surface scrape grasp integrated with ``tasks/finger_compe
 Cup (``cup``/``coffee_cup``) uses a horizontal-wrist side grasp:
   Pick:
     1. Move next to the cup with the wrist strictly HORIZONTAL (TCP +z pointing toward the cup,
-       closing axis horizontal so fingers are side-by-side), ``cup_grasp_height_m`` (7 cm) above ``table_z``.
+       closing axis horizontal so fingers are side-by-side), ``cup_grasp_height_m`` (8 cm) above ``table_z``.
     2. Open both fingers completely (0 %).
     3. Move linearly forward (MoveL) so the fingertips are 5 cm past the cup center (the region
        5 cm behind the fingertips embraces the cup).
@@ -203,7 +203,7 @@ class ScrapeGraspConfig:
     tcp_to_fingertip_z_m: float = 0.0       # vertical distance from TCP to fingertips (0 if TCP is at tips)
 
     # Horizontal side grasp (coffee_cup)
-    cup_grasp_height_m: float = 7.0 * CM         # wrist/fingertip height above table_z when grasping cup (7 cm, decided 2026-12-03)
+    cup_grasp_height_m: float = 8.0 * CM         # wrist/fingertip height above table_z when grasping cup (8 cm, changed from 7 at the robot 2026-12-04)
     cup_overshoot_m: float = 5.0 * CM            # fingertips 5 cm past cup center (grasp 5 cm behind tips)
     cup_approach_standoff_m: float = 10.0 * CM   # pre-grasp / post-release distance before cup center
     cup_squeeze_width_m: float = CUP_DIAMETER_BOTTOM_M  # squeeze until finger gap == bottom diameter (4.7 cm)

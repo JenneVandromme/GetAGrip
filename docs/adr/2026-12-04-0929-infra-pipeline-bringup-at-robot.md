@@ -44,3 +44,8 @@ Area: infra
   T_base_cam z both shifted by -17.8 mm (a pure vertical shift; camera x/y and depth_scale stay valid). Napkin grasp vs a
   hand-placed reference: -3 mm along the closing direction (40 mm inset OK), 25 mm along the long edge (harmless).
   **Next calibration: touch the table with the fingers OPEN (0 %), or redo this shift afterwards.**
+- 2026-12-04 11:00: napkin first grasp OK with the corrected table_z. Pipeline restarted on 4678685 (vision colour rule):
+  zed_node, ipc.bus broker, gripper_node, perception_node (`zed:127.0.0.1`). Restarting gripper_node left BlueZ holding the
+  old BLE link (MEGAGRIPPER stops advertising): `bluetoothctl disconnect EA:3D:94:4F:E4:13` fixes it. A ~square napkin got
+  yaw=None (round test) and the napkin planner refused it, so paper_napkin is now never "round" (`SeenObject.from_detection`).
+  Cup grasp height 7 -> 8 cm (team decision at the robot). `--lift-mm 300/400` cup plans are reachable (flat objects are not).
