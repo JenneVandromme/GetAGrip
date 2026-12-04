@@ -126,6 +126,43 @@ def set_manual(sdk) -> bool:
     return False
 
 
+def enter_drag(sdk, args) -> bool:
+    """Hand-guiding for the calibration scripts (the arm is only READ, never commanded). Unlike a motion command this
+    does not need a fault-free controller: a joint-limit fault (3, x) can only be cured by dragging the joint back.
+    Shows the real status, tries ResetAllError once, only calls Mode(1) when not already manual (the controller refuses
+    it with error 14 while a fault is active) and prints every return code. False = user declined; SystemExit = failed."""
+    st = read_status(sdk)
+    print_status(st)
+    if st["estop"]:
+        raise SystemExit("The e-stop is pressed: release it first (drag mode needs the motors on).")
+    if st["fault"] != (0, 0):
+        print(f"\n!! Controller fault {st['fault']}. Trying ResetAllError once ...")
+        print("   ResetAllError ->", sdk.ResetAllError())
+        time.sleep(0.5)
+        st = read_status(sdk)
+        print(f"   fault now: {st['fault']}")
+        if st["fault"] != (0, 0):
+            print("!! Still faulted: going on anyway. If it is a joint-limit fault (main code 3), pull that joint back "
+                  "inside its limit while hand-guiding, then run fairino_check.py --reset --manual. Reading the TCP can "
+                  "fail while a fault is active (error 14).")
+    if not st["enabled"]:
+        raise SystemExit("The motors are disabled: enable the robot in the web app (http://192.168.58.2) first.")
+    print("\nTurning drag mode ON. Hold the arm: it can sag if the payload isn't configured.")
+    if not confirm(args):
+        return False
+    r_mode = 0 if st["mode"] == 1 else sdk.Mode(1)
+    r_drag = sdk.DragTeachSwitch(1) if r_mode == 0 else None
+    time.sleep(0.3)
+    st = read_status(sdk)
+    if r_mode != 0 or r_drag != 0 or st["robot_state"] != 4:
+        sdk.DragTeachSwitch(0)
+        raise SystemExit(f"Could not enable drag mode: Mode(1) -> {r_mode}, DragTeachSwitch(1) -> {r_drag}, "
+                         f"motion state {st['robot_state']} (4 = drag), fault {st['fault']}. "
+                         "Paste this line; the manual alternative: the Drag button in the web app, then run without --drag.")
+    print("Drag mode is ON.")
+    return True
+
+
 def watch_joints(sdk) -> None:
     """Live joint angles vs soft limits (Ctrl+C to stop). For dragging a joint back inside its limit."""
     err, lim = sdk.GetJointSoftLimitDeg()

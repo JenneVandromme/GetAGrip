@@ -26,7 +26,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from fairino_check import add_target_args, confirm, connect, read_status, set_manual
+from fairino_check import add_target_args, connect, enter_drag, set_manual
 
 from vision.calibration import DEFAULT_CALIB, camera_pose_from_points, table_calibration_from_pose
 from vision.camera import open_camera
@@ -122,8 +122,13 @@ class Session:
                 self.msg = "delete cancelled"
             return None
         if c in ("t", "r"):
-            img = self.cam.read()
-            xyz = np.asarray(self.robot.get_tcp_pose())[:3, 3].copy()
+            try:
+                img = self.cam.read()
+                xyz = np.asarray(self.robot.get_tcp_pose())[:3, 3].copy()
+            except Exception as e:  # e.g. error 14 while a controller fault is active
+                self.msg = f"cannot read the arm: {e}"
+                print(f"!! {self.msg}")
+                return None
             self.frozen, self.click = {"img": img, "xyz": xyz, "table": c == "t"}, None
             print(f"    tip at {np.round(xyz, 4)} m ({'table' if c == 't' else 'raised'})")
         elif c == "u" and self.pts:
@@ -218,14 +223,8 @@ def main() -> None:
         h, w = cam.read().shape[:2]
         drag = False
         if args.drag:
-            st = read_status(sdk)
-            if st["fault"] != (0, 0):
-                raise SystemExit(f"Controller fault {st['fault']}: clear it first (fairino_check.py --reset --manual).")
-            print("Turning drag mode ON. Hold the arm: it can sag if the payload isn't configured.")
-            if not confirm(args):
+            if not enter_drag(sdk, args):
                 return
-            if sdk.Mode(1) != 0 or sdk.DragTeachSwitch(1) != 0:
-                raise SystemExit("Could not enable drag mode.")
             drag = True
         s = Session(cam, robot, K)
         cv2.namedWindow(WIN)
