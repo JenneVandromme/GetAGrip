@@ -654,6 +654,7 @@ def verify_object_picked(
             print(f"  [Verify] Scan error after lifting '{canon}' ({exc}) — assuming pick succeeded.")
             return True, None
         if not objs:
+            print(f"  [Verify] '{canon}': scan saw nothing — assuming pick succeeded.")
             return True, None
 
         matches = []
@@ -664,6 +665,8 @@ def verify_object_picked(
             except ValueError:
                 continue
         if not matches:
+            seen = ", ".join(f"{getattr(o, 'label', '?')}@({o.position[0]:+.2f},{o.position[1]:+.2f})" for o in objs)
+            print(f"  [Verify] '{canon}' not in the scan (saw: {seen}) — assuming pick succeeded.")
             return True, None
 
         best = min(matches, key=lambda o: float(np.linalg.norm(np.asarray(o.position[:2], dtype=float) - from_pose.xy)))
@@ -682,17 +685,22 @@ def verify_object_picked(
         conf = float(getattr(best, "confidence", 1.0))
         depth_cov = float(getattr(best, "depth_coverage", 1.0))
         if conf < min_confidence or depth_cov < min_depth_coverage:
+            print(f"  [Verify] '{canon}' seen but unsure (conf {conf:.2f} < {min_confidence} or depth {depth_cov:.2f} < "
+                  f"{min_depth_coverage}) — assuming pick succeeded.")
             return True, None
 
         pos = np.asarray(best.position, dtype=float)
         d_xy = float(np.linalg.norm(pos[:2] - from_pose.xy))
         if d_xy > still_xy_tol_m:
+            print(f"  [Verify] '{canon}' seen {d_xy * 100:.1f} cm from where it was grabbed (> {still_xy_tol_m * 100:.1f}) "
+                  "— assuming pick succeeded.")
             return True, None
 
         # Ensure the object is still resting on the table (not detected lifted up in the gripper!).
         obj_table_z = float(getattr(best, "table_z", table_z))
         height_above_surface = float(pos[2]) - obj_table_z - float(stack_z_m)
         if height_above_surface - expected_rest_h > still_z_tol_m:
+            print(f"  [Verify] '{canon}' seen {height_above_surface * 100:.1f} cm above the table (lifted) — pick succeeded.")
             return True, None
 
         fp_obs = getattr(best, "footprint", None)
@@ -704,6 +712,7 @@ def verify_object_picked(
         )
         if confirmed and float(np.linalg.norm(obs_pose.xy - confirmed[-1].xy)) > steady_xy_tol_m:
             # Object is moving between scans -> not stationary on table -> assume picked / moved.
+            print(f"  [Verify] '{canon}' moving between scans — assuming pick succeeded.")
             return True, None
 
         confirmed.append(obs_pose)
@@ -797,8 +806,20 @@ def grab_object(
         except RuntimeError:
             if attempt == 0:
                 raise
-            print(f"  [Verify] No reachable alternate side left to retry '{canon}' — giving up.")
-            return None
+            if len(tried_dirs) > 1:  # every reachable side was tried (napkin: both short sides): stop, don't repeat
+                print(f"  [Verify] No reachable alternate side left to retry '{canon}' — giving up.")
+                return None
+            # no untried side reachable (e.g. the cup at its set-table spot has ONE reachable approach): retry the
+            # best side again on the freshly observed pose instead of giving up (2026-12-04)
+            try:
+                grasp_plan, q_first = _resolve_reachable_grasp_plan(
+                    robot, canon, cur_pose, table_z, arm_xy=arm_xy, stack_z_m=stack_z_m, to_pose=to_pose,
+                    place_stack_z_m=place_stack_z_m, cfg=cfg, obstacles=obs_list, exclude_dirs=None,
+                )
+            except RuntimeError:
+                print(f"  [Verify] No reachable side left to retry '{canon}' — giving up.")
+                return None
+            print(f"  [Verify] No other side of '{canon}' is reachable — retrying the same side on its new position.")
 
         # Plan whole-body collision-free transit from current joints -> q_first (hover / pregrasp).
         # For a cup grasp, ALSO include the target cup itself so the arm never sweeps through the cup on the way to pregrasp!
