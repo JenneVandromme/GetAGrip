@@ -45,11 +45,15 @@ PROTOTYPES = {
 # nearest prototype among the labels that fit (YOLOE calls lace doilies "plate" at 640 px; depth settles it).
 HEIGHT_RANGE = {
     "coffee_cup": (0.045, 0.18),
-    "paper_plate": (0.012, 0.06),
+    "paper_plate": (0.0, 0.06),  # plate vs doily is decided by colour (FLAT_ROUND_CHROMA), not height: depth noise ~ 8 mm
     "paper_napkin": (0.0, 0.03),
-    "onderleggertje": (0.0, 0.012),
+    "onderleggertje": (0.0, 0.06),
     "lid": (0.006, 0.030),
 }
+# Plate (kraft, coloured) vs onderleggertje (white lace): decided by median Lab chroma of the mask. >= this -> plate.
+# Tune on site: the live HUD (vision.locate.draw) prints c=<chroma> per object; use the midpoint between the two.
+FLAT_ROUND = ("paper_plate", "onderleggertje")
+FLAT_ROUND_CHROMA = 12.0
 # Physically plausible table-plane footprint bounds per label: (min_area_m2, max_area_m2, min_short_m, max_long_m).
 SIZE_RANGE = {
     "coffee_cup": (0.0015, 0.018, 0.035, 0.17),
@@ -364,6 +368,8 @@ class Locator:
                 return None
             self.classify(d, ok)
             d.score = score  # keep the model's detection score; SeenObject.relabelled flags the change
+        if d.label in FLAT_ROUND:
+            d.label = "paper_plate" if d.chroma >= FLAT_ROUND_CHROMA else "onderleggertje"
         return d
 
     def classify(self, d: Detection, labels: list[str] | None = None) -> None:
@@ -378,7 +384,7 @@ def draw(bgr: np.ndarray, dets: list[Detection]) -> np.ndarray:
     out = bgr.copy()
     for i, d in enumerate(dets):
         cv2.drawContours(out, [d.contour], -1, (0, 255, 255), 2)
-        txt = f"{i}:{d.label} {d.score:.2f} ({d.xy[0]:.3f},{d.xy[1]:.3f}) h={d.height * 1000:.0f}mm"
+        txt = f"{i}:{d.label} {d.score:.2f} ({d.xy[0]:.3f},{d.xy[1]:.3f}) h={d.height * 1000:.0f}mm c={d.chroma:.0f}"
         p = (int(d.center_px[0]) - 60, int(d.center_px[1]))
         cv2.putText(out, txt, p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
         cv2.putText(out, txt, p, cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
