@@ -157,3 +157,166 @@ def test_set_the_table_verify_rescan_retries_missed_scrape(monkeypatch):
     set_the_table(None, None, poses, -0.07, verify_rescan_fn=lambda: scans.pop(0))
     assert attempts["n"] == 2
     assert poses["onderleggertje"] == target
+
+
+def _make_seen(
+    label: str,
+    xy,
+    *,
+    table_z: float = -0.07,
+    height_above_table: float = 0.004,
+    yaw: float | None = None,
+    conf: float = 0.92,
+    depth_coverage: float = 0.95,
+    stamp: float = 0.0,
+) -> SeenObject:
+    T = np.eye(4, dtype=float)
+    T[:3, 3] = [float(xy[0]), float(xy[1]), float(table_z + height_above_table)]
+    return SeenObject(
+        label, conf, T, (0.18, 0.18, height_above_table), yaw, table_z,
+        np.zeros((4, 2)), stamp, depth_coverage=depth_coverage,
+    )
+
+
+def test_verify_object_picked_robust_against_lag_occlusion_height_and_noise():
+    from tasks.motion_executor import verify_object_picked
+
+    tz = -0.07
+    start = ObjectPose(0.10, -0.45, yaw=0.0)
+    fast = dict(settle_s=0.0, scan_interval_s=0.0, confirm_scans=2)
+
+    # 1. Object gone / occluded by arm -> picked_ok=True
+    assert verify_object_picked(lambda: [], "paper_plate", start, tz, **fast) == (True, None)
+
+    # 2. Camera error -> picked_ok=True (never falsely retry on transient error)
+    def _boom():
+        raise RuntimeError("camera timeout")
+
+    assert verify_object_picked(_boom, "paper_plate", start, tz, **fast) == (True, None)
+
+    # 3. Object still detected by camera but LIFTED 10 cm in the air -> picked_ok=True!
+    lifted = [_make_seen("paper_plate", (0.10, -0.45), table_z=tz, height_above_table=0.12)]
+    assert verify_object_picked(lambda: lifted, "paper_plate", start, tz, **fast) == (True, None)
+
+    # 4. Camera lag: 1st scan still shows object on table, 2nd scan shows it gone -> picked_ok=True!
+    on_table = _make_seen("paper_plate", (0.10, -0.45), table_z=tz, height_above_table=0.020)
+    lagged_scans = [[on_table], []]
+    assert verify_object_picked(lambda: lagged_scans.pop(0), "paper_plate", start, tz, **fast) == (True, None)
+
+    # 5. Stale timestamps captured BEFORE lift finished -> rejected -> picked_ok=True!
+    now = time.time()
+    stale = [_make_seen("paper_plate", (0.10, -0.45), table_z=tz, height_above_table=0.020, stamp=now - 0.5)]
+    assert verify_object_picked(lambda: stale, "paper_plate", start, tz, lift_done_ts=now, max_stale_skips=2, **fast) == (True, None)
+
+    # 6. Low confidence or poor depth coverage -> picked_ok=True!
+    low_conf = [_make_seen("paper_plate", (0.10, -0.45), table_z=tz, height_above_table=0.020, conf=0.30)]
+    low_depth = [_make_seen("paper_plate", (0.10, -0.45), table_z=tz, height_above_table=0.020, depth_coverage=0.15)]
+    assert verify_object_picked(lambda: low_conf, "paper_plate", start, tz, **fast) == (True, None)
+    assert verify_object_picked(lambda: low_depth, "paper_plate", start, tz, **fast) == (True, None)
+
+    # 7. Object moved > 4.5 cm (or only a duplicate elsewhere on table) -> picked_ok=True!
+    moved_far = [_make_seen("paper_plate", (0.20, -0.45), table_z=tz, height_above_table=0.020)]
+    assert verify_object_picked(lambda: moved_far, "paper_plate", start, tz, **fast) == (True, None)
+
+    # 8. Two consecutive fresh, confident, steady detections on table at start -> CONFIRMED FAILED PICK!
+    s1 = _make_seen("paper_plate", (0.11, -0.45), table_z=tz, height_above_table=0.020, stamp=now + 0.1)
+    s2 = _make_seen("paper_plate", (0.11, -0.45), table_z=tz, height_above_table=0.020, stamp=now + 0.3)
+    pair = [[s1], [s2]]
+    ok, obs = verify_object_picked(lambda: pair.pop(0), "paper_plate", start, tz, lift_done_ts=now, **fast)
+    assert ok is False
+    assert obs is not None and np.allclose(obs.xy, [0.11, -0.45])
+
+
+def test_grab_object_retries_serviette_other_side_and_round_different_angles(monkeypatch):
+    import tasks.motion_executor as exec_mod
+    from tasks.hard_code_per_object import CupGraspPlan, ScrapeGraspConfig
+
+    class _StubRobot:
+        def get_tcp_pose(self):
+            T = np.eye(4, dtype=float)
+            T[:2, 3] = [0.0, 0.0]
+            return T
+
+    class _StubGripper:
+        def __init__(self):
+            self.opens = 0
+
+        def set_speed(self, _s):
+            pass
+
+        def set_both(self, l, r, wait=True):
+            if l == 0.0 and r == 0.0:
+                self.opens += 1
+
+    recorded: list = []
+
+    def fake_exec(robot, plan, gripper=None, cfg=None, close_fn=None, q_first=None, on_grasped=None, **_kw):
+        recorded.append(plan)
+        if on_grasped is not None:
+            on_grasped()
+        return []
+
+    monkeypatch.setattr(exec_mod, "execute_grasp", fake_exec)
+
+    tz = -0.07
+    vkw = dict(settle_s=0.0, scan_interval_s=0.0, confirm_scans=2)
+    cfg = ScrapeGraspConfig(camera_xy=(-0.65, -0.35))
+
+    # --- 1. Serviette: fails attempt 1 (nudged 1 cm) -> retries from EXACT opposite short side -> succeeds! ---
+    recorded.clear()
+    grip = _StubGripper()
+    nudged = _make_seen("paper_napkin", (0.11, -0.45), table_z=tz, height_above_table=0.004, yaw=0.3)
+    scans = [[nudged], [nudged], []]  # attempt 1 confirmed missed (2 scans), attempt 2 gone (picked!)
+    plan = grab_object(
+        _StubRobot(), grip, "paper_napkin", ObjectPose(0.10, -0.45, yaw=0.3), tz,
+        cfg=cfg, verify_grab_fn=lambda: scans.pop(0), verify_kw=vkw,
+    )
+    assert plan is not None
+    assert len(recorded) == 2
+    # Retry grabbed the EXACT opposite short side (-outward_dir) and targeted the updated nudged pose!
+    assert np.allclose(recorded[1].outward_dir, -recorded[0].outward_dir, atol=1e-6)
+    assert np.allclose(recorded[1].center_xy, [0.11, -0.45])
+    assert grip.opens == 1  # reopened fingers before retrying
+
+    # --- 2. Round object (paper_plate): fails attempts 1 & 2 -> retries from 3 distinct angles around center! ---
+    recorded.clear()
+    plate_still = _make_seen("paper_plate", (0.05, -0.45), table_z=tz, height_above_table=0.020)
+    scans_p = [[plate_still], [plate_still], [plate_still], [plate_still], []]
+    plan_p = grab_object(
+        _StubRobot(), _StubGripper(), "paper_plate", ObjectPose(0.05, -0.45), tz,
+        cfg=cfg, verify_grab_fn=lambda: scans_p.pop(0), max_pick_retries=2, verify_kw=vkw,
+    )
+    assert plan_p is not None
+    assert len(recorded) == 3
+    dirs = [p.outward_dir for p in recorded]
+    # All 3 attempted angles are well separated (>= 35 deg), and retry 1 is 180 deg opposite
+    assert np.allclose(dirs[1], -dirs[0], atol=1e-6)
+    for i in range(len(dirs)):
+        for j in range(i + 1, len(dirs)):
+            assert float(np.dot(dirs[i], dirs[j])) < float(np.cos(np.radians(35.0)))
+
+    # --- 3. Cup: fails attempt 1 (-ray) -> retries from opposite camera-axis side (+ray) -> succeeds! ---
+    recorded.clear()
+    cup_still = _make_seen("coffee_cup", (0.15, -0.35), table_z=tz, height_above_table=0.110)
+    scans_c = [[cup_still], [cup_still], []]
+    plan_c = grab_object(
+        _StubRobot(), _StubGripper(), "coffee_cup", ObjectPose(0.15, -0.35), tz,
+        cfg=cfg, verify_grab_fn=lambda: scans_c.pop(0), max_pick_retries=2, verify_kw=vkw,
+    )
+    assert isinstance(plan_c, CupGraspPlan)
+    assert len(recorded) == 2
+    assert np.allclose(recorded[1].approach_dir, -recorded[0].approach_dir, atol=1e-6)
+
+    # --- 4. All retries exhausted on serviette (both sides fail) -> move_object returns False and skips drop! ---
+    recorded.clear()
+    drops: list = []
+    nap_still = _make_seen("paper_napkin", (0.10, -0.45), table_z=tz, height_above_table=0.004, yaw=0.0)
+    moved = exec_mod.move_object(
+        _StubRobot(), _StubGripper(), "paper_napkin",
+        ObjectPose(0.10, -0.45, yaw=0.0), ObjectPose(-0.16, -0.45, yaw=np.pi / 2), tz,
+        cfg=cfg, verify_grab_fn=lambda: [nap_still], max_pick_retries=2, verify_kw=vkw,
+        drop_fn=lambda *a, **kw: drops.append(a),
+    )
+    assert moved is False
+    assert len(recorded) == 2  # only 2 opposite short sides exist; stops cleanly without repeating!
+    assert drops == []         # never carries air to drop!
