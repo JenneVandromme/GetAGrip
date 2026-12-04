@@ -195,7 +195,8 @@ def step_plan(a) -> None:
     if not OBJECTS_JSON.exists():
         fail(f"{OBJECTS_JSON.relative_to(REPO)} missing", "run the vision step first")
     objs = load_json(OBJECTS_JSON)
-    cfg = ScrapeGraspConfig(surface_z_offset_m=a.hover_mm / 1000.0)
+    cfg = ScrapeGraspConfig(surface_z_offset_m=a.hover_mm / 1000.0,
+                            **({"lift_height_m": a.lift_mm / 1000.0} if a.lift_mm is not None else {}))
     n_bad = 0
     with connect(a.ip, a.sim, False) as robot:
         arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
@@ -252,6 +253,8 @@ def step_grasp(a) -> None:
         cmd += ["--object", DUTCH[lbl]]
     if a.inset_mm is not None:
         cmd += ["--inset-mm", str(a.inset_mm)]
+    if a.lift_mm is not None:
+        cmd += ["--lift-mm", str(a.lift_mm)]
     if a.sim:
         cmd += ["--sim"]
     if run(cmd) != 0:
@@ -283,7 +286,8 @@ def main() -> None:
     p.add_argument("--object", default="paper_plate", help="grasp: which label from logs/objects.json")
     p.add_argument("--hover-mm", type=float, default=20.0, help="grasp/demo/plan: stay this high above the table")
     p.add_argument("--inset-mm", type=float, default=None, help="grasp: fixed finger this far inside the border (default 40)")
-    p.add_argument("--speed", type=int, default=20, help="grasp/demo: Fairino global speed %% (default 20)")
+    p.add_argument("--lift-mm", type=float, default=None, help="grasp/plan: lift after grabbing, before release (default 100)")
+    p.add_argument("--speed", type=int, default=50, help="grasp/demo: Fairino global speed %% (default 50)")
     p.add_argument("--dry-run", action="store_true", help="demo: plan only, no motion")
     p.add_argument("--gripper-name", default="MEGAGRIPPER")
     a = p.parse_args()
