@@ -6,22 +6,28 @@
 Release = open both fingers. --no-lift skips the lift (grip and release at the grasp pose).
 Type q at a prompt (or Ctrl+C) to stop; the arm always ends in manual mode.
 
-    uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --table-z 0.0
-    uv run python scripts/test_grasp_flow.py --flow scrape --object bord --xy 0.30 -0.40 --table-z 0.0 --hover-mm 20
-    uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --sim          # simulator, no gripper
+Target detection (when --xy and --from-json are omitted):
+    REAL mode: uses the running `perception_node` on the IPC bus if available, else scans live from `--camera zed`.
+    SIM mode:  scans the simulated table (`--camera sim`, auto-spawning the demo set if empty).
+
+    uv run python scripts/test_grasp_flow.py --flow scrape --object bord --hover-mm 20  # live camera / perception_node
+    uv run python scripts/test_grasp_flow.py --flow cup --hover-mm 20                   # live camera / perception_node
+    uv run python scripts/test_grasp_flow.py --flow cup --xy 0.40 -0.20 --table-z 0.0   # manual XY (skips camera)
+    uv run python scripts/test_grasp_flow.py --flow cup --sim                           # simulator + sim table objects
     uv run python scripts/test_grasp_flow.py --flow scrape --no-arm   # no arm/camera: you move the gripper by hand
     uv run python scripts/test_grasp_flow.py --flow lid --no-arm      # lid: like scrape, close to 52 %, release left, right, flick
     uv run python scripts/test_grasp_flow.py --flow lid2 --no-arm     # lid v2 by hand
     uv run python scripts/test_grasp_flow.py --flow lid2 --xy 0.15 -0.45 --cup-xy 0.25 -0.40 --table-z -0.0702
         lid v2 = lid onto the cup: hover -> open -> down (open tips 6 mm above table) -> [y] close to 52 % at
         20 %/s (arm only rises) -> lift -> over the cup -> 1 cm above the rim -> [y] release both at max speed
-        -> up 5 cm -> close fully -> tap (quickly down 5 cm and back up). --xy = lid (no lid detection yet).
+        -> up 5 cm -> close fully -> tap (quickly down 5 cm and back up). --xy = lid (cup detected live if --cup-xy omitted).
 Without --flow the script asks which flow to run.
 """
 
 import _common  # noqa: F401
 
 import argparse
+from pathlib import Path
 import time
 from types import SimpleNamespace
 
@@ -32,7 +38,8 @@ from fairino_finger_close import armed, preflight, save_log
 from tasks.hard_code_per_object import (
     CupGraspPlan,
     ScrapeGraspConfig,
-    _load_target_from_args,
+    _print_detections,
+    _select_object,
     _wait_move,
     approach_cup,
     check_plan_reachability,
@@ -43,6 +50,9 @@ from tasks.hard_code_per_object import (
     move_to_hover,
     open_fingers,
     LID_CLOSE_PCT,
+    plan_from_seen_object,
+    plan_lid_on_cup,
+    plan_object_grasp,
     release_lid,
     release_both_fast,
     move_vertical,
@@ -159,21 +169,180 @@ def run_lid2(robot, plan: LidOnCupPlan, gripper, cfg, args, q_hover) -> list[tup
 FLOWS = {"scrape": run_scrape, "cup": run_cup, "lid": run_lid, "lid2": run_lid2}
 
 
+def _default_table_z() -> float:
+    from vision.calibration import DEFAULT_CALIB, TableCalibration
+
+    return float(TableCalibration.load(DEFAULT_CALIB).table_z) if DEFAULT_CALIB.exists() else 0.0
+
+
+def _acquire_objects(args) -> list | None:
+    """Acquire ``list[SeenObject]`` once from JSON, running IPC ``perception_node``, or live camera.
+
+    Returns ``None`` when manual coordinates (``--xy`` / ``--cup-xy`` / ``--no-arm``) fully specify the target.
+    """
+    need_vision = (
+        bool(args.from_json)
+        or bool(args.bus)
+        or bool(args.camera)
+        or (
+            not args.no_arm
+            and (
+                (args.flow == "lid2" and (args.cup_xy is None or args.xy is None))
+                or (args.flow != "lid2" and args.xy is None)
+            )
+        )
+    )
+    if not need_vision:
+        return None
+
+    if args.from_json:
+        from vision.api import load_json
+
+        path = Path(args.from_json)
+        if not path.exists():
+            raise SystemExit(
+                f"Object file not found: {path}. "
+                "Omit --from-json to detect objects live from the camera, or run 'Locate objects (vision)' first."
+            )
+        objs = load_json(path)
+        _print_detections(objs)
+        return objs
+
+    try_bus = bool(args.bus) or (not args.sim and args.camera in (None, "zed"))
+    if try_bus:
+        from ipc.bus import connect_bus
+        from tasks.perception_client import BusPerceptionClient
+        from vision.node import SERVICE_SCAN_OBJECTS
+
+        bus = None
+        has_svc = False
+        try:
+            bus = connect_bus(args.bus_addr, name="test_grasp_flow", auto_start=bool(args.bus), connect_timeout=0.5)
+            has_svc = bus.has_service(SERVICE_SCAN_OBJECTS)
+        except Exception:
+            if args.bus:
+                raise
+            if bus is not None:
+                bus.close()
+                bus = None
+        if bus is not None:
+            try:
+                if args.bus or has_svc:
+                    print("[vision] Scanning objects via running perception_node on IPC bus...")
+                    objs = BusPerceptionClient(bus, frames=args.frames).get_objects(frames=args.frames)
+                    _print_detections(objs)
+                    return objs
+            finally:
+                bus.close()
+
+    cam_spec = args.camera
+    if cam_spec is None:
+        if args.sim:
+            from sim.fairino.sim_objects import load_sim_objects, spawn_demo_set
+
+            if not load_sim_objects():
+                print("[SIM] No objects on simulated table — spawning default challenge set...")
+                spawn_demo_set()
+            cam_spec = "sim"
+        else:
+            cam_spec = "zed"
+
+    from vision.api import ObjectLocator, save_json
+
+    seg_kw = {"conf": args.conf} if args.seg == "yoloe" else None
+    x0, x1, y0, y1 = args.workspace
+    roi_arg = False if args.no_roi else (tuple(args.roi) if args.roi is not None else "auto")
+    frames = 1 if cam_spec == "sim" else args.frames
+    print(f"[vision] Scanning objects from live camera {cam_spec!r}...")
+    with ObjectLocator(
+        cam_spec,
+        calib=args.calib,
+        seg=args.seg,
+        seg_kw=seg_kw,
+        frames=frames,
+        workspace=((x0, x1), (y0, y1)),
+        roi=roi_arg,
+    ) as locator:
+        objs = locator.get_objects()
+    if cam_spec != "sim":
+        try:
+            save_json(objs)
+        except Exception:
+            pass
+    _print_detections(objs)
+    return objs
+
+
+def _build_plan(args, label: str, arm_xy, cfg: ScrapeGraspConfig, objs: list | None):
+    if args.flow == "lid2":
+        if args.cup_xy is not None:
+            cup_xy = np.asarray(args.cup_xy, dtype=float)
+        elif objs is not None:
+            cup_xy = np.asarray(_select_object(objs, "coffee_cup").position[:2], dtype=float)
+        else:
+            raise SystemExit("--flow lid2: give the cup position with --cup-xy X Y (or detect coffee_cup via camera)")
+
+        if args.xy is not None:
+            lid_xy = np.asarray(args.xy, dtype=float)
+        elif objs is not None:
+            lid_matches = [o for o in objs if o.label.strip().lower() == "lid"]
+            if not lid_matches:
+                raise SystemExit("--flow lid2: camera did not detect 'lid'; give the lid position with --xy X Y")
+            lid_xy = np.asarray(lid_matches[0].position[:2], dtype=float)
+        else:
+            raise SystemExit("--flow lid2: give the lid position with --xy X Y")
+
+        if args.table_z is not None:
+            table_z = float(args.table_z)
+        elif objs:
+            table_z = float(objs[0].table_z)
+        else:
+            table_z = _default_table_z()
+        return plan_lid_on_cup(lid_xy, cup_xy, table_z, arm_xy=arm_xy, cfg=cfg)
+
+    if objs is not None:
+        obj = _select_object(objs, label)
+        if args.table_z is not None or args.yaw_deg is not None:
+            table_z = float(args.table_z) if args.table_z is not None else float(obj.table_z)
+            yaw = float(np.radians(args.yaw_deg)) if args.yaw_deg is not None else obj.yaw
+            return plan_object_grasp(obj.label, obj.position[:2], table_z, yaw=yaw, arm_xy=arm_xy, cfg=cfg)
+        return plan_from_seen_object(obj, arm_xy=arm_xy, cfg=cfg)
+
+    table_z = float(args.table_z) if args.table_z is not None else _default_table_z()
+    yaw = None if args.yaw_deg is None else float(np.radians(args.yaw_deg))
+    return plan_object_grasp(label, args.xy, table_z, yaw=yaw, arm_xy=arm_xy, cfg=cfg)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--flow", choices=tuple(FLOWS), help="which flow to test (asked if omitted)")
     p.add_argument("--object", default=None, help="scrape: bord / onderlegger / serviette (default bord)")
-    p.add_argument("--xy", type=float, nargs=2, metavar=("X", "Y"), help="object centre in robot base frame [m]")
-    p.add_argument("--cup-xy", type=float, nargs=2, metavar=("X", "Y"), help="lid2: cup centre to put the lid on [m]")
+    p.add_argument("--xy", type=float, nargs=2, metavar=("X", "Y"), help="manual object centre in robot base frame [m]")
+    p.add_argument("--cup-xy", type=float, nargs=2, metavar=("X", "Y"), help="lid2: manual cup centre to put the lid on [m]")
     p.add_argument("--table-z", type=float, default=None,
-                   help="table surface z [m] (default: from --from-json, else vision/calib/table.json, else 0.0)")
+                   help="table surface z [m] (default: from camera/--from-json, else vision/calib/table.json, else 0.0)")
     p.add_argument("--yaw-deg", type=float, default=None, help="serviette long-axis yaw [deg]")
-    p.add_argument("--from-json", default=None, help="take the object from logs/objects.json instead of --xy")
+    p.add_argument("--camera", default=None,
+                   help="live camera spec (e.g. 'zed', 'zed:<host>', 'sim'); default: IPC perception_node if running, else zed (or sim with --sim)")
+    p.add_argument("--bus", action="store_true",
+                   help="require detections from the persistent perception_node on the IPC bus")
+    p.add_argument("--bus-addr", default=None, help="IPC bus address host:port (default 127.0.0.1:7667)")
+    p.add_argument("--from-json", default=None, help="read detections from logs/objects.json instead of live camera")
+    p.add_argument("--calib", default=None, help="table calibration JSON (default vision/calib/table.json)")
+    p.add_argument("--seg", default="yoloe", choices=("yoloe", "background"),
+                   help="object segmenter for direct --camera (default yoloe)")
+    p.add_argument("--conf", type=float, default=0.35, help="YOLOE confidence threshold (default 0.35)")
+    p.add_argument("--frames", type=int, default=3, help="frames to average/stabilize per scan (default 3)")
+    p.add_argument("--workspace", type=float, nargs=4, default=[-0.8, 0.8, -1.0, 0.8], metavar=("X0", "X1", "Y0", "Y1"),
+                   help="table XY bounds in Fairino base frame [m] (default: -0.8 0.8 -1.0 0.8)")
+    p.add_argument("--roi", type=float, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"),
+                   help="normalized (0..1) object-detection ROI rect (default: vision/calib/roi.json if present)")
+    p.add_argument("--no-roi", action="store_true", help="disable image ROI filter for direct --camera")
     p.add_argument("--hover-mm", type=float, default=0.0, help="scrape: stop this many mm above the table (first test: 20)")
     p.add_argument("--no-lift", action="store_true", help="don't lift between grip and release")
     p.add_argument("--no-arm", action="store_true", help="no arm/camera: gripper only, you do the arm moves by hand")
     p.add_argument("--ip", default="192.168.58.2")
-    p.add_argument("--sim", action="store_true", help="simulated arm, no gripper")
+    p.add_argument("--sim", action="store_true", help="simulated arm + simulated gripper")
     p.add_argument("--viewer", action="store_true", help="with --sim: MuJoCo viewer")
     p.add_argument("--no-gripper", action="store_true", help="don't connect to the Halberd")
     p.add_argument("--gripper-name", default="MEGAGRIPPER")
@@ -192,35 +361,21 @@ def main() -> None:
         label = "bord"  # by hand only the finger steps matter; reuse a flat-object plan
     if args.flow == "lid2":
         label = "lid"
-        if args.no_arm and args.cup_xy is None:
+        if args.no_arm and args.cup_xy is None and not (args.from_json or args.camera or args.bus):
             args.cup_xy = (0.30, -0.30)  # dummy: by hand only the order of the steps matters
-        if args.cup_xy is None and args.from_json is None:
-            raise SystemExit("--flow lid2: give the cup position with --cup-xy X Y")
-    if args.xy is None and (args.from_json is None or args.flow == "lid2"):
-        if not args.no_arm:
-            raise SystemExit("Give --xy X Y (or --from-json logs/objects.json)" if args.flow != "lid2"
-                             else "--flow lid2: give the lid position with --xy X Y (no lid detection yet)")
+    if args.no_arm and args.xy is None and not (args.from_json or args.camera or args.bus):
         args.xy = (0.40, -0.20)  # dummy position: only the order of the steps matters by hand
-
-    if args.table_z is None:
-        if args.from_json:
-            from vision.api import load_json
-
-            _objs = load_json(args.from_json)
-            args.table_z = float(_objs[0].table_z) if _objs else 0.0
-        else:
-            from vision.calibration import DEFAULT_CALIB, TableCalibration
-
-            args.table_z = float(TableCalibration.load(DEFAULT_CALIB).table_z) if DEFAULT_CALIB.exists() else 0.0
 
     cfg = ScrapeGraspConfig(surface_z_offset_m=args.hover_mm / 1000.0,
                             finger_end_pct=LID_CLOSE_PCT if args.flow in ("lid", "lid2") else 100.0,
                             finger_speed=LID2_CLOSE_SPEED if args.flow == "lid2" else 150.0)
-    target_args = SimpleNamespace(camera=None, from_json=args.from_json, object=label, xy=args.xy,
-                                  table_z=args.table_z, yaw_deg=args.yaw_deg, cup_xy=args.cup_xy)
+    objs = _acquire_objects(args)
+    if objs is not None:
+        # Fail fast if the requested object was not detected before connecting to the arm.
+        _build_plan(args, label, arm_xy=None, cfg=cfg, objs=objs)
 
     if args.no_arm:
-        run_by_hand(args, cfg, target_args)
+        run_by_hand(args, label, cfg, objs)
         return
 
     with connect(args.ip, args.sim, args.viewer) as robot:
@@ -230,7 +385,7 @@ def main() -> None:
         print_status(st)
 
         arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
-        plan = _load_target_from_args(target_args, arm_xy=arm_xy, cfg=cfg)
+        plan = _build_plan(args, label, arm_xy=arm_xy, cfg=cfg, objs=objs)
         if (args.flow == "cup") != isinstance(plan, CupGraspPlan) or (args.flow == "lid2") != isinstance(plan, LidOnCupPlan):
             raise SystemExit(f"Selected object {plan.label!r} does not match --flow {args.flow}")
         print()
@@ -270,11 +425,11 @@ def main() -> None:
                 gripper.disconnect()
 
 
-def run_by_hand(args, cfg, target_args) -> None:
+def run_by_hand(args, label: str, cfg, objs: list | None) -> None:
     """--no-arm: gripper over BLE (or persistent gripper_node), arm steps done by hand."""
     from robot.gripper_node import connect_gripper
 
-    plan = _load_target_from_args(target_args, arm_xy=None, cfg=cfg)
+    plan = _build_plan(args, label, arm_xy=None, cfg=cfg, objs=objs)
     gripper = None
     if not args.no_gripper:
         gripper = connect_gripper(args.gripper_name, sim=args.sim)

@@ -115,3 +115,9 @@ Measured object dimensions (cm):
   `coffee_cup` set-table target to `(0.24, -0.50)` with `--cup-standoff 0.06` so horizontal cup grasp/place
   and top-down lid-on-cup all pass Fairino FR3 IK, wired `FakeHalberdFingers` + `SceneObjectTracker` in
   `tasks/hard_code_per_object.py --sim`, and added a 1-click "Lid onto cup" preset in `ui/programs.py`.
+- 2026-12-04 09:56: wired live camera & IPC `perception_node` detections into `scripts/test_grasp_flow.py`
+  (`--camera`, `--bus`, `--seg`, `--conf`, `--frames`, `--workspace`, `--roi`/`--no-roi`) and removed the hardcoded
+  `--from-json logs/objects.json` from all `grasp_test` UI variants in `ui/programs.py`. In REAL mode it
+  automatically uses the running `perception_node` on the IPC bus (falling back to live `ObjectLocator("zed")` and
+  refreshing `logs/objects.json`), in SIM mode it uses `ObjectLocator("sim")` (auto-spawning the demo set if empty),
+  and `--xy` / `--from-json` still work as extra-arg overrides.
