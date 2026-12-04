@@ -95,8 +95,8 @@ def test_entire_control_flow_notices_spawned_objects_and_moves_them_in_sim(tmp_p
             # 2. Dynamically spawn onderleggertje + paper_plate + tilted paper_napkin + coffee_cup away from targets
             spawn_sim_object("onderleggertje", -0.24, -0.36)
             spawn_sim_object("paper_plate", -0.22, -0.56)
-            spawn_sim_object("paper_napkin", 0.26, -0.30, yaw=0.35)
-            spawn_sim_object("coffee_cup", 0.28, -0.52)
+            spawn_sim_object("paper_napkin", -0.08, -0.20, yaw=0.35)
+            spawn_sim_object("coffee_cup", -0.08, -0.45)
 
             # Control flow notices all 4 objects via vision.get_objects() and physically moves them in the simulator!
             moved = watch_and_move_objects(

@@ -125,8 +125,8 @@ LABEL_ALIASES: dict[str, str] = {
 DEFAULT_DEMO_SPAWNS: tuple[tuple[str, float, float, float | None], ...] = (
     ("onderleggertje", -0.24, -0.36, None),
     ("paper_plate", -0.22, -0.56, None),
-    ("paper_napkin", 0.26, -0.30, 0.35),
-    ("coffee_cup", 0.28, -0.52, None),
+    ("paper_napkin", -0.08, -0.20, 0.35),
+    ("coffee_cup", -0.08, -0.45, None),
 )
 
 

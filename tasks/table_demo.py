@@ -73,14 +73,19 @@ TOPIC_TASK_STATE = "task/state"
 # MAGIC NUMBERS: Set-table layout (robot base frame, metres & degrees)
 # Edit these coordinates on site after calibrating the table!
 # ===========================================================================
-PLATE_CENTER_XY = (0.05, -0.45)
+# Camera is at x ~ -0.66 looking along +X. The diner sits at the FAR side of the table (large +X) facing the camera
+# (facing -X), so the diner's right = +Y, left = -Y, and "top of the plate" (away from the diner) = towards the camera (-X).
+# Onderleggertje + plate stack in front of the diner, napkin to their right, cup to their left and past the top of the plate.
+# (= the old near-camera layout rotated by -90 deg around the plate.) x = 0.20 is ~3 cm inside the sim IK limit for the
+# stacked plate place (fails at x >= 0.24).
+PLATE_CENTER_XY = (0.20, -0.45)
 
 TABLE_SETTING_TARGETS: dict[str, ObjectPose] = {
     "onderleggertje": ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_plate":    ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
-    "paper_napkin":   ObjectPose(x=-0.16, y=-0.45, yaw=float(np.radians(90.0))),  # long side along Y
-    # Cup uses a horizontal wrist (310 mm flange+tool reaches forward), so r ~ 0.58-0.65 m is ideal.
-    "coffee_cup":     ObjectPose(x=0.18, y=-0.58),                                # horizontal side grasp
+    "paper_napkin":   ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1] + 0.21, yaw=0.0),  # diner's right, long side along X
+    # Cup uses a horizontal wrist (310 mm flange+tool reaches forward); diner's left, 13 cm past the plate towards the camera.
+    "coffee_cup":     ObjectPose(x=PLATE_CENTER_XY[0] - 0.13, y=PLATE_CENTER_XY[1] - 0.13),
 }
 
 # Exact order for setting the table; cleanup runs in the reverse order.
@@ -1026,9 +1031,24 @@ def main() -> None:
     bus_perception: BusPerceptionClient | None = None
     try:
         bus = connect_bus(args.bus_addr, name="table_demo", auto_start=bool(args.bus))
+        if args.bus and not bus.has_service(SERVICE_SCAN_OBJECTS):
+            # Give a just-launched perception_node a short window before failing clearly instead of hanging on gestures.
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not bus.has_service(SERVICE_SCAN_OBJECTS):
+                time.sleep(0.15)
+            if not bus.has_service(SERVICE_SCAN_OBJECTS) and not (args.camera or args.from_json or args.fake_detections):
+                bus.close()
+                raise SystemExit(
+                    "perception_node is not registered on the IPC bus ('vision/scan_objects' missing).\n"
+                    "Use `uv run python scripts/launch_demo.py"
+                    + (" --sim" if args.sim else "")
+                    + "` or start `scripts/perception_node.py` first."
+                )
         if args.bus or bus.has_service(SERVICE_SCAN_OBJECTS):
             bus_perception = BusPerceptionClient(bus, frames=args.frames)
             print("[table_demo] Connected to persistent perception_node on IPC bus.")
+    except SystemExit:
+        raise
     except Exception:
         if args.bus:
             raise
@@ -1039,7 +1059,7 @@ def main() -> None:
     if not args.camera and not args.from_json and not args.fake_detections and bus_perception is None:
         raise SystemExit("Provide --bus, --camera <spec>, --from-json <path>, or --fake-detections")
 
-    if args.sim and (args.camera == "sim" or args.spawn_preset):
+    if args.sim and (args.camera == "sim" or args.spawn_preset or args.bus):
         from sim.fairino.sim_objects import load_sim_objects, spawn_demo_set
 
         if args.spawn_preset or (not args.watch and not load_sim_objects()):
