@@ -80,6 +80,16 @@ class TerminalGesturePlaceholder:
         return self.wait_for_drop_xy(prompt)
 
 
+def _call_hook(fn) -> None:
+    """Run an arm hook (on_wake / on_idle); a failing move is reported, the dialogue keeps going."""
+    if fn is None:
+        return
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [Gesture] arm move failed: {exc}")
+
+
 class BusPerceptionClient:
     """Gesture & object client backed by the persistent `perception_node` on the IPC bus."""
 
@@ -89,6 +99,10 @@ class BusPerceptionClient:
         self.frames = max(1, int(frames))
         self.scan_timeout = scan_timeout
         self._last_hands: dict[str, Any] | None = self.bus.get_latest(TOPIC_HANDS)
+        # Arm hooks for the palm dialogue (set by table_demo AFTER the handshake): on_wake = open palm seen
+        # (arm to the listen pose), on_idle = back to idle (arm to its start pose). None = old behaviour.
+        self.on_wake = self.on_idle = None
+        self.listen_timeout = 6.0
         self.bus.subscribe(TOPIC_HANDS, self._on_hands)
 
     def _on_hands(self, data: dict[str, Any]) -> None:
@@ -169,11 +183,45 @@ class BusPerceptionClient:
             return None
         return float(h["palm_y"]), float(h["hand_size"])
 
+    def _wait_pose(self, poses: tuple[str, ...], timeout: float | None = None) -> dict | None:
+        try:
+            return self.bus.wait_for(TOPIC_GESTURES, lambda m: isinstance(m, dict) and m.get("pose") in poses,
+                                     timeout=timeout)
+        except TimeoutError:
+            return None
+
+    def _palm_dialogue(self, idle_prompt: str, listen_prompt: str, poses: tuple[str, ...]) -> dict:
+        """idle (arm home) -> OPEN PALM -> arm to listen pose -> one of ``poses`` (returned) or THUMBS DOWN /
+        timeout -> idle again."""
+        while True:
+            _call_hook(self.on_idle)
+            self._set_prompt(idle_prompt)
+            self._wait_pose(("open_palm",))
+            _call_hook(self.on_wake)
+            self._set_prompt(listen_prompt)
+            d = self._wait_pose(poses + ("thumbs_down",), timeout=self.listen_timeout)
+            if d is not None and d.get("pose") in poses:
+                return d
+            print("  [Gesture] Cancelled / timed out -> back to idle (show OPEN PALM to wake).")
+
     def wait_for_thumbs_up(self) -> None:
+        if self.on_wake is not None or self.on_idle is not None:
+            self._palm_dialogue("Show OPEN PALM to wake me", "THUMBS UP: start   THUMBS DOWN: cancel", ("thumbs_up",))
+            return
         self._set_prompt("Show THUMBS UP to start demo")
         self.bus.wait_for(TOPIC_GESTURES, lambda d: isinstance(d, dict) and d.get("pose") == "thumbs_up")
 
     def wait_for_gesture(self) -> GestureEvent:
+        if self.on_wake is not None or self.on_idle is not None:
+            while True:
+                d = self._palm_dialogue("Show OPEN PALM to wake me",
+                                        "THUMBS UP: clean up   POINT: pick an item   THUMBS DOWN: cancel",
+                                        ("thumbs_up", "point"))
+                if d.get("pose") == "thumbs_up":
+                    return GestureEvent(kind="thumbs_up")
+                xy = d.get("xy")
+                if isinstance(xy, (list, tuple)) and len(xy) >= 2:
+                    return GestureEvent(kind="point", xy=(float(xy[0]), float(xy[1])))
         self._set_prompt("POINT at item to move, or THUMBS UP to clean up")
         while True:
             d = self.bus.wait_for(
@@ -278,6 +326,8 @@ class VisionGestureSource:
         self.det = det
         self.hold = PoseHold(hold_time=hold_time)
         self.flow = GestureFlow()
+        self.on_wake = self.on_idle = None  # arm hooks, see BusPerceptionClient
+        self._awake = False
         self.mirror = mirror
         self.show = show
         self._win = "table_demo gestures (q/Esc to quit)"
@@ -433,10 +483,17 @@ class VisionGestureSource:
             for action in actions:
                 if action[0] == "nod":
                     print("  [Gesture] Awake! Show THUMBS UP or POINT (THUMBS DOWN to cancel).")
+                    if self.on_wake is not None:
+                        _call_hook(self.on_wake)
+                        self.flow._go("listening", time.perf_counter())  # listen timeout starts after the move
+                        self._awake = True
                 elif action[0] == "hover":
                     print(f"  [Gesture] Point locked ({self.flow.state} state).")
                 elif action[0] == "cancel":
                     print("  [Gesture] Cancelled / timed out -> back to idle (show OPEN PALM to wake).")
+                    if self._awake:  # only after a palm wake (not when a drop is cancelled while holding)
+                        self._awake = False
+                        _call_hook(self.on_idle)
                 if action[0] in want_actions:
                     return action, img.shape, depth_raw
 
@@ -468,19 +525,25 @@ class VisionGestureSource:
         """Robust wake + confirm: hold OPEN PALM to wake, then THUMBS UP to start setting the table."""
         self.flow.table_set = False
         self.flow._go("idle", time.perf_counter())
+        _call_hook(self.on_idle)
         while True:
             action, _, _ = self._step_dialogue({"set_table", "hover"})
             if action[0] == "set_table":
+                self._awake = False
                 self.flow.done(time.perf_counter())
                 return
             self.flow._go("idle", time.perf_counter())
+            self._awake = False
+            _call_hook(self.on_idle)
 
     def wait_for_gesture(self) -> GestureEvent:
         """Robust wake + command: hold OPEN PALM to wake, then THUMBS UP (cleanup) or POINT (pick item)."""
         self.flow.table_set = True
         self.flow._go("idle", time.perf_counter())
+        _call_hook(self.on_idle)
         while True:
             action, shape, depth_raw = self._step_dialogue({"clear_table", "hover"})
+            self._awake = False
             if action[0] == "clear_table":
                 self.flow.done(time.perf_counter())
                 return GestureEvent(kind="thumbs_up")
@@ -488,6 +551,7 @@ class VisionGestureSource:
             if xy is not None:
                 return GestureEvent(kind="point", xy=xy)
             self.flow._go("idle", time.perf_counter())
+            _call_hook(self.on_idle)
 
     def wait_for_drop_xy(self) -> tuple[float, float] | None:
         """After grabbing: POINT destination -> THUMBS UP to confirm (THUMBS DOWN / OPEN PALM / timeout cancels)."""

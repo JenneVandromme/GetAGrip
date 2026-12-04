@@ -300,6 +300,36 @@ def find_closest_object(
 PARK_POSE = Path(__file__).resolve().parents[1] / "poses" / "park.json"
 
 
+def attach_palm_listen(robot, gestures, q_home, *, listen_pose: str = "listen", sim: bool = False,
+                       cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
+    """Palm dialogue arm moves: OPEN PALM -> arm to ``poses/<listen_pose>.json`` (towards the person), back to idle
+    (cancel / thumbs down / timeout / start of every wait) -> arm to ``q_home`` (where the program started).
+    Call this AFTER the handshake: the handshake's own open palm must not move the arm here."""
+    if not hasattr(gestures, "on_wake"):
+        return
+    from tasks.hard_code_per_object import _wait_move
+    from tasks.handshake import resolve_offer_joints
+
+    q_listen = None
+    try:  # same >= 10 deg joint-limit check as the handshake pose
+        q_listen = resolve_offer_joints(robot, robot.robot, offer_pose=listen_pose, sim=sim)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [Gesture] no listen pose ({exc}); open palm won't move the arm.")
+    q_home = np.asarray(q_home, float)
+
+    def go(q, what: str) -> None:
+        if q is None:
+            return
+        if float(np.max(np.abs(np.asarray(robot.get_joint_configuration()) - q))) < np.radians(0.5):
+            return  # already there
+        print(f"  [Gesture] arm -> {what}")
+        _wait_move(robot.move_to_joint_configuration(np.asarray(q), joint_speed=cfg.joint_speed), what,
+                   cfg.move_timeout_s)
+
+    gestures.on_wake = lambda: go(q_listen, f"listen pose ({listen_pose})")
+    gestures.on_idle = lambda: go(q_home, "start pose")
+
+
 def make_park_fn(robot, cfg: ScrapeGraspConfig) -> Callable[[], None] | None:
     """MoveJ to poses/park.json (arm out of the camera view) before every rescan; None if no robot / no pose."""
     if robot is None:
@@ -927,6 +957,9 @@ def main() -> None:
                    help="with --sim: reset/spawn the 4-object challenge set on the simulated table before starting")
     p.add_argument("--handshake", action="store_true", help="start with open-palm handshake in drag mode")
     p.add_argument("--offer-pose", default="handshake", help="poses/<name>.json for --handshake (default handshake)")
+    p.add_argument("--listen-pose", default="listen",
+                   help="poses/<name>.json: OPEN PALM moves the arm here, idle goes back to the start pose "
+                        "(record: scripts/fairino_teach.py record listen --drag; 'none' = off)")
     p.add_argument("--shake-timeout", type=float, default=20.0, help="seconds without shake before returning (default 20)")
     p.add_argument("--payload", type=float, default=None, help="gripper mass [kg] for --handshake drag mode")
     p.add_argument("--cog", type=float, nargs=3, default=[0.0, 0.0, 50.0], help="payload CoM [mm] from flange")
@@ -1119,6 +1152,7 @@ def main() -> None:
                 SceneObjectTracker(None, float(preview_objs[0].table_z)).set_all_resting(preview_poses)
 
             with armed(sdk, args.speed, gripper):
+                q_home = np.asarray(robot.get_joint_configuration())  # idle pose = where the program started
                 if args.handshake:
                     from tasks.handshake import run_handshake
 
@@ -1134,6 +1168,8 @@ def main() -> None:
                         cog=args.cog,
                         friction=args.friction,
                     )
+                if gestures is not None and args.listen_pose != "none":
+                    attach_palm_listen(robot, gestures, q_home, listen_pose=args.listen_pose, sim=args.sim, cfg=cfg)
                 if args.watch:
                     watch_and_move_objects(
                         robot, gripper, get_objects, poll_interval_s=args.watch_interval, cfg=cfg, bus=bus
