@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from ipc.bus import Bus, connect_bus
 from robot.halberd_gripper import CLOSED, DEFAULT_NAME, OPEN, HalberdFingers, _check
@@ -31,6 +31,11 @@ class SimGripperBackend:
         self._left = OPEN
         self._right = OPEN
         self.speed = 150.0
+        self.effort = 40.0
+        self._sim_tof_mm: float = 180.0
+        self._sim_pressure_v: float = 2.80
+        self._grasped = False
+        self.is_connected = True
 
     @property
     def left(self) -> float:
@@ -75,6 +80,58 @@ class SimGripperBackend:
         self.open(wait=True)
         self.set_both(50.0, 50.0, wait)
 
+    def move_pose(self, pose_name: str, wait: bool = True) -> None:
+        presets = {
+            "open": (0.0, 0.0),
+            "closed": (100.0, 100.0),
+            "cup": (50.0, 50.0),
+            "lid": (52.0, 52.0),
+            "handshake": (35.0, 35.0),
+            "release_wiggle": (0.0, 0.0),
+            "grasp_gentle": (50.0, 50.0),
+        }
+        if pose_name not in presets:
+            raise ValueError(f"Unknown simulated pose {pose_name!r}")
+        l, r = presets[pose_name]
+        self._grasped = pose_name in ("cup", "lid", "closed", "grasp_gentle", "handshake")
+        self._sim_pressure_v = 2.10 if self._grasped else 2.80
+        self._sim_tof_mm = 32.0 if self._grasped else 180.0
+        self.set_both(l, r, wait=wait)
+
+    def release_wiggle(self, wait: bool = True) -> None:
+        self._grasped = False
+        self._sim_pressure_v = 2.80
+        self._sim_tof_mm = 180.0
+        self.set_both(0.0, 0.0, wait=wait)
+
+    def grasp_gentle(self, effort_pct: float = 40.0, wait: bool = True) -> None:
+        self.effort = _check(effort_pct)
+        self._grasped = True
+        self._sim_pressure_v = max(0.5, 2.80 - 0.015 * self.effort)
+        self._sim_tof_mm = 28.0
+        self.set_both(50.0, 50.0, wait=wait)
+
+    def handshake_grip(self, wait: bool = True) -> None:
+        self.move_pose("handshake", wait=wait)
+
+    def set_effort(self, percent: float, finger: int | None = None) -> None:
+        self.effort = _check(percent)
+
+    @property
+    def sensors(self) -> dict[str, float]:
+        return {"tof": self._sim_tof_mm, "pressure": self._sim_pressure_v}
+
+    @property
+    def tof_mm(self) -> float | None:
+        return self._sim_tof_mm
+
+    @property
+    def pressure_v(self) -> float | None:
+        return self._sim_pressure_v
+
+    def is_grasped(self) -> bool:
+        return self._grasped
+
     def set_speed(self, percent_per_s: float, finger: int | None = None) -> None:
         if percent_per_s <= 0:
             raise ValueError("speed must be > 0")
@@ -95,26 +152,105 @@ class SimGripperBackend:
     def _emit_telemetry(self) -> None:
         from ui.telemetry import send
 
-        send({"fingers": {"left": self._left, "right": self._right}})
+        send({
+            "fingers": {"left": self._left, "right": self._right},
+            "gripper_sensors": self.sensors,
+            "grasped": self._grasped,
+        })
 
 
 class GripperNode:
-    """Wraps a `HalberdFingers` (or `SimGripperBackend`) and serves it on the IPC bus."""
+    """Wraps a `HalberdFingers` (or `SimGripperBackend`) and serves it on the IPC bus with optional auto-reconnect."""
 
-    def __init__(self, gripper: Any, bus: Bus, *, name: str = DEFAULT_NAME) -> None:
+    def __init__(
+        self,
+        gripper: Any,
+        bus: Bus,
+        *,
+        name: str = DEFAULT_NAME,
+        reconnect_fn: Callable[[], Any] | None = None,
+    ) -> None:
         self.gripper = gripper
         self.bus = bus
         self.name = name
+        self._reconnect_fn = reconnect_fn
         self._lock = threading.Lock()
+        self._reconnecting = False
+        self._reconnect_attempts = 0
+        self._connected = gripper is not None and bool(getattr(gripper, "is_connected", True))
         self.bus.register_service(SERVICE_GRIPPER_CMD, self._handle_cmd)
         self.publish_state()
 
+    def _is_hw_connected(self) -> bool:
+        if self.gripper is None:
+            return False
+        return bool(getattr(self.gripper, "is_connected", True))
+
+    def try_reconnect(self) -> bool:
+        """Attempt to reconnect BLE gripper via `reconnect_fn` when disconnected. Returns True if connected."""
+        if self._is_hw_connected():
+            self._connected = True
+            return True
+        if self._reconnect_fn is None:
+            self._connected = False
+            return False
+        with self._lock:
+            if self._is_hw_connected():
+                self._connected = True
+                return True
+            self._reconnecting = True
+            self._reconnect_attempts += 1
+            old = self.gripper
+        try:
+            if old is not None:
+                try:
+                    old.disconnect()
+                except Exception:
+                    pass
+            new_g = self._reconnect_fn()
+            with self._lock:
+                self.gripper = new_g
+                self._connected = True
+                self._reconnecting = False
+                self._reconnect_attempts = 0
+            print(f"[gripper_node] Reconnected to {self.name}!")
+            self.publish_state()
+            return True
+        except Exception as exc:
+            with self._lock:
+                self._connected = False
+                self._reconnecting = False
+            print(f"[gripper_node] Reconnect attempt #{self._reconnect_attempts} failed: {exc}")
+            self.publish_state()
+            return False
+
     def state_dict(self) -> dict[str, Any]:
+        g = self.gripper
+        connected = self._is_hw_connected()
+        self._connected = connected
+        if not connected or g is None:
+            return {
+                "name": self.name,
+                "connected": False,
+                "reconnecting": self._reconnecting,
+                "left": 0.0,
+                "right": 0.0,
+                "moving": False,
+                "grasped": False,
+                "sensors": {},
+                "ts": time.time(),
+            }
+        sensors = dict(getattr(g, "sensors", {}) or {})
+        grasped = bool(g.is_grasped()) if hasattr(g, "is_grasped") and callable(g.is_grasped) else False
         return {
             "name": self.name,
-            "left": float(self.gripper.left),
-            "right": float(self.gripper.right),
-            "moving": bool(self.gripper.is_moving()) if hasattr(self.gripper, "is_moving") else False,
+            "connected": True,
+            "reconnecting": False,
+            "left": float(g.left),
+            "right": float(g.right),
+            "moving": bool(g.is_moving()) if hasattr(g, "is_moving") and callable(g.is_moving) else False,
+            "grasped": grasped,
+            "sensors": sensors,
             "ts": time.time(),
         }
 
@@ -127,37 +263,55 @@ class GripperNode:
         params = params or {}
         op = str(params.get("op") or "status")
         wait = bool(params.get("wait", True))
+        if op == "status":
+            return self.state_dict()
+        if not self._is_hw_connected() and self._reconnect_fn is not None:
+            self.try_reconnect()
         with self._lock:
-            if op == "status":
-                return self.state_dict()
-            if op == "set_both":
-                self.gripper.set_both(float(params["left"]), float(params["right"]), wait=wait)
-            elif op == "set_left":
-                self.gripper.set_left(float(params["percent"]), wait=wait)
-            elif op == "set_right":
-                self.gripper.set_right(float(params["percent"]), wait=wait)
-            elif op == "open":
-                self.gripper.open(wait=wait)
-            elif op == "close":
-                self.gripper.close(wait=wait)
-            elif op == "grab_cup":
-                self.gripper.grab_cup(wait=wait)
-            elif op == "open_left":
-                self.gripper.open_left(wait=wait)
-            elif op == "close_left":
-                self.gripper.close_left(wait=wait)
-            elif op == "open_right":
-                self.gripper.open_right(wait=wait)
-            elif op == "close_right":
-                self.gripper.close_right(wait=wait)
-            elif op == "set_speed":
-                self.gripper.set_speed(float(params["speed"]), finger=params.get("finger"))
-            elif op == "stop":
-                self.gripper.stop()
-            elif op == "identify":
-                self.gripper.identify()
-            else:
-                raise ValueError(f"Unknown gripper command op={op!r}")
+            if not self._is_hw_connected() or self.gripper is None:
+                raise RuntimeError(f"Gripper {self.name!r} is disconnected (auto-reconnect pending)")
+            try:
+                if op == "set_both":
+                    self.gripper.set_both(float(params["left"]), float(params["right"]), wait=wait)
+                elif op == "set_left":
+                    self.gripper.set_left(float(params["percent"]), wait=wait)
+                elif op == "set_right":
+                    self.gripper.set_right(float(params["percent"]), wait=wait)
+                elif op == "open":
+                    self.gripper.open(wait=wait)
+                elif op == "close":
+                    self.gripper.close(wait=wait)
+                elif op == "grab_cup":
+                    self.gripper.grab_cup(wait=wait)
+                elif op == "open_left":
+                    self.gripper.open_left(wait=wait)
+                elif op == "close_left":
+                    self.gripper.close_left(wait=wait)
+                elif op == "open_right":
+                    self.gripper.open_right(wait=wait)
+                elif op == "close_right":
+                    self.gripper.close_right(wait=wait)
+                elif op == "move_pose":
+                    self.gripper.move_pose(str(params["pose"]), wait=wait)
+                elif op == "release_wiggle":
+                    self.gripper.release_wiggle(wait=wait)
+                elif op == "grasp_gentle":
+                    self.gripper.grasp_gentle(float(params.get("effort", 40.0)), wait=wait)
+                elif op == "handshake_grip":
+                    self.gripper.handshake_grip(wait=wait)
+                elif op == "set_speed":
+                    self.gripper.set_speed(float(params["speed"]), finger=params.get("finger"))
+                elif op == "set_effort":
+                    self.gripper.set_effort(float(params["effort"]), finger=params.get("finger"))
+                elif op == "stop":
+                    self.gripper.stop()
+                elif op == "identify":
+                    self.gripper.identify()
+                else:
+                    raise ValueError(f"Unknown gripper command op={op!r}")
+            except Exception:
+                self._connected = self._is_hw_connected()
+                raise
             return self.publish_state()
 
 
@@ -219,6 +373,43 @@ class BusGripperClient:
 
     def grab_cup(self, wait: bool = True) -> None:
         self._cmd("grab_cup", wait=wait)
+
+    def move_pose(self, pose_name: str, wait: bool = True) -> None:
+        self._cmd("move_pose", pose=pose_name, wait=wait)
+
+    def release_wiggle(self, wait: bool = True) -> None:
+        self._cmd("release_wiggle", wait=wait)
+
+    def grasp_gentle(self, effort_pct: float = 40.0, wait: bool = True) -> None:
+        self._cmd("grasp_gentle", effort=_check(effort_pct), wait=wait)
+
+    def handshake_grip(self, wait: bool = True) -> None:
+        self._cmd("handshake_grip", wait=wait)
+
+    def set_effort(self, percent: float, finger: int | None = None) -> None:
+        self._cmd("set_effort", effort=_check(percent), finger=finger)
+
+    @property
+    def sensors(self) -> dict[str, float]:
+        s = self._cached.get("sensors")
+        return dict(s) if isinstance(s, dict) else {}
+
+    @property
+    def tof_mm(self) -> float | None:
+        val = self.sensors.get("tof")
+        return None if (val is None or val < 0.0) else float(val)
+
+    @property
+    def pressure_v(self) -> float | None:
+        val = self.sensors.get("pressure")
+        return None if val is None else float(val)
+
+    @property
+    def is_connected(self) -> bool:
+        return bool(self._cached.get("connected", True))
+
+    def is_grasped(self) -> bool:
+        return bool(self._cached.get("grasped", False))
 
     def set_left(self, percent: float, wait: bool = True) -> None:
         self._cmd("set_left", percent=_check(percent), wait=wait)
@@ -298,29 +489,56 @@ def main() -> None:
     p.add_argument("--address", default=None, help="optional explicit BLE MAC/UUID address")
     p.add_argument("--sim", action="store_true", help="run with a simulated in-memory gripper (no BLE hardware)")
     p.add_argument("--bus", default=None, help="bus address host:port (default 127.0.0.1:7667)")
-    p.add_argument("--hz", type=float, default=2.0, help="heartbeat state publish rate [Hz] (default 2.0)")
+    p.add_argument("--hz", type=float, default=5.0, help="heartbeat state/sensor publish rate [Hz] (default 5.0)")
+    p.add_argument("--no-reconnect", action="store_true", help="disable automatic BLE reconnection on drop")
     args = p.parse_args()
 
+    reconnect_fn: Callable[[], Any] | None = None
     if args.sim:
         gripper: Any = SimGripperBackend(name=args.name)
         print(f"[gripper_node] Using simulated gripper ({args.name})")
     else:
+        def _connect_ble():
+            return HalberdFingers.connect(name=args.name, address=args.address)
+
+        if not args.no_reconnect:
+            reconnect_fn = _connect_ble
         print(f"[gripper_node] Scanning for {args.name} over BLE...")
-        gripper = HalberdFingers.connect(name=args.name, address=args.address)
-        print(f"[gripper_node] Connected to {args.name}: left={gripper.left:.0f}%, right={gripper.right:.0f}%")
+        try:
+            gripper = _connect_ble()
+            print(f"[gripper_node] Connected to {args.name}: left={gripper.left:.0f}%, right={gripper.right:.0f}%")
+        except Exception as exc:
+            if args.no_reconnect:
+                raise
+            print(f"[gripper_node] Initial BLE connect failed ({exc}); staying online and retrying automatically...")
+            gripper = None
 
     try:
         with connect_bus(args.bus, name="gripper_node") as bus:
-            node = GripperNode(gripper, bus, name=args.name)
+            node = GripperNode(gripper, bus, name=args.name, reconnect_fn=reconnect_fn)
             print(f"[gripper_node] Serving {SERVICE_GRIPPER_CMD!r} and publishing {TOPIC_GRIPPER_STATE!r} (Ctrl+C to stop)")
-            period = 1.0 / max(args.hz, 0.1)
+            period = 1.0 / max(args.hz, 0.2)
+            backoff = 1.0
+            last_reconnect = 0.0
             while True:
                 time.sleep(period)
-                node.publish_state()
+                st = node.publish_state()
+                if not st.get("connected", True) and reconnect_fn is not None:
+                    now = time.monotonic()
+                    if now - last_reconnect >= backoff:
+                        last_reconnect = now
+                        if node.try_reconnect():
+                            backoff = 1.0
+                        else:
+                            backoff = min(backoff * 1.6, 5.0)
     except KeyboardInterrupt:
         print("\n[gripper_node] Stopping...")
     finally:
-        gripper.disconnect()
+        if node.gripper is not None:
+            try:
+                node.gripper.disconnect()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

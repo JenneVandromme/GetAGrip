@@ -93,6 +93,16 @@ SIM_OBJECT_SPECS: dict[str, SimObjectSpec] = {
         bgr=(245, 210, 90),
         bottom_diameter=0.047,
     ),
+    "lid": SimObjectSpec(
+        label="lid",
+        shape="cylinder",
+        length=0.075,
+        width=0.075,
+        height=0.012,
+        is_round=True,
+        rgba=(0.94, 0.96, 1.0, 1.0),
+        bgr=(245, 240, 235),
+    ),
 }
 
 LABEL_ALIASES: dict[str, str] = {
@@ -107,6 +117,8 @@ LABEL_ALIASES: dict[str, str] = {
     "paper_napkin": "paper_napkin",
     "cup": "coffee_cup",
     "coffee_cup": "coffee_cup",
+    "lid": "lid",
+    "deksel": "lid",
 }
 
 # Non-overlapping scattered start layout on the Fairino table (away from TABLE_SETTING_TARGETS)
@@ -310,11 +322,13 @@ def _resting_z_top(
     others: list[SimObject],
     exclude_id: str | None = None,
 ) -> float:
-    """Compute top-surface Z [m] when resting at (x, y), stacking on any flat object underneath."""
+    """Compute top-surface Z [m] when resting at (x, y), stacking on flat objects (and cup rim for lid)."""
     base_z = float(table_z)
     pt = (float(x), float(y))
     for o in others:
-        if o.id == exclude_id or o.held or o.label == "coffee_cup":
+        if o.id == exclude_id or o.held:
+            continue
+        if o.label == "coffee_cup" and spec.label != "lid":
             continue
         ox, oy, oz_top = (float(v) for v in o.T_base_obj[:3, 3])
         fp = make_footprint(o.label, ox, oy, o.visual_yaw)
@@ -477,6 +491,19 @@ def spawn_demo_set(
     save_sim_objects(objs, path)
     _notify_telemetry(objs)
     return objs
+
+
+def spawn_barista_set(
+    path: str | Path | None = None,
+    *,
+    lid_xy: tuple[float, float] = (0.05, -0.32),
+    cup_xy: tuple[float, float] = (0.14, -0.44),
+) -> list[SimObject]:
+    """Spawn all 4 standard objects plus a cup ``lid`` positioned within both horizontal-cup and lid-on-cup IK."""
+    objs = spawn_demo_set(path=path, scatter=False)
+    spawn_sim_object("coffee_cup", cup_xy[0], cup_xy[1], path=path, replace_label=True)
+    spawn_sim_object("lid", lid_xy[0], lid_xy[1], path=path, replace_label=True)
+    return load_sim_objects(path)
 
 
 def remove_sim_object(id_or_label: str, path: str | Path | None = None) -> list[SimObject]:
@@ -687,6 +714,15 @@ class SimGraspTracker:
                 d_tips = float(np.hypot(b_mid[0] - ox, b_mid[1] - oy))
                 z_ok = (oz_bot - 0.02) <= b_mid[2] <= (oz_top + 0.035)
                 if z_ok and min(d_side, d_tips) <= 0.055:
+                    self._attach(obj, T_base_tcp)
+                    break
+            elif obj.label == "lid":
+                # Centred top-down lid pinch around LID_CLOSE_PCT (~52 %)
+                if not (45.0 <= avg_pct <= 75.0):
+                    continue
+                d_tips = float(np.hypot(b_mid[0] - ox, b_mid[1] - oy))
+                z_ok = (oz_bot - 0.025) <= b_mid[2] <= (oz_top + 0.035)
+                if z_ok and d_tips <= 0.045:
                     self._attach(obj, T_base_tcp)
                     break
             else:

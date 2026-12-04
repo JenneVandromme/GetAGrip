@@ -9,6 +9,12 @@ from typing import Callable
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from tasks.collision_planner import (
+    TableObstacle,
+    obstacles_from_poses,
+    rank_cup_approach_dirs,
+    rank_scrape_outward_dirs,
+)
 from tasks.hard_code_per_object import (
     BORD_DIAMETER_M,
     CUP_DIAMETER_BOTTOM_M,
@@ -248,13 +254,57 @@ def _resolve_reachable_grasp_plan(
     to_pose: ObjectPose | None,
     place_stack_z_m: float,
     cfg: ScrapeGraspConfig,
+    obstacles: list[TableObstacle] | None = None,
 ):
-    """Plan grasp (+ optional paired place check), trying alternate approach directions if default hits IK limits."""
-    grasp_plan = plan_object_grasp(
-        canon, from_pose.xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg
-    )
+    """Plan grasp (+ optional paired place check), ranking obstacle-free approach angles and falling back on IK limits."""
+    obs = list(obstacles or [])
+
+    if canon == "coffee_cup":
+        c_xy = from_pose.xy
+        r_norm = float(np.linalg.norm(c_xy))
+        r_dir = c_xy / r_norm if r_norm > 1e-6 else np.array([0.0, -1.0])
+        perp = np.array([-r_dir[1], r_dir[0]])
+        raw_dirs = [
+            r_dir,
+            np.array([0.0, -1.0]),
+            perp,
+            -perp,
+            np.array([1.0, 0.0]),
+            np.array([-1.0, 0.0]),
+            np.array([0.7071, -0.7071]),
+            np.array([-0.7071, -0.7071]),
+            -r_dir,
+        ]
+        ranked_dirs = rank_cup_approach_dirs(c_xy, raw_dirs, obs, cfg) if obs else raw_dirs
+        candidates = [plan_cup_grasp(c_xy, table_z, approach_dir=d, cfg=cfg) for d in ranked_dirs]
+    else:
+        c_xy = from_pose.xy
+        if obs:
+            ranked_out = rank_scrape_outward_dirs(canon, c_xy, from_pose.yaw, arm_xy, obs, cfg)
+            candidates = [
+                plan_object_grasp(
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=c_xy + 0.35 * u, stack_z_m=stack_z_m, cfg=cfg
+                )
+                for u in ranked_out
+            ]
+        else:
+            alt_arms = ([arm_xy] if arm_xy is not None else [None]) + (
+                [2.0 * c_xy - arm_xy] if arm_xy is not None else []
+            ) + [c_xy + np.array([dx, dy]) for dx, dy in ((0.0, 0.3), (0.0, -0.3), (0.3, 0.0), (-0.3, 0.0))]
+            candidates = [
+                plan_object_grasp(
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=axy, stack_z_m=stack_z_m, cfg=cfg
+                )
+                for axy in alt_arms
+            ]
+
+    if not candidates:
+        candidates = [
+            plan_object_grasp(canon, from_pose.xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg)
+        ]
+
     if not _supports_reachability(robot):
-        return grasp_plan, None
+        return candidates[0], None
 
     def _valid(gp) -> tuple[np.ndarray | None, list[str]]:
         qf, iss = check_plan_reachability(robot, gp)
@@ -279,43 +329,15 @@ def _resolve_reachable_grasp_plan(
                 q_seed = q_mid
         return qf, []
 
-    q_first, issues = _valid(grasp_plan)
-    if not issues:
-        return grasp_plan, q_first
+    first_issues: list[str] = []
+    for i, cand in enumerate(candidates):
+        qf, iss = _valid(cand)
+        if not iss:
+            return cand, qf
+        if i == 0:
+            first_issues = iss
 
-    if canon == "coffee_cup":
-        c_xy = from_pose.xy
-        r_norm = float(np.linalg.norm(c_xy))
-        r_dir = c_xy / r_norm if r_norm > 1e-6 else np.array([0.0, -1.0])
-        perp = np.array([-r_dir[1], r_dir[0]])
-        for adir in (
-            np.array([0.0, -1.0]),
-            perp,
-            -perp,
-            np.array([1.0, 0.0]),
-            np.array([-1.0, 0.0]),
-            np.array([0.7071, -0.7071]),
-            np.array([-0.7071, -0.7071]),
-            -r_dir,
-        ):
-            cand = plan_cup_grasp(c_xy, table_z, approach_dir=adir, cfg=cfg)
-            qf, c_iss = _valid(cand)
-            if not c_iss:
-                return cand, qf
-    else:
-        c_xy = from_pose.xy
-        alt_arms = ([2.0 * c_xy - arm_xy] if arm_xy is not None else []) + [
-            c_xy + np.array([dx, dy]) for dx, dy in ((0.0, 0.3), (0.0, -0.3), (0.3, 0.0), (-0.3, 0.0))
-        ]
-        for alt_xy in alt_arms:
-            cand = plan_object_grasp(
-                canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=alt_xy, stack_z_m=stack_z_m, cfg=cfg
-            )
-            qf, c_iss = _valid(cand)
-            if not c_iss:
-                return cand, qf
-
-    raise RuntimeError("Plan failed IK/joint-limit check: " + "; ".join(issues))
+    raise RuntimeError("Plan failed IK/joint-limit check: " + "; ".join(first_issues))
 
 
 def grab_object(
@@ -332,6 +354,7 @@ def grab_object(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
+    obstacles: dict[str, ObjectPose] | list[TableObstacle] | None = None,
 ):
     """Grab one object from ``from_pose`` and lift it up (flat scrape or horizontal cup grasp)."""
     canon = canonical_label(label)
@@ -339,16 +362,25 @@ def grab_object(
         print(f"  [Placeholder] Grabbing '{canon}' is not implemented yet — skipping.")
         return None
 
+    obs_list = (
+        obstacles_from_poses(obstacles, exclude_label=canon)
+        if isinstance(obstacles, dict)
+        else list(obstacles or [])
+    )
+
     arm_xy = None if dry_run else np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
     if dry_run:
-        grasp_plan = plan_object_grasp(
+        grasp_plan, _ = _resolve_reachable_grasp_plan(
+            None,
             canon,
-            from_pose.xy,
+            from_pose,
             table_z,
-            yaw=from_pose.yaw,
             arm_xy=arm_xy,
             stack_z_m=stack_z_m,
+            to_pose=to_pose,
+            place_stack_z_m=place_stack_z_m,
             cfg=cfg,
+            obstacles=obs_list,
         )
         print(f"  [Dry-run] Grab {canon} from ({from_pose.x:+.3f}, {from_pose.y:+.3f}):")
         print_plan(grasp_plan, cfg)
@@ -364,6 +396,7 @@ def grab_object(
         to_pose=to_pose,
         place_stack_z_m=place_stack_z_m,
         cfg=cfg,
+        obstacles=obs_list,
     )
     on_grasped = (lambda: scene_tracker.attach(canon, from_pose, stack_z_m=stack_z_m)) if scene_tracker is not None else None
     execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first, on_grasped=on_grasped)
@@ -421,16 +454,23 @@ def move_object(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
+    obstacles: dict[str, ObjectPose] | list[TableObstacle] | None = None,
     grab_fn: Callable = grab_object,
     drop_fn: Callable = drop_held_object,
 ) -> bool:
     """Grab ``label`` at ``from_pose`` and drop it at ``to_pose``. Returns True if moved, False if skipped."""
-    grasp_plan = grab_fn(
-        robot, gripper, label, from_pose, table_z,
-        stack_z_m=pick_stack_z_m, to_pose=to_pose, place_stack_z_m=place_stack_z_m,
-        cfg=cfg, close_fn=close_fn, dry_run=dry_run,
-        scene_tracker=scene_tracker,
-    )
+    grab_kw: dict = {
+        "stack_z_m": pick_stack_z_m,
+        "to_pose": to_pose,
+        "place_stack_z_m": place_stack_z_m,
+        "cfg": cfg,
+        "close_fn": close_fn,
+        "dry_run": dry_run,
+        "scene_tracker": scene_tracker,
+    }
+    if obstacles is not None:
+        grab_kw["obstacles"] = obstacles
+    grasp_plan = grab_fn(robot, gripper, label, from_pose, table_z, **grab_kw)
     if grasp_plan is None:
         return False
     drop_fn(

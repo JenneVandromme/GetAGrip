@@ -39,6 +39,7 @@ PROTOTYPES = {
     "paper_plate": {"area": 0.0257, "aspect": 1.0, "circ": 0.90, "height": 0.02, "chroma": 25.0},
     "paper_napkin": {"area": 0.0203, "aspect": 1.91, "circ": 0.71, "height": 0.004, "chroma": 12.0},
     "onderleggertje": {"area": 0.0278, "aspect": 1.0, "circ": 0.90, "height": 0.002, "chroma": 2.0},
+    "lid": {"area": 0.0044, "aspect": 1.02, "circ": 0.90, "height": 0.012, "chroma": 4.0},
 }
 # Physically plausible top height above the table [m] per label. A YOLOE label outside its range is replaced by the
 # nearest prototype among the labels that fit (YOLOE calls lace doilies "plate" at 640 px; depth settles it).
@@ -47,6 +48,7 @@ HEIGHT_RANGE = {
     "paper_plate": (0.012, 0.06),
     "paper_napkin": (0.0, 0.03),
     "onderleggertje": (0.0, 0.012),
+    "lid": (0.006, 0.030),
 }
 # Distance scales per feature (log area, aspect, circularity, height, chroma).
 FEATURE_SCALE = np.array([0.35, 0.25, 0.06, 0.012, 6.0])
@@ -173,6 +175,31 @@ class Locator:
             if d is not None:
                 out.append(d)
         return sorted(out, key=lambda d: -d.area_m2)
+
+    def locate_multiframe(
+        self,
+        frames: list[tuple[np.ndarray, np.ndarray]],
+        K,
+        *,
+        min_hits: int = 2,
+        match_radius_m: float = 0.06,
+    ) -> list[Detection]:
+        """Run `locate()` across multiple `(bgr, depth)` frames and return temporally filtered detections."""
+        from vision.tracker import TemporalObjectTracker
+
+        if not frames:
+            return []
+        if len(frames) == 1:
+            return self.locate(frames[0][0], frames[0][1], K)
+        tracker = TemporalObjectTracker(
+            match_radius_m=match_radius_m,
+            min_hits=min(min_hits, len(frames)),
+            max_misses=len(frames),
+            window=len(frames),
+        )
+        for idx, (bgr, depth) in enumerate(frames):
+            tracker.update(self.locate(bgr, depth, K), ts=float(idx))
+        return tracker.confirmed_detections()
 
     def measure(self, m, label, score, lab, P, plane_xy, hgt) -> Detection | None:
         """Robot-frame footprint, centre, axes, height of one object mask."""

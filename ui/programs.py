@@ -195,6 +195,33 @@ PROGRAMS = [
         "placeholder": "spawn coffee_cup 0.22 -0.48",
     },
     {
+        "id": "preflight", "title": "Morning preflight check", "category": "Dev", "script": "scripts/morning_preflight.py",
+        "robot": True,
+        "about": "Read-only Day-2 readiness audit: offline assets, poses/calibrations, IPC bus nodes, and full SET_ORDER + lid IK validation.",
+        "variants": [
+            {"label": "Full check (with IK)", "args": []},
+            {"label": "Quick (files + bus only)", "args": ["--skip-ik"]},
+        ],
+    },
+    {
+        "id": "vision_bench", "title": "Vision depth-noise bench", "category": "Vision", "script": "scripts/vision_replay_bench.py",
+        "robot": False,
+        "about": "Offline depth-noise stress test of vision.locate.Locator + inspection of recorded ZED venue clips (writes logs/vision_bench_report.md).",
+        "variants": [
+            {"label": "Run benchmark", "args": ["--trials", "3"]},
+        ],
+    },
+    {
+        "id": "mjpeg_hud", "title": "Camera MJPEG HUD server", "category": "Vision", "script": "scripts/perception_mjpeg.py",
+        "robot": False,
+        "about": "Lightweight browser-viewable MJPEG stream at http://127.0.0.1:8770/stream.mjpg with live IPC bus phase overlay.",
+        "variants": [
+            {"label": "Sim overhead", "args": ["--camera", "sim", "--port", "8770"]},
+            {"label": "Laptop cam", "args": ["--camera", "0", "--port", "8770"]},
+            {"label": "ZED live", "args": ["--camera", "zed", "--port", "8770"]},
+        ],
+    },
+    {
         "id": "tests", "title": "Test suite", "category": "Dev", "module": "pytest",
         "robot": False,
         "about": "All unit tests (no hardware needed).",

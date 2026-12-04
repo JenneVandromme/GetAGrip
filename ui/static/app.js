@@ -1,6 +1,7 @@
 // G.R.I.P. control UI. Talks to ui/server.py: GET /api/*, POST /api/run|stop|stdin|ip, SSE /api/events.
 import * as THREE from "/vendor/three/three.module.min.js";
 import { OrbitControls } from "/vendor/three/OrbitControls.js";
+import { createAudioEngine } from "/audio.js";
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -447,8 +448,83 @@ function onPose(f) {
   });
   $("f-left").style.width = `${f.fingers?.left ?? 0}%`;
   $("f-right").style.width = `${f.fingers?.right ?? 0}%`;
+  if ($("sl-left") && !document.activeElement?.id?.startsWith("sl-")) {
+    $("sl-left").value = Math.round(f.fingers?.left ?? 0);
+    $("sl-right").value = Math.round(f.fingers?.right ?? 0);
+  }
+  updateGripperTelemetry(f.gripper_sensors, f.grasped);
   if ($("obj-count")) $("obj-count").textContent = Object.keys(f.objects || {}).length;
   scene3d.update(f);
+}
+
+// ----------------------------------------------------------------------------- bus cockpit & sensors
+const audio = createAudioEngine(store);
+const PHASE_ORDER = ["wait_start", "scan_table", "set_table", "interactive", "cleanup", "done"];
+const sparkHistory = { pres: [], tof: [] };
+
+function updateGripperTelemetry(sensors, grasped) {
+  const gb = $("grasp-badge");
+  if (gb) {
+    gb.textContent = grasped ? "GRASPED" : "OPEN";
+    gb.classList.toggle("held", !!grasped);
+  }
+  if (!sensors || typeof sensors !== "object") return;
+  const tof = sensors.tof;
+  const pres = sensors.pressure;
+  if ($("s-tof")) $("s-tof").textContent = (tof != null && tof >= 0) ? `${Math.round(tof)} mm` : "--";
+  if ($("s-pres")) $("s-pres").textContent = pres != null ? `${Number(pres).toFixed(2)} V` : "--";
+  if (pres != null) { sparkHistory.pres.push(Number(pres)); if (sparkHistory.pres.length > 60) sparkHistory.pres.shift(); }
+  if (tof != null && tof >= 0) { sparkHistory.tof.push(Math.min(250, Number(tof))); if (sparkHistory.tof.length > 60) sparkHistory.tof.shift(); }
+  drawSparkline();
+}
+
+function drawSparkline() {
+  const cv = $("sensor-spark");
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  const drawSeries = (arr, lo, hi, color) => {
+    if (arr.length < 2) return;
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    arr.forEach((v, i) => {
+      const x = (i / Math.max(arr.length - 1, 1)) * w;
+      const y = h - 3 - ((Math.min(hi, Math.max(lo, v)) - lo) / Math.max(hi - lo, 1e-6)) * (h - 6);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  drawSeries(sparkHistory.pres, 0.0, 3.6, "#39ffa0");
+  drawSeries(sparkHistory.tof, 0.0, 250.0, "#00e5ff");
+}
+
+function onBus(b) {
+  if (!b) return;
+  $("np-bus")?.classList.toggle("up", !!b.bus_online);
+  $("np-vis")?.classList.toggle("up", !!b.nodes?.perception);
+  $("np-grp")?.classList.toggle("up", !!b.nodes?.gripper);
+  const phase = b.phase || "idle";
+  const idx = PHASE_ORDER.indexOf(phase);
+  document.querySelectorAll("#phase-steps span").forEach((el, i) => {
+    el.classList.toggle("active", el.dataset.p === phase);
+    el.classList.toggle("done", idx >= 0 && i < idx);
+  });
+  if ($("phase-prompt")) {
+    $("phase-prompt").textContent = b.prompt || (b.bus_online ? `PHASE · ${phase.toUpperCase()}` : "STANDBY · IPC BUS IDLE");
+  }
+  const gb = $("phase-gesture");
+  if (gb) {
+    if (b.gesture?.pose) {
+      gb.textContent = String(b.gesture.pose).toUpperCase().replace("_", " ");
+      gb.classList.remove("hidden");
+    } else {
+      gb.classList.add("hidden");
+    }
+  }
+  if (b.gripper) updateGripperTelemetry(b.gripper.sensors, b.gripper.grasped);
+  audio.onBusState(b);
 }
 
 function onLink(l) {
@@ -467,8 +543,10 @@ function connectEvents() {
     $("restart").classList.remove("changed");
     $("restart").textContent = "⟳ SERVER";
     onLink(h.link);
+    if (h.bus) onBus(h.bus);
     refreshStatus();
   });
+  es.addEventListener("bus", (e) => onBus(JSON.parse(e.data)));
   es.addEventListener("session", (e) => { ensureSession(JSON.parse(e.data)); refreshStatus(); });
   es.addEventListener("out", (e) => { const m = JSON.parse(e.data); output(m.id, m.data, m.kind); });
   es.addEventListener("closed", (e) => removeSession(JSON.parse(e.data).id));
@@ -972,6 +1050,46 @@ async function init() {
   $("view-targets").addEventListener("click", (e) => e.currentTarget.classList.toggle("on", scene3d.toggleTargets()));
   $("view-solid").addEventListener("click", (e) => (e.currentTarget.textContent = scene3d.toggleSolid() ? "HOLO" : "SOLID"));
 
+  // Mission Cockpit controls: 1-click stack launch, audio/voice toggle, presentation mode, direct gripper pad
+  const syncAudioBtn = () => {
+    const b = $("btn-audio");
+    if (!b) return;
+    b.classList.toggle("on", audio.enabled);
+    b.textContent = audio.enabled ? "🔊 AUDIO" : "🔇 AUDIO";
+  };
+  syncAudioBtn();
+  $("btn-audio")?.addEventListener("click", () => { audio.toggle(); syncAudioBtn(); });
+  const togglePresent = () => {
+    document.body.classList.toggle("present-mode");
+    $("btn-present")?.classList.toggle("on", document.body.classList.contains("present-mode"));
+    setTimeout(() => scene3d.resize(), 60);
+  };
+  $("btn-present")?.addEventListener("click", togglePresent);
+  $("btn-stack")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/api/stack/launch", { mode: state.mode });
+      const msg = r.started?.length ? `started: ${r.started.join(", ")}` : "demo nodes already running";
+      toast(msg);
+      audio.play("phase");
+    } catch (e) { toast(e.message, true); audio.play("warn"); }
+  });
+  const sendGrip = async (body, label) => {
+    try {
+      await api("/api/gripper/cmd", body);
+      audio.play(body.op === "open" || body.op === "release_wiggle" ? "release" : "grasp");
+      if (label) toast(`gripper: ${label}`);
+    } catch (e) { toast(e.message, true); audio.play("warn"); }
+  };
+  document.querySelectorAll("[data-gop]").forEach((b) =>
+    b.addEventListener("click", () => sendGrip({ op: b.dataset.gop }, b.textContent)));
+  let slTimer;
+  const onSlider = () => {
+    clearTimeout(slTimer);
+    slTimer = setTimeout(() => sendGrip({ op: "set_both", left: +$("sl-left").value, right: +$("sl-right").value }), 80);
+  };
+  $("sl-left")?.addEventListener("input", onSlider);
+  $("sl-right")?.addEventListener("input", onSlider);
+
   const simAct = async (body, msg) => {
     try {
       const r = await api("/api/sim/objects", body);
@@ -1040,6 +1158,7 @@ async function init() {
       if (!$("modal").classList.contains("hidden")) $("modal-cancel").click(); else stop();
     }
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.target.closest?.(".xterm")) { e.preventDefault(); run(); }
+    if (e.key === "f" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest?.("input,textarea,.xterm")) { togglePresent(); }
   });
 }
 window.grip = { scene3d, sessions, get activeId() { return activeId; } };  // for tests / the console

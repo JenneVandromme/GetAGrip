@@ -27,12 +27,27 @@ PROMPTS = {
 
 
 class GestureFlow:
-    def __init__(self):
+    def __init__(self, *, listen_timeout: float = LISTEN_TIMEOUT):
         self.state = "idle"
-        self.table_set = False  # later: from vision (are there items on the table?)
+        self.listen_timeout = float(listen_timeout)
+        self.table_set = False
         self.src = self.dst = None
         self.busy_with = ""
         self._t_state = 0.0
+
+    def sync_from_objects(self, present_labels: set[str] | list[str] | tuple[str, ...]) -> bool:
+        """Update `table_set` automatically from currently detected table object labels."""
+        table_items = {"paper_plate", "coffee_cup", "paper_napkin", "onderleggertje", "lid"}
+        present = {str(lbl) for lbl in present_labels} & table_items
+        # Treat table as set once at least 2 core setting items are visible on the table
+        self.table_set = len(present) >= 2
+        return self.table_set
+
+    def timeout_remaining(self, t: float) -> float | None:
+        """Seconds remaining before an interactive dialogue state times out back to `idle`."""
+        if self.state not in ("listening", "target", "confirm"):
+            return None
+        return max(0.0, self.listen_timeout - (float(t) - self._t_state))
 
     @property
     def suggestion(self) -> str:
@@ -47,7 +62,7 @@ class GestureFlow:
 
     def update(self, ev, t: float) -> list[tuple]:
         s = self.state
-        if s in ("listening", "target", "confirm") and t - self._t_state > LISTEN_TIMEOUT:
+        if s in ("listening", "target", "confirm") and t - self._t_state > self.listen_timeout:
             self._go("idle", t)
             return [("cancel",)]
         if ev is None:
@@ -61,6 +76,14 @@ class GestureFlow:
                 self.busy_with = self.suggestion
                 self._go("busy", t)
                 return [("clear_table",) if self.table_set else ("set_table",)]
+            if g == "peace":
+                self.busy_with = "capping the cup"
+                self._go("busy", t)
+                return [("cap_cup",)]
+            if g == "fist":
+                self.busy_with = "shaking hands"
+                self._go("busy", t)
+                return [("handshake",)]
             if g == "point":
                 self.src = tuple(ev.tip)
                 self._go("target", t)

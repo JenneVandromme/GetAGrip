@@ -49,7 +49,13 @@ def _angle_from_up(v) -> float:
     return 180.0 if n < 1e-6 else float(np.degrees(np.arccos(np.clip(-v[1] / n, -1, 1))))
 
 
-def classify_pose(hand) -> str | None:
+def classify_pose(hand, *, extended: bool = False) -> str | None:
+    """Classify a single hand landmark set into a static pose.
+
+    Base poses (always enabled): `"open_palm"`, `"thumbs_up"`, `"thumbs_down"`, `"point"`.
+    When `extended=True`, also recognizes `"peace"` (index+middle extended) and `"fist"`
+    (all four fingers curled, thumb tucked).
+    """
     f = finger_states(hand)
     four = [f[k] for k in FINGERS]
     if all(s == "ext" for s in four) and f["thumb"] == "out":
@@ -65,6 +71,13 @@ def classify_pose(hand) -> str | None:
         return None
     if f["index"] == "ext" and all(f[k] == "curl" for k in ("middle", "ring", "pinky")):
         return "point"
+    if extended:
+        if f["index"] == "ext" and f["middle"] == "ext" and f["ring"] == "curl" and f["pinky"] == "curl":
+            if _angle_from_up(hand.points[12] - hand.points[9]) < UPRIGHT_DEG:
+                return "peace"
+            return None
+        if all(s == "curl" for s in four) and f["thumb"] == "in":
+            return "fist"
     return None
 
 
@@ -84,9 +97,10 @@ class PoseHold:
     """Turns per-frame poses into events: same pose, hand still, for HOLD_TIME s -> one event.
     The same pose fires again only after it was released or the hand moved (e.g. pointing elsewhere)."""
 
-    def __init__(self, hold_time: float = HOLD_TIME, dropout: float = DROPOUT):
+    def __init__(self, hold_time: float = HOLD_TIME, dropout: float = DROPOUT, *, extended: bool = False):
         self.hold_time = hold_time
         self.dropout = dropout
+        self.extended = bool(extended)
         self.pose: str | None = None
         self.hand = None
         self.progress = 0.0
@@ -96,7 +110,7 @@ class PoseHold:
         self._fired = False
 
     def update(self, hands, t: float) -> GestureEvent | None:
-        found = [(classify_pose(h), h) for h in hands]
+        found = [(classify_pose(h, extended=self.extended), h) for h in hands]
         found = [(p, h) for p, h in found if p]
         poses = {p for p, _ in found}
         if len(poses) != 1:  # nothing, or two hands disagreeing
