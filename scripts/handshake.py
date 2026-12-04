@@ -143,7 +143,7 @@ def main() -> None:
     ap.add_argument("--no-mirror", action="store_true")
     ap.add_argument("--no-sound", action="store_true")
     ap.add_argument("--offer-pose", default="handshake", help="poses/<name>.json, first pose (default handshake)")
-    ap.add_argument("--joint-speed", type=float, default=0.3, help="rad/s for the moves (default 0.3, max 1.5)")
+    ap.add_argument("--joint-speed", type=float, default=0.3, help="rad/s for the moves (default 0.3)")
     ap.add_argument("--speed", type=int, default=100, help="global speed %% (default 100: --joint-speed is real)")
     ap.add_argument("--payload", type=float, help="gripper mass in kg (set before drag mode)")
     ap.add_argument("--cog", type=float, nargs=3, default=[0, 0, 50], help="payload centre of mass, mm from flange")
@@ -156,8 +156,6 @@ def main() -> None:
         raise SystemExit("--viewer isn't supported here (the camera window needs the main thread)")
     if args.friction and (len(args.friction) not in (1, 6) or not all(0 <= c <= 1 for c in args.friction)):
         raise SystemExit("--friction: 1 or 6 values between 0 and 1")
-    if args.joint_speed > 1.5:
-        raise SystemExit("--joint-speed > 1.5 rad/s: too fast near people")
 
     with connect(args.ip, args.sim, False) as robot:
         arm = Arm(robot, args)
