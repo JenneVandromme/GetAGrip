@@ -56,6 +56,7 @@ from tasks.motion_executor import (
     drop_held_object,
     grab_object,
     move_object as _exec_move_object,
+    move_to_joint_safe,
     put_lid_on_cup,
 )
 from tasks.perception_client import (
@@ -301,8 +302,14 @@ def find_closest_object(
 PARK_POSE = Path(__file__).resolve().parents[1] / "poses" / "park.json"
 
 
-def make_park_fn(robot, cfg: ScrapeGraspConfig) -> Callable[[], None] | None:
-    """MoveJ to poses/park.json (arm out of the camera view) before every rescan; None if no robot / no pose."""
+def make_park_fn(
+    robot,
+    cfg: ScrapeGraspConfig,
+    *,
+    get_obstacles_fn: Callable[[], dict[str, ObjectPose]] | None = None,
+    get_table_z_fn: Callable[[], float] | None = None,
+) -> Callable[[], None] | None:
+    """MoveJ (collision-free) to poses/park.json out of camera view before rescans; None if no robot / pose."""
     if robot is None:
         return None
     if not PARK_POSE.exists():
@@ -311,13 +318,13 @@ def make_park_fn(robot, cfg: ScrapeGraspConfig) -> Callable[[], None] | None:
         return None
     import json
 
-    from tasks.hard_code_per_object import _wait_move
-
     q = np.radians(json.loads(PARK_POSE.read_text())["joints_deg"][0])
 
     def park() -> None:
         print("  [Vision] parking the arm out of camera view (poses/park.json) before rescanning")
-        _wait_move(robot.move_to_joint_configuration(q, joint_speed=cfg.joint_speed), "park", cfg.move_timeout_s)
+        obs = get_obstacles_fn() if get_obstacles_fn is not None else None
+        tz = float(get_table_z_fn()) if get_table_z_fn is not None else -0.0703
+        move_to_joint_safe(robot, q, tz, obs, cfg, step_name="park", fingers_open=True)
 
     return park
 
@@ -418,6 +425,7 @@ def set_the_table(
                     put_lid_on_cup(
                         robot, gripper, lid_pose, cup_pose, table_z,
                         cfg=cfg, close_fn=close_fn, dry_run=dry_run, scene_tracker=scene_tracker,
+                        obstacles=current_poses,
                     )
                 except RuntimeError as exc:
                     print(f"  [Error] Could not put lid on coffee_cup: {exc}. Skipping lid.")
@@ -485,7 +493,7 @@ def handle_interactive_taps(
                         drop_held_object(
                             robot, gripper, grasp_plan, from_pose, table_z,
                             stack_z_m=pick_stack_z, cfg=cfg, dry_run=dry_run,
-                            scene_tracker=scene_tracker,
+                            scene_tracker=scene_tracker, obstacles=current_poses,
                         )
                     except RuntimeError as exc:
                         print(f"  [Error] Could not return '{label}': {exc}")
@@ -506,7 +514,7 @@ def handle_interactive_taps(
                     drop_held_object(
                         robot, gripper, grasp_plan, to_pose, table_z,
                         stack_z_m=place_stack_z, cfg=cfg, dry_run=dry_run,
-                        scene_tracker=scene_tracker,
+                        scene_tracker=scene_tracker, obstacles=current_poses,
                     )
                 except RuntimeError as exc:
                     print(f"  [Error] Drop spot unreachable ({exc}). Point elsewhere or thumbs down to cancel.")
@@ -642,7 +650,16 @@ class TableDemoPipeline:
 
         tracker = SceneObjectTracker(self.robot, self.table_z) if not self.dry_run else None
         rescan_fn = self.get_objects_fn if self.rescan_each_move else None
-        park_fn = make_park_fn(self.robot, self.cfg) if (self.rescan_each_move and not self.dry_run) else None
+        park_fn = (
+            make_park_fn(
+                self.robot,
+                self.cfg,
+                get_obstacles_fn=lambda: self.current_poses,
+                get_table_z_fn=lambda: self.table_z,
+            )
+            if (self.rescan_each_move and not self.dry_run)
+            else None
+        )
         try:
             if tracker is not None:
                 tracker.set_all_resting(self.current_poses)

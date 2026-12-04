@@ -1135,6 +1135,23 @@ def _check_sdk(err, what: str) -> None:
         raise RuntimeError(f"{what} returned error code {err}")
 
 
+def _execute_joint_path(
+    robot,
+    q_path: list[np.ndarray],
+    step_name: str,
+    cfg: ScrapeGraspConfig,
+) -> None:
+    """Execute one or more joint-space MoveJ waypoints sequentially."""
+    n = len(q_path)
+    for idx, q_wp in enumerate(q_path):
+        name = step_name if n == 1 else f"{step_name}[{idx + 1}/{n}]"
+        _wait_move(
+            robot.move_to_joint_configuration(np.asarray(q_wp, dtype=float), joint_speed=cfg.joint_speed),
+            name,
+            cfg.move_timeout_s,
+        )
+
+
 def _move_to_pose_via_ik(
     robot,
     T: np.ndarray,
@@ -1142,8 +1159,12 @@ def _move_to_pose_via_ik(
     cfg: ScrapeGraspConfig,
     q_target=None,
     prefer_current_seed: bool = False,
+    q_path: list[np.ndarray] | None = None,
 ) -> None:
-    """MoveJ to TCP pose ``T`` using Fairino-verified ``inverse_kinematics`` + ``move_to_joint_configuration``."""
+    """MoveJ to TCP pose ``T`` (or along a pre-planned collision-free ``q_path``) via Fairino IK."""
+    if q_path:
+        _execute_joint_path(robot, q_path, step_name, cfg)
+        return
     if q_target is None and hasattr(robot, "inverse_kinematics") and hasattr(robot, "move_to_joint_configuration"):
         primary = robot.get_joint_configuration() if prefer_current_seed else _ik_seed(robot)
         fallback = _ik_seed(robot) if prefer_current_seed else robot.get_joint_configuration()
@@ -1218,12 +1239,18 @@ def compensated_close(
 # ---------------------------------------------------------------------------
 # Step helpers (each does one part of a grasp / release)
 # ---------------------------------------------------------------------------
-def move_to_hover(robot, plan, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), q_hover: np.ndarray | None = None) -> None:
-    """MoveJ (via IK) to the first pose: ``T_hover`` (flat) or ``T_pregrasp`` (cup, wrist horizontal)."""
+def move_to_hover(
+    robot,
+    plan,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    q_hover: np.ndarray | None = None,
+    q_path: list[np.ndarray] | None = None,
+) -> None:
+    """MoveJ (via IK or collision-free ``q_path``) to ``T_hover`` (flat) or ``T_pregrasp`` (cup, horizontal)."""
     if isinstance(plan, CupGraspPlan):
-        _move_to_pose_via_ik(robot, plan.T_pregrasp, "cup_pregrasp", cfg, q_target=q_hover, prefer_current_seed=True)
+        _move_to_pose_via_ik(robot, plan.T_pregrasp, "cup_pregrasp", cfg, q_target=q_hover, prefer_current_seed=True, q_path=q_path)
     else:
-        _move_to_pose_via_ik(robot, plan.T_hover, "hover", cfg, q_target=q_hover)
+        _move_to_pose_via_ik(robot, plan.T_hover, "hover", cfg, q_target=q_hover, q_path=q_path)
 
 
 def open_fingers(gripper, percent: float = 0.0) -> None:
@@ -1342,12 +1369,13 @@ def execute_scrape_grasp(
     close_fn: Callable | None = None,
     q_hover: np.ndarray | None = None,
     on_grasped: Callable | None = None,
+    q_path: list[np.ndarray] | None = None,
 ) -> list[tuple]:
     """Flat objects: hover -> open fingers -> descend to table -> compensated close -> lift.
 
     Returns the ServoCart close log (empty if a custom ``close_fn`` was used).
     """
-    move_to_hover(robot, plan, cfg, q_hover)
+    move_to_hover(robot, plan, cfg, q_hover, q_path=q_path)
     open_fingers(gripper, plan.comp.start)
     descend_to_table(robot, plan, cfg)
     log: list[tuple] = []
@@ -1368,10 +1396,11 @@ def execute_cup_grasp(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     q_pregrasp: np.ndarray | None = None,
     on_grasped: Callable | None = None,
+    q_path: list[np.ndarray] | None = None,
 ) -> None:
     """Cup (wrist horizontal throughout): hover (pre-grasp) -> open fingers -> move towards cup
     -> grab cup (squeeze to ``plan.squeeze_pct``) -> lift straight up."""
-    move_to_hover(robot, plan, cfg, q_pregrasp)
+    move_to_hover(robot, plan, cfg, q_pregrasp, q_path=q_path)
     open_fingers(gripper, cfg.finger_start_pct)
     approach_cup(robot, plan, cfg)
     grab_cup(gripper, plan.squeeze_pct, speed=cfg.finger_speed)
@@ -1380,10 +1409,19 @@ def execute_cup_grasp(
     _wait_move(robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.cup_linear_speed), "cup_lift", cfg.move_timeout_s)
 
 
-def carry_lid_over_cup(robot, plan: LidOnCupPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
-    """Straight up to transport height, across to above the cup, then down to the release pose (all MoveL)."""
-    for name, T in (("lid_lift", plan.T_lift), ("above_cup", plan.T_above_cup), ("lid_release", plan.T_release)):
+def carry_lid_over_cup(
+    robot,
+    plan: LidOnCupPlan,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    transit_poses: list[np.ndarray] | None = None,
+) -> None:
+    """Straight up to transport height, across to above the cup (via optional safe waypoints), then down (all MoveL)."""
+    _wait_move(robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.linear_speed), "lid_lift", cfg.move_timeout_s)
+    carry_wps = list(transit_poses) if transit_poses else [plan.T_above_cup]
+    for idx, T in enumerate(carry_wps):
+        name = "above_cup" if len(carry_wps) == 1 else f"above_cup[{idx + 1}/{len(carry_wps)}]"
         _wait_move(robot.move_linear_to_tcp_pose(T, linear_speed=cfg.linear_speed), name, cfg.move_timeout_s)
+    _wait_move(robot.move_linear_to_tcp_pose(plan.T_release, linear_speed=cfg.linear_speed), "lid_release", cfg.move_timeout_s)
 
 
 def close_on_lid(robot, gripper, plan: LidOnCupPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> list[tuple]:
@@ -1402,11 +1440,13 @@ def execute_lid_on_cup(
     q_hover: np.ndarray | None = None,
     on_grasped: Callable | None = None,
     on_released: Callable | None = None,
+    q_path: list[np.ndarray] | None = None,
+    transit_poses: list[np.ndarray] | None = None,
 ) -> list[tuple]:
     """Lid: hover -> open fingers -> down (open tips 6 mm above table) -> close to 52 % (arm rises, no scrape)
     -> lift -> over the cup -> down to 1 cm above the rim -> release both at max speed
     -> up 5 cm -> close fully -> tap (quickly down 5 cm and back up)."""
-    move_to_hover(robot, plan, cfg, q_hover)
+    move_to_hover(robot, plan, cfg, q_hover, q_path=q_path)
     open_fingers(gripper, cfg.finger_start_pct)
     descend_to_table(robot, plan, cfg)
     log: list[tuple] = []
@@ -1416,7 +1456,7 @@ def execute_lid_on_cup(
         log = close_on_lid(robot, gripper, plan, cfg)
     if on_grasped is not None:
         on_grasped()
-    carry_lid_over_cup(robot, plan, cfg)
+    carry_lid_over_cup(robot, plan, cfg, transit_poses=transit_poses)
     release_both_fast(gripper)
     if on_released is not None:
         on_released()
@@ -1432,14 +1472,18 @@ def execute_place_cup(
     gripper=None,
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     on_released: Callable | None = None,
+    transit_poses: list[np.ndarray] | None = None,
 ) -> None:
     """Transport held cup with MoveL (wrist horizontal at ALL times!), lower, open, and back away."""
     # 1. Move linearly while lifted so the wrist NEVER tilts during transit (no spilling/tipping).
-    _wait_move(
-        robot.move_linear_to_tcp_pose(place_plan.T_above, linear_speed=cfg.linear_speed),
-        "cup_place_above",
-        cfg.move_timeout_s,
-    )
+    wps = list(transit_poses) if transit_poses else [place_plan.T_above]
+    for idx, T_wp in enumerate(wps):
+        name = "cup_place_above" if len(wps) == 1 else f"cup_place_above[{idx + 1}/{len(wps)}]"
+        _wait_move(
+            robot.move_linear_to_tcp_pose(T_wp, linear_speed=cfg.linear_speed),
+            name,
+            cfg.move_timeout_s,
+        )
 
     # 2. Lower vertically to table height + cup_grasp_height_m (+ release clearance), wrist horizontal.
     _wait_move(
@@ -1471,13 +1515,17 @@ def execute_place_object(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     q_above: np.ndarray | None = None,
     on_released: Callable | None = None,
+    q_path: list[np.ndarray] | None = None,
+    transit_poses: list[np.ndarray] | None = None,
 ) -> None:
     """Bring the currently held object to ``target_center_xy``, lower it, open to release, and retreat."""
     if isinstance(place_plan, CupPlacePlan):
-        execute_place_cup(robot, place_plan, gripper=gripper, cfg=cfg, on_released=on_released)
+        execute_place_cup(
+            robot, place_plan, gripper=gripper, cfg=cfg, on_released=on_released, transit_poses=transit_poses,
+        )
         return
 
-    _move_to_pose_via_ik(robot, place_plan.T_above, "place_above", cfg, q_target=q_above)
+    _move_to_pose_via_ik(robot, place_plan.T_above, "place_above", cfg, q_target=q_above, q_path=q_path)
     _wait_move(
         robot.move_linear_to_tcp_pose(place_plan.T_release, linear_speed=cfg.linear_speed),
         "place_release",
@@ -1503,16 +1551,22 @@ def execute_grasp(
     close_fn: Callable | None = None,
     q_first: np.ndarray | None = None,
     on_grasped: Callable | None = None,
+    q_path: list[np.ndarray] | None = None,
 ) -> list[tuple]:
     """Execute either a flat ``ScrapeGraspPlan`` or a horizontal ``CupGraspPlan``."""
     if isinstance(plan, CupGraspPlan):
-        execute_cup_grasp(robot, plan, gripper=gripper, cfg=cfg, q_pregrasp=q_first, on_grasped=on_grasped)
+        execute_cup_grasp(
+            robot, plan, gripper=gripper, cfg=cfg, q_pregrasp=q_first, on_grasped=on_grasped, q_path=q_path,
+        )
         return []
     if isinstance(plan, LidOnCupPlan):
-        return execute_lid_on_cup(robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first,
-                                  on_grasped=on_grasped)
+        return execute_lid_on_cup(
+            robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first,
+            on_grasped=on_grasped, q_path=q_path,
+        )
     return execute_scrape_grasp(
-        robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first, on_grasped=on_grasped
+        robot, plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_first,
+        on_grasped=on_grasped, q_path=q_path,
     )
 
 
