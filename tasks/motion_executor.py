@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import numpy as np
@@ -26,6 +26,7 @@ from tasks.hard_code_per_object import (
     SERVIETTE_LENGTH_M,
     SERVIETTE_WIDTH_M,
     CupGraspPlan,
+    PlacePlan,
     ScrapeGraspConfig,
     canonical_label,
     check_place_reachability,
@@ -458,7 +459,35 @@ def drop_held_object(
         print_place_plan(place_plan)
         return place_plan
 
-    q_above = _check_reachability_if_supported(robot, place_plan, is_place=True)
+    q_above = None
+    if _supports_reachability(robot):
+        try:
+            q_above = _check_reachability_if_supported(robot, place_plan, is_place=True)
+        except RuntimeError:
+            if not (isinstance(place_plan, PlacePlan) and cfg.place_sweep_ratio > 0.0):
+                raise
+            # Near workspace edge the full anti-fold lead may exceed FR3 reach: gracefully shorten sweep.
+            q_above = None
+            last_exc: RuntimeError | None = None
+            for ratio in (0.5 * cfg.place_sweep_ratio, 0.0):
+                alt = plan_place_object(
+                    grasp_plan.label,
+                    to_pose.xy,
+                    table_z,
+                    target_yaw=to_pose.yaw,
+                    current_closing_dir=held_dir,
+                    stack_z_m=stack_z_m,
+                    cfg=replace(cfg, place_sweep_ratio=ratio),
+                )
+                try:
+                    q_above = _check_reachability_if_supported(robot, alt, is_place=True)
+                    place_plan = alt
+                    last_exc = None
+                    break
+                except RuntimeError as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
     on_released = (lambda: scene_tracker.detach(grasp_plan.label, to_pose, stack_z_m=stack_z_m)) if scene_tracker is not None else None
     execute_place_object(robot, place_plan, gripper=gripper, cfg=cfg, q_above=q_above, on_released=on_released)
     return place_plan

@@ -411,7 +411,13 @@ def test_plan_place_object_round_center_offset_and_z_clearance():
     # Release Z sits above table_z by closed_z_offset + release_clearance_m (5 mm clears 2.7 mm mid-open dip)
     dz = closed_z_offset_m(cfg.finger)
     assert np.isclose(place.T_release[2, 3], -0.07 + dz + cfg.release_clearance_m)
-    assert np.isclose(place.T_above[2, 3], place.T_release[2, 3] + cfg.lift_height_m)
+    # T_above sits at object-diameter height above release, shifted toward right finger (+closing_dir)
+    assert np.isclose(place.T_above[2, 3], place.T_release[2, 3] + BORD_DIAMETER_M)
+    assert np.isclose(place.sweep_offset_m, cfg.place_sweep_ratio * BORD_DIAMETER_M)
+    assert np.allclose(place.T_above[:2, 3], place.place_tcp_xy + place.sweep_offset_m * place.closing_dir)
+    # T_retreat lifts straight up from T_release by lift_height_m
+    assert np.allclose(place.T_retreat[:2, 3], place.place_tcp_xy)
+    assert np.isclose(place.T_retreat[2, 3], place.T_release[2, 3] + cfg.lift_height_m)
     # Hand stays perpendicular to table
     assert np.allclose(place.T_release[:3, 2], [0.0, 0.0, -1.0])
 
@@ -601,3 +607,23 @@ def test_motion_executor_prefers_camera_aligned_directions():
     ray = (plate_pose.xy - np.asarray(cam_xy)) / np.linalg.norm(plate_pose.xy - np.asarray(cam_xy))
     plate_plan = grab_object(None, None, "paper_plate", plate_pose, -0.07, cfg=cfg, dry_run=True)
     assert np.isclose(np.dot(plate_plan.outward_dir, ray), 0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("label,extent_m,yaw", [
+    ("onderleggertje", ONDERLEGGER_DIAMETER_M, None),
+    ("paper_plate", BORD_DIAMETER_M, None),
+    ("paper_napkin", SERVIETTE_WIDTH_M, 0.0),
+])
+def test_flat_place_anti_fold_sweep_direction_and_diameter_height(label, extent_m, yaw):
+    cfg = ScrapeGraspConfig(camera_xy=None)
+    closing_dir = np.array([0.0, -1.0])  # left -> right finger points along -y
+    place = plan_place_object(label, [0.05, -0.45], table_z=-0.07, target_yaw=yaw, current_closing_dir=closing_dir, cfg=cfg)
+
+    # T_above is at object-diameter height above release and shifted in +closing_dir (right-finger direction)
+    assert np.isclose(place.T_above[2, 3] - place.T_release[2, 3], extent_m)
+    delta_xy = place.T_release[:2, 3] - place.T_above[:2, 3]
+    # Descent motion (T_above -> T_release) moves horizontally strictly in -closing_dir (left-finger direction)
+    assert float(np.dot(delta_xy, -place.closing_dir)) == pytest.approx(place.sweep_offset_m)
+    assert place.sweep_offset_m > 0.0
+    # Final release pose puts the object center exactly on target_center_xy
+    assert np.allclose(place.T_release[:2, 3] + place.center_offset_m * place.closing_dir, [0.05, -0.45])

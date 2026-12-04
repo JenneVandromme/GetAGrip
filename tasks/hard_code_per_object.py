@@ -17,7 +17,10 @@ use a perpendicular-to-surface scrape grasp integrated with ``tasks/finger_compe
   Place / Drop (flat objects):
     1. Compute closed TCP XY = ``target_center_xy - (half_extent - inset) * target_closing_dir``
        (rotating the wrist for ``serviette`` so its long axis matches ``target_yaw``).
-    2. MoveJ above ``place_tcp_xy``, MoveL down to ``closed_table_z + 5 mm``, open fingers, MoveL up.
+    2. Anti-fold lay-down: MoveJ to ``T_above`` at object-diameter height above the table, shifted
+       along ``+target_closing_dir`` (toward the right finger / hanging direction), then MoveL
+       diagonally down while sweeping toward the left finger (``-target_closing_dir``) so the TCP
+       arrives at ``place_tcp_xy`` right as it reaches ``closed_table_z + 5 mm``, open fingers, MoveL up.
 
 Cup (``cup``/``coffee_cup``) uses a horizontal-wrist side grasp:
   Pick:
@@ -241,7 +244,8 @@ class ScrapeGraspConfig:
     right_finger_inset_m: float = 4.0 * CM  # right finger placed this far INSIDE the object border
     open_finger_span_m: float = field(default_factory=default_open_span_m)  # ~8.0 cm from firmware calib
     hover_height_m: float = 5.0 * CM        # hover height above touch_z before descending
-    lift_height_m: float = 10.0 * CM        # vertical lift distance after closing / before placing
+    lift_height_m: float = 10.0 * CM        # vertical lift distance after closing / on retreat after release
+    place_sweep_ratio: float = 0.5          # flat place: T_above shifted ratio * extent toward right finger (+closing_dir)
     release_clearance_m: float = 0.5 * CM   # 5 mm above table on release (clears 2.7 mm mid-open finger dip)
     surface_z_offset_m: float = 0.0         # extra z offset above table_z (e.g. 0.020 for 20 mm hover test)
     tcp_to_fingertip_z_m: float = 0.0       # vertical distance from TCP to fingertips (0 if TCP is at tips)
@@ -304,9 +308,10 @@ class PlacePlan:
     closing_dir: np.ndarray       # (2,) world direction left -> right finger (object sticks out this way)
     center_offset_m: float        # distance from closed pinch point to object center along +closing_dir [m]
     place_tcp_xy: np.ndarray      # (2,) closed TCP XY that puts the object center at target_center_xy [m]
-    T_above: np.ndarray           # (4, 4) TCP pose hovering above place_tcp_xy (rotated to target orientation)
+    T_above: np.ndarray           # (4, 4) start pose at diameter height, shifted +sweep_offset_m toward right finger
     T_release: np.ndarray         # (4, 4) TCP pose just above surface where fingers open to release
     T_retreat: np.ndarray         # (4, 4) TCP pose straight up after opening
+    sweep_offset_m: float = 0.0   # horizontal lead along +closing_dir from place_tcp_xy to T_above [m]
 
 
 @dataclass(frozen=True)
@@ -830,7 +835,14 @@ def plan_place_object(
         + cfg.release_clearance_m
     )
 
-    T_above = tcp_pose_from_closing_dir(place_tcp_xy, closing_dir, release_tcp_z + cfg.lift_height_m, cfg)
+    extent_m = 2.0 * half_extent  # diameter for round objects, grasped width for serviette
+    above_height_m = max(cfg.lift_height_m, extent_m)
+    sweep_offset_m = max(0.0, float(cfg.place_sweep_ratio)) * extent_m
+    # Start shifted in the right-finger direction (+closing_dir, where the object hangs) at object-diameter height,
+    # then descend diagonally toward the left finger (-closing_dir) to lay flat without folding the wrong way.
+    above_tcp_xy = place_tcp_xy + sweep_offset_m * closing_dir
+
+    T_above = tcp_pose_from_closing_dir(above_tcp_xy, closing_dir, release_tcp_z + above_height_m, cfg)
     T_release = tcp_pose_from_closing_dir(place_tcp_xy, closing_dir, release_tcp_z, cfg)
     T_retreat = tcp_pose_from_closing_dir(place_tcp_xy, closing_dir, release_tcp_z + cfg.lift_height_m, cfg)
 
@@ -844,6 +856,7 @@ def plan_place_object(
         T_above=T_above,
         T_release=T_release,
         T_retreat=T_retreat,
+        sweep_offset_m=sweep_offset_m,
     )
 
 
@@ -1021,8 +1034,13 @@ def check_place_reachability(
         q = q_above = robot.inverse_kinematics(place_plan.T_above, seed)
         if q_above is not None:
             break
-    for name, T in [("place_above", place_plan.T_above), ("place_release", place_plan.T_release),
-                    ("place_retreat", place_plan.T_retreat)]:
+    waypoints: list[tuple[str, np.ndarray]] = [("place_above", place_plan.T_above)]
+    if isinstance(place_plan, PlacePlan) and place_plan.sweep_offset_m > 1e-4:
+        T_mid = place_plan.T_release.copy()
+        T_mid[:3, 3] = 0.5 * (place_plan.T_above[:3, 3] + place_plan.T_release[:3, 3])
+        waypoints.append(("place_sweep_mid", T_mid))
+    waypoints += [("place_release", place_plan.T_release), ("place_retreat", place_plan.T_retreat)]
+    for name, T in waypoints:
         q = robot.inverse_kinematics(T, q if q is not None else seed0)
         if q is None:
             problems.append(f"{name}: no IK solution")
@@ -1620,7 +1638,12 @@ def print_place_plan(place_plan: PlacePlan | CupPlacePlan) -> None:
     print(f"Place {place_plan.label}:")
     print(f"  Target center: {np.round(place_plan.target_center_xy, 4)} m  (offset {place_plan.center_offset_m * 100:.2f} cm)")
     print(f"  Closing dir:   {np.round(place_plan.closing_dir, 4)}")
-    print(f"  TCP above:     {np.round(place_plan.T_above[:3, 3] * 1000, 1)} mm")
+    sweep_note = (
+        f"  (lead +{place_plan.sweep_offset_m * 100:.1f} cm toward right finger -> sweeps left on descent)"
+        if place_plan.sweep_offset_m > 1e-4
+        else ""
+    )
+    print(f"  TCP above:     {np.round(place_plan.T_above[:3, 3] * 1000, 1)} mm{sweep_note}")
     print(f"  TCP release:   {np.round(place_plan.T_release[:3, 3] * 1000, 1)} mm")
 
 
