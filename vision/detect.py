@@ -48,6 +48,7 @@ class Detection:
     area_m2: float | None = None
     circularity: float | None = None  # 4*pi*A/P^2 of the footprint hull (1 = circle)
     chroma: float | None = None  # median Lab colourfulness
+    lace: float | None = None  # eyelet-ring score (vision.segments.lace_score): >= 1 -> onderleggertje; flat-round only
     model_label: str | None = None  # label from the segmentation model before the depth check
     depth_coverage: float | None = None  # fraction of the mask with valid depth
 

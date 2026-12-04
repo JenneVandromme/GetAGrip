@@ -197,8 +197,15 @@ def step_plan(a) -> None:
     objs = load_json(OBJECTS_JSON)
     from dataclasses import replace
 
+    from tasks.collision_planner import obstacles_from_poses
+
     cfg = ScrapeGraspConfig(surface_z_offset_m=a.hover_mm / 1000.0)
     cup_cfg = replace(cfg, lift_height_m=a.lift_mm / 1000.0) if a.lift_mm is not None else cfg  # high lift: cup only
+    all_poses = {}
+    for o in objs:
+        c_lbl = canonical_label(o.label)
+        if c_lbl not in all_poses:
+            all_poses[c_lbl] = ObjectPose(float(o.position[0]), float(o.position[1]), o.yaw)
     n_bad = 0
     with connect(a.ip, a.sim, False) as robot:
         arm_xy = np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
@@ -209,11 +216,13 @@ def step_plan(a) -> None:
                 continue
             src = ObjectPose(float(o.position[0]), float(o.position[1]), o.yaw)
             dst = TABLE_SETTING_TARGETS.get(lbl)
+            obs = obstacles_from_poses(all_poses, exclude_label=lbl)
             try:
                 _resolve_reachable_grasp_plan(
                     robot, lbl, src, float(o.table_z), arm_xy=arm_xy, stack_z_m=0.0, to_pose=dst,
                     place_stack_z_m=PLATE_ON_ONDERLEGGER_Z_M if lbl == "paper_plate" else 0.0,
                     cfg=cup_cfg if lbl == "coffee_cup" else cfg,
+                    obstacles=obs,
                 )
                 ok(f"{lbl:16s} ({src.x:+.2f},{src.y:+.2f}) -> ({dst.x:+.2f},{dst.y:+.2f})")
             except Exception as exc:

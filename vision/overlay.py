@@ -5,7 +5,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from vision.segments import FLAT_ROUND, mask_chroma, to_lab
+from vision.segments import FLAT_ROUND, lace_score, mask_chroma, to_lab
 
 COLORS = {
     "coffee_cup": (255, 255, 0),
@@ -17,15 +17,17 @@ COLORS = {
 
 def draw_segments(img: np.ndarray, segs: list[tuple[str, float, np.ndarray]],
                   depth: np.ndarray | None = None) -> np.ndarray:
-    """Translucent masks, contours, ``idx:label score depth`` and, for plate/onderleggertje, ``c=<chroma>``
-    (the value the colour rule in vision.segments decides on)."""
+    """Translucent masks, contours, ``idx:label score depth`` and, for plate/onderleggertje, ``lace=<score>``
+    (>= 1: onderleggertje; the value vision.segments decides on) next to the colour ``c=<chroma>`` (display only)."""
     if not segs:
         return img.copy()
     overlay = img.copy()
     for lbl, _, mask in segs:
         overlay[mask] = COLORS.get(lbl, (0, 255, 255))
     vis = cv2.addWeighted(overlay, 0.35, img, 0.65, 0)
-    lab = to_lab(img) if any(lbl in FLAT_ROUND for lbl, _, _ in segs) else None
+    flat = any(lbl in FLAT_ROUND for lbl, _, _ in segs)
+    lab = to_lab(img) if flat else None
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if flat else None
     for idx, (lbl, sc, mask) in enumerate(segs):
         col = COLORS.get(lbl, (0, 255, 255))
         cnts, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -40,7 +42,8 @@ def draw_segments(img: np.ndarray, segs: list[tuple[str, float, np.ndarray]],
             if len(vals) > 0:
                 extra += f" {np.median(vals):.2f}m"
         if lab is not None and lbl in FLAT_ROUND:
-            extra += f" c={mask_chroma(lab, mask):.0f}"
+            lace = lace_score(gray, mask)
+            extra += f" c={mask_chroma(lab, mask):.0f}" + ("" if lace is None else f" lace={lace:.1f}")
         pos = (max(10, int(xs.mean()) - 70), max(25, int(ys.mean())))
         txt = f"{idx}:{lbl} {sc:.2f}{extra}"
         cv2.putText(vis, txt, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3)

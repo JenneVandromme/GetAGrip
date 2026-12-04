@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import numpy as np
@@ -22,23 +24,39 @@ from tasks.hard_code_per_object import (
     CUP_HEIGHT_M,
     LID_DIAMETER_M,
     ONDERLEGGER_DIAMETER_M,
+    ROUND_SCRAPE_DIAMETERS_M,
     SERVIETTE_LENGTH_M,
     SERVIETTE_WIDTH_M,
     CupGraspPlan,
+    CupPlacePlan,
+    PlacePlan,
     ScrapeGraspConfig,
+    _execute_joint_path,
     canonical_label,
     check_place_reachability,
     check_plan_reachability,
+    cup_approach_candidates,
+    cup_approach_dirs,
     execute_grasp,
     execute_lid_on_cup,
     execute_place_object,
     plan_cup_grasp,
-    cup_approach_dirs,
     plan_lid_on_cup,
     plan_object_grasp,
     plan_place_object,
     print_place_plan,
     print_plan,
+    round_scrape_outward_candidates,
+)
+from tasks.path_planner import (
+    Obstacle3D,
+    check_grasp_plan_collisions,
+    check_place_plan_collisions,
+    held_object_from_plan,
+    obstacle_3d_from_table_obstacle,
+    obstacles_3d_from_any,
+    plan_cartesian_path,
+    plan_joint_path,
 )
 
 # Extra Z offset [m] when picking/placing the paper_plate while it sits on top of the onderleggertje.
@@ -265,7 +283,10 @@ def _resolve_reachable_grasp_plan(
         r_norm = float(np.linalg.norm(c_xy))
         r_dir = c_xy / r_norm if r_norm > 1e-6 else np.array([0.0, -1.0])
         perp = np.array([-r_dir[1], r_dir[0]])
-        raw_dirs = [
+        # Camera depth axis FIRST: 1) -ray (from behind cup toward camera), 2) +ray (camera side, same depth axis).
+        # Remote main's radial (+-15..60 deg) and cardinal directions remain as last-resort IK fallbacks.
+        cam_dirs = cup_approach_candidates(c_xy, camera_xy=cfg.camera_xy)
+        raw_dirs = list(cam_dirs) + [
             *cup_approach_dirs(c_xy),  # radial, then +-15..60 deg off radial
             np.array([0.0, -1.0]),
             perp,
@@ -284,9 +305,21 @@ def _resolve_reachable_grasp_plan(
             ranked_out = rank_scrape_outward_dirs(canon, c_xy, from_pose.yaw, arm_xy, obs, cfg)
             candidates = [
                 plan_object_grasp(
-                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=c_xy + 0.35 * u, stack_z_m=stack_z_m, cfg=cfg
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u
                 )
                 for u in ranked_out
+            ]
+        elif canon in ROUND_SCRAPE_DIAMETERS_M and cfg.camera_xy is not None:
+            # Round flat objects: grab side perpendicular to camera ray (base-facing side first, then opposite side),
+            # with cardinal fallbacks only if both perpendicular sides fail IK.
+            out_dirs = round_scrape_outward_candidates(c_xy, arm_xy=arm_xy, camera_xy=cfg.camera_xy) + [
+                np.array([dx, dy], dtype=float) for dx, dy in ((0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0))
+            ]
+            candidates = [
+                plan_object_grasp(
+                    canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u
+                )
+                for u in out_dirs
             ]
         else:
             alt_arms = ([arm_xy] if arm_xy is not None else [None]) + (
@@ -307,38 +340,174 @@ def _resolve_reachable_grasp_plan(
     if not _supports_reachability(robot):
         return candidates[0], None
 
-    def _valid(gp) -> tuple[np.ndarray | None, list[str]]:
+    obs_3d = obstacles_3d_from_any(obs, table_z, exclude_labels=(canon,))
+
+    def _valid(gp, col_margin_m: float) -> tuple[np.ndarray | None, list[str]]:
         qf, iss = check_plan_reachability(robot, gp)
-        if iss or to_pose is None:
+        if iss:
             return qf, iss
+        if obs_3d and qf is not None:
+            col_iss = check_grasp_plan_collisions(robot, gp, qf, obs_3d, cfg=cfg, margin_m=col_margin_m)
+            if col_iss:
+                return qf, col_iss
+        if to_pose is None:
+            return qf, []
         hdir = gp.approach_dir if isinstance(gp, CupGraspPlan) else gp.closing_dir
         pp = plan_place_object(
             canon, to_pose.xy, table_z, target_yaw=to_pose.yaw, current_closing_dir=hdir,
             stack_z_m=place_stack_z_m, cfg=cfg,
         )
-        _, p_iss = check_place_reachability(robot, pp)
+        q_place_seed = qf
+        q_lift = None
+        if isinstance(gp, CupGraspPlan) and qf is not None:
+            q_gr = robot.inverse_kinematics(gp.T_grasp, qf)
+            q_lift = robot.inverse_kinematics(gp.T_lift, q_gr) if q_gr is not None else None
+            if q_lift is not None:
+                q_place_seed = q_lift
+        q_ab, p_iss = check_place_reachability(robot, pp, q_seed=q_place_seed)
         if p_iss:
             return qf, iss + p_iss
+        # For non-rotatable grasps (cup & napkin), ensure the paired place pose is also whole-body collision-free
+        if obs_3d and q_ab is not None and canon in ("coffee_cup", "paper_napkin"):
+            p_col = check_place_plan_collisions(
+                robot, pp, q_ab, obs_3d, held=held_object_from_plan(gp, cfg), margin_m=col_margin_m,
+            )
+            if p_col:
+                return qf, p_col
         if isinstance(gp, CupGraspPlan):
-            q_seed = qf if qf is not None else robot.get_joint_configuration()
-            for alpha in (0.25, 0.5, 0.75):
-                T_mid = gp.T_lift.copy()
-                T_mid[:3, 3] = (1.0 - alpha) * gp.T_lift[:3, 3] + alpha * pp.T_above[:3, 3]
-                q_mid = robot.inverse_kinematics(T_mid, q_seed)
-                if q_mid is None:
-                    return qf, [f"cup_transit({alpha:.2f}): no IK solution"]
-                q_seed = q_mid
+            if q_lift is None:
+                q_seed = qf if qf is not None else robot.get_joint_configuration()
+                q_lift = robot.inverse_kinematics(gp.T_lift, q_seed)
+            if q_lift is None:
+                return qf, ["cup_lift: no IK solution"]
+            if obs_3d:
+                try:
+                    plan_cartesian_path(
+                        robot, gp.T_lift, pp.T_above, q_lift, obs_3d, table_z,
+                        held=held_object_from_plan(gp, cfg), fingers_open=False,
+                        margin_m=col_margin_m, tight_margin_m=min(col_margin_m, 0.004),
+                    )
+                except RuntimeError as exc:
+                    return qf, [f"cup_transit: {exc}"]
+            else:
+                q_s = q_lift
+                for alpha in (0.25, 0.5, 0.75):
+                    T_mid = gp.T_lift.copy()
+                    T_mid[:3, 3] = (1.0 - alpha) * gp.T_lift[:3, 3] + alpha * pp.T_above[:3, 3]
+                    q_mid = robot.inverse_kinematics(T_mid, q_s)
+                    if q_mid is None:
+                        return qf, [f"cup_transit({alpha:.2f}): no IK solution"]
+                    q_s = q_mid
         return qf, []
 
     first_issues: list[str] = []
-    for i, cand in enumerate(candidates):
-        qf, iss = _valid(cand)
-        if not iss:
-            return cand, qf
-        if i == 0:
-            first_issues = iss
+    # Two-pass selection: prefer generous 12 mm whole-body clearance, fall back to 2 mm tight clearance if crowded
+    margins = (0.012, 0.002) if obs_3d else (0.012,)
+    for m_idx, col_margin in enumerate(margins):
+        for i, cand in enumerate(candidates):
+            qf, iss = _valid(cand, col_margin)
+            if not iss:
+                return cand, qf
+            if m_idx == 0 and i == 0:
+                first_issues = iss
 
-    raise RuntimeError("Plan failed IK/joint-limit check: " + "; ".join(first_issues))
+    raise RuntimeError("Plan failed IK/joint-limit/collision check: " + "; ".join(first_issues))
+
+
+def _resolve_place_plan_and_q(
+    robot,
+    grasp_plan,
+    to_pose: ObjectPose,
+    table_z: float,
+    *,
+    stack_z_m: float,
+    cfg: ScrapeGraspConfig,
+    obs_3d: list[Obstacle3D],
+    held,
+):
+    """Build ``place_plan`` + ``q_above``, rotating wrist for round flat objects if default angle hits an obstacle."""
+    held_dir = grasp_plan.approach_dir if isinstance(grasp_plan, CupGraspPlan) else grasp_plan.closing_dir
+    base_plan = plan_place_object(
+        grasp_plan.label,
+        to_pose.xy,
+        table_z,
+        target_yaw=to_pose.yaw,
+        current_closing_dir=held_dir,
+        stack_z_m=stack_z_m,
+        cfg=cfg,
+    )
+    if not _supports_reachability(robot):
+        return base_plan, None
+
+    canon = canonical_label(grasp_plan.label)
+    if not obs_3d or canon not in ("paper_plate", "onderleggertje"):
+        try:
+            q_above = _check_reachability_if_supported(robot, base_plan, is_place=True)
+            return base_plan, q_above
+        except RuntimeError:
+            if not (isinstance(base_plan, PlacePlan) and cfg.place_sweep_ratio > 0.0):
+                raise
+            # Near workspace edge the full anti-fold lead may exceed FR3 reach: gracefully shorten sweep.
+            last_exc: RuntimeError | None = None
+            for ratio in (0.5 * cfg.place_sweep_ratio, 0.0):
+                alt = plan_place_object(
+                    grasp_plan.label, to_pose.xy, table_z, target_yaw=to_pose.yaw,
+                    current_closing_dir=held_dir, stack_z_m=stack_z_m, cfg=replace(cfg, place_sweep_ratio=ratio),
+                )
+                try:
+                    return alt, _check_reachability_if_supported(robot, alt, is_place=True)
+                except RuntimeError as exc:
+                    last_exc = exc
+            raise last_exc  # type: ignore[misc]
+
+    # For round flat objects, try 0 deg first, then +/-30..180 deg so wrist/fingers never bump a nearby cup!
+    base_ang = float(np.arctan2(held_dir[1], held_dir[0]))
+    offsets_deg = (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)
+    first_err: str | None = None
+    for col_margin in (0.012, 0.002):
+        for deg in offsets_deg:
+            cdir = np.array([np.cos(base_ang + np.radians(deg)), np.sin(base_ang + np.radians(deg))], dtype=float)
+            cand = base_plan if deg == 0 else plan_place_object(
+                canon, to_pose.xy, table_z, target_yaw=to_pose.yaw,
+                current_closing_dir=cdir, stack_z_m=stack_z_m, cfg=cfg,
+            )
+            q_ab, iss = check_place_reachability(robot, cand)
+            if iss:
+                if first_err is None:
+                    first_err = "; ".join(iss)
+                continue
+            col_iss = check_place_plan_collisions(robot, cand, q_ab, obs_3d, held=held, margin_m=col_margin)
+            if not col_iss:
+                return cand, q_ab
+            if first_err is None:
+                first_err = "; ".join(col_iss)
+
+    raise RuntimeError("Place plan failed IK/joint-limit/collision check: " + (first_err or "no valid orientation"))
+
+
+def move_to_joint_safe(
+    robot,
+    q_goal_rad: np.ndarray,
+    table_z: float,
+    obstacles: dict[str, ObjectPose] | list[TableObstacle] | list[Obstacle3D] | None = None,
+    cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
+    *,
+    step_name: str = "move",
+    fingers_open: bool = True,
+) -> list[np.ndarray]:
+    """MoveJ from current configuration to ``q_goal_rad`` along a whole-body collision-free path."""
+    q_goal = np.asarray(q_goal_rad, dtype=float)
+    if robot is None or not _supports_reachability(robot):
+        _execute_joint_path(robot, [q_goal], step_name, cfg)
+        return [q_goal]
+    q_now = np.asarray(robot.get_joint_configuration(), dtype=float)
+    obs_3d = obstacles_3d_from_any(obstacles, table_z)
+    t0 = time.perf_counter()
+    q_path = plan_joint_path(robot, q_now, q_goal, obs_3d, table_z, fingers_open=fingers_open)
+    if len(q_path) > 1:
+        print(f"  [Planner] {step_name}: avoiding obstacle(s) via {len(q_path)} MoveJ steps ({(time.perf_counter() - t0) * 1000:.0f} ms)")
+    _execute_joint_path(robot, q_path, step_name, cfg)
+    return q_path
 
 
 def grab_object(
@@ -399,8 +568,26 @@ def grab_object(
         cfg=cfg,
         obstacles=obs_list,
     )
+
+    # Plan whole-body collision-free transit from current joints -> q_first (hover / pregrasp).
+    # For a cup grasp, ALSO include the target cup itself so the arm never sweeps through the cup on the way to pregrasp!
+    q_path: list[np.ndarray] | None = None
+    if _supports_reachability(robot) and q_first is not None:
+        transit_obs = obstacles_3d_from_any(obs_list, table_z)
+        if isinstance(grasp_plan, CupGraspPlan):
+            transit_obs.append(obstacle_3d_from_table_obstacle(TableObstacle("coffee_cup", from_pose.xy), table_z))
+        q_now = np.asarray(robot.get_joint_configuration(), dtype=float)
+        t0 = time.perf_counter()
+        q_path = plan_joint_path(robot, q_now, q_first, transit_obs, table_z, fingers_open=True)
+        if len(q_path) > 1:
+            print(f"  [Planner] Grab '{canon}': avoiding obstacle(s) via {len(q_path)} MoveJ steps ({(time.perf_counter() - t0) * 1000:.0f} ms)")
+
     on_grasped = (lambda: scene_tracker.attach(canon, from_pose, stack_z_m=stack_z_m)) if scene_tracker is not None else None
-    execute_grasp(robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_first=q_first, on_grasped=on_grasped)
+    exec_kw = {"q_path": q_path} if (q_path is not None and _accepts_kwarg(execute_grasp, "q_path")) else {}
+    execute_grasp(
+        robot, grasp_plan, gripper=gripper, cfg=cfg, close_fn=close_fn,
+        q_first=q_first, on_grasped=on_grasped, **exec_kw,
+    )
     return grasp_plan
 
 
@@ -415,30 +602,88 @@ def drop_held_object(
     cfg: ScrapeGraspConfig = ScrapeGraspConfig(),
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
+    obstacles: dict[str, ObjectPose] | list[TableObstacle] | None = None,
 ):
     """Bring the currently held object to ``to_pose`` (+ target yaw for serviette) and release it."""
     if grasp_plan is None:
         return None
 
-    held_dir = grasp_plan.approach_dir if isinstance(grasp_plan, CupGraspPlan) else grasp_plan.closing_dir
-    place_plan = plan_place_object(
-        grasp_plan.label,
-        to_pose.xy,
-        table_z,
-        target_yaw=to_pose.yaw,
-        current_closing_dir=held_dir,
-        stack_z_m=stack_z_m,
-        cfg=cfg,
+    canon = canonical_label(grasp_plan.label)
+    lid_riding = (
+        canon == "coffee_cup"
+        and isinstance(obstacles, dict)
+        and _is_lid_on_cup(obstacles)
     )
+    exclude = (canon, "lid") if lid_riding else (canon,)
+    obs_3d = obstacles_3d_from_any(obstacles, table_z, exclude_labels=exclude)
+    held = held_object_from_plan(grasp_plan, cfg, lid_on_cup=lid_riding)
+
     if dry_run:
+        held_dir = grasp_plan.approach_dir if isinstance(grasp_plan, CupGraspPlan) else grasp_plan.closing_dir
+        place_plan = plan_place_object(
+            grasp_plan.label,
+            to_pose.xy,
+            table_z,
+            target_yaw=to_pose.yaw,
+            current_closing_dir=held_dir,
+            stack_z_m=stack_z_m,
+            cfg=cfg,
+        )
         print(f"  [Dry-run] Drop {grasp_plan.label} at ({to_pose.x:+.3f}, {to_pose.y:+.3f}):")
         print_place_plan(place_plan)
         return place_plan
 
-    q_above = _check_reachability_if_supported(robot, place_plan, is_place=True)
+    place_plan, q_above = _resolve_place_plan_and_q(
+        robot, grasp_plan, to_pose, table_z,
+        stack_z_m=stack_z_m, cfg=cfg, obs_3d=obs_3d, held=held,
+    )
+
+    # Plan whole-body collision-free transit WITH the held object attached!
+    q_path: list[np.ndarray] | None = None
+    transit_poses: list[np.ndarray] | None = None
+    if _supports_reachability(robot):
+        q_now = np.asarray(robot.get_joint_configuration(), dtype=float)
+        # Exclude doily right under target when placing paper_plate onto it
+        transit_obs = [
+            o for o in obs_3d
+            if not (canon == "paper_plate" and o.label == "onderleggertje" and float(np.linalg.norm(o.xy - to_pose.xy)) <= 0.04)
+        ]
+        t0 = time.perf_counter()
+        if isinstance(place_plan, CupPlacePlan):
+            T_now = np.asarray(robot.get_tcp_pose(), dtype=float)
+            transit_poses = plan_cartesian_path(
+                robot, T_now, place_plan.T_above, q_now, transit_obs, table_z,
+                held=held, fingers_open=False,
+            )
+            if len(transit_poses) > 1:
+                print(f"  [Planner] Carry '{canon}': avoiding obstacle(s) via {len(transit_poses)} horizontal MoveL steps ({(time.perf_counter() - t0) * 1000:.0f} ms)")
+        elif q_above is not None:
+            q_path = plan_joint_path(
+                robot, q_now, q_above, transit_obs, table_z,
+                held=held, fingers_open=False,
+            )
+            if len(q_path) > 1:
+                print(f"  [Planner] Carry '{canon}': avoiding obstacle(s) via {len(q_path)} MoveJ steps ({(time.perf_counter() - t0) * 1000:.0f} ms)")
+
     on_released = (lambda: scene_tracker.detach(grasp_plan.label, to_pose, stack_z_m=stack_z_m)) if scene_tracker is not None else None
-    execute_place_object(robot, place_plan, gripper=gripper, cfg=cfg, q_above=q_above, on_released=on_released)
+    place_kw: dict = {}
+    if q_path is not None and _accepts_kwarg(execute_place_object, "q_path"):
+        place_kw["q_path"] = q_path
+    if transit_poses is not None and _accepts_kwarg(execute_place_object, "transit_poses"):
+        place_kw["transit_poses"] = transit_poses
+    execute_place_object(
+        robot, place_plan, gripper=gripper, cfg=cfg, q_above=q_above,
+        on_released=on_released, **place_kw,
+    )
     return place_plan
+
+
+def _accepts_kwarg(fn: Callable, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 def move_object(
@@ -469,16 +714,20 @@ def move_object(
         "dry_run": dry_run,
         "scene_tracker": scene_tracker,
     }
-    if obstacles is not None:
+    if obstacles is not None and _accepts_kwarg(grab_fn, "obstacles"):
         grab_kw["obstacles"] = obstacles
     grasp_plan = grab_fn(robot, gripper, label, from_pose, table_z, **grab_kw)
     if grasp_plan is None:
         return False
-    drop_fn(
-        robot, gripper, grasp_plan, to_pose, table_z,
-        stack_z_m=place_stack_z_m, cfg=cfg, dry_run=dry_run,
-        scene_tracker=scene_tracker,
-    )
+    drop_kw: dict = {
+        "stack_z_m": place_stack_z_m,
+        "cfg": cfg,
+        "dry_run": dry_run,
+        "scene_tracker": scene_tracker,
+    }
+    if obstacles is not None and _accepts_kwarg(drop_fn, "obstacles"):
+        drop_kw["obstacles"] = obstacles
+    drop_fn(robot, gripper, grasp_plan, to_pose, table_z, **drop_kw)
     return True
 
 
@@ -493,6 +742,7 @@ def put_lid_on_cup(
     close_fn: Callable | None = None,
     dry_run: bool = False,
     scene_tracker: SceneObjectTracker | None = None,
+    obstacles: dict[str, ObjectPose] | list[TableObstacle] | None = None,
 ):
     """Grab the lid, carry it over ``cup_pose``, release onto the rim, close fingers, and tap it down."""
     arm_xy = None if dry_run else np.asarray(robot.get_tcp_pose(), dtype=float)[:2, 3]
@@ -503,10 +753,31 @@ def put_lid_on_cup(
         return lid_plan
 
     q_hover = _check_reachability_if_supported(robot, lid_plan, is_place=False)
+
+    q_path: list[np.ndarray] | None = None
+    transit_poses: list[np.ndarray] | None = None
+    if _supports_reachability(robot) and q_hover is not None:
+        obs_3d = obstacles_3d_from_any(obstacles, table_z, exclude_labels=("lid",))
+        if not any(o.label == "coffee_cup" for o in obs_3d):
+            obs_3d.append(obstacle_3d_from_table_obstacle(TableObstacle("coffee_cup", cup_pose.xy), table_z))
+        q_now = np.asarray(robot.get_joint_configuration(), dtype=float)
+        q_path = plan_joint_path(robot, q_now, q_hover, obs_3d, table_z, fingers_open=True)
+        q_lift = robot.inverse_kinematics(lid_plan.T_lift, q_hover)
+        if q_lift is not None:
+            transit_poses = plan_cartesian_path(
+                robot, lid_plan.T_lift, lid_plan.T_above_cup, q_lift, obs_3d, table_z,
+                held=held_object_from_plan(lid_plan, cfg), fingers_open=False,
+            )
+
     on_grasped = (lambda: scene_tracker.attach("lid", lid_pose)) if scene_tracker is not None else None
     on_released = (lambda: scene_tracker.detach("lid", cup_pose, stack_z_m=CUP_HEIGHT_M)) if scene_tracker is not None else None
+    lid_kw: dict = {}
+    if q_path is not None and _accepts_kwarg(execute_lid_on_cup, "q_path"):
+        lid_kw["q_path"] = q_path
+    if transit_poses is not None and _accepts_kwarg(execute_lid_on_cup, "transit_poses"):
+        lid_kw["transit_poses"] = transit_poses
     execute_lid_on_cup(
         robot, lid_plan, gripper=gripper, cfg=cfg, close_fn=close_fn, q_hover=q_hover,
-        on_grasped=on_grasped, on_released=on_released,
+        on_grasped=on_grasped, on_released=on_released, **lid_kw,
     )
     return lid_plan
