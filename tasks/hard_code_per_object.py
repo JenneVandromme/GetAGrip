@@ -270,7 +270,7 @@ class CupGraspPlan:
     approach_dir: np.ndarray      # (2,) horizontal unit vector pointing into the cup
     squeeze_pct: float            # finger % giving CUP_DIAMETER_BOTTOM_M spacing
     T_pregrasp: np.ndarray        # (4, 4) next to the cup, wrist horizontal, cup_grasp_height_m above table
-    T_grasp: np.ndarray           # (4, 4) fingertips 5 cm past cup center, wrist horizontal
+    T_grasp: np.ndarray           # (4, 4) TCP cup_overshoot_m past cup center, wrist horizontal
     T_lift: np.ndarray            # (4, 4) lifted straight up, wrist still horizontal
     roll_deg: float = 0.0         # cfg.cup_roll_deg used for the poses (J6-only roll, connector up)
 
@@ -557,6 +557,32 @@ def plan_cup_grasp(
         T_lift=T_lift,
         roll_deg=float(cfg.cup_roll_deg),
     )
+
+
+CUP_APPROACH_OFFSETS_DEG: tuple[float, ...] = (0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0, -60.0, 60.0)
+
+
+def cup_approach_dirs(center_xy) -> list[np.ndarray]:
+    """Radial approach first, then rotated +-15..60 deg (exact radial can be unreachable for cups close to the base)."""
+    c = np.asarray(center_xy, dtype=float).reshape(2)
+    r = float(np.linalg.norm(c))
+    base = np.arctan2(c[1], c[0]) if r > 1e-6 else -np.pi / 2
+    return [np.array([np.cos(base + np.radians(d)), np.sin(base + np.radians(d))]) for d in CUP_APPROACH_OFFSETS_DEG]
+
+
+def reachable_cup_plan(robot, plan: "CupGraspPlan", cfg: "ScrapeGraspConfig"):
+    """First cup plan (radial, then rotated approaches) that passes ``check_plan_reachability``; else the radial one."""
+    first = None
+    for i, d in enumerate(cup_approach_dirs(plan.center_xy)):
+        cand = plan if i == 0 else plan_cup_grasp(plan.center_xy, plan.table_z, approach_dir=d, cfg=cfg)
+        q, issues = check_plan_reachability(robot, cand)
+        if first is None:
+            first = (cand, q, issues)
+        if not issues:
+            if i:
+                print(f"  [cup] radial approach unreachable -> approaching {CUP_APPROACH_OFFSETS_DEG[i]:+.0f} deg off radial")
+            return cand, q, issues
+    return first
 
 
 def plan_place_cup(
@@ -1433,7 +1459,7 @@ def print_plan(plan: ScrapeGraspPlan | CupGraspPlan | LidOnCupPlan, cfg: ScrapeG
         print(f"Approach dir: {np.round(plan.approach_dir, 4)}   (closing_axis={cfg.closing_axis}, fingers horizontal)")
         print(f"Squeeze to:   {plan.squeeze_pct:.1f} %   (finger gap = {cfg.cup_squeeze_width_m * 100:.1f} cm)")
         print(f"TCP pregrasp: {np.round(plan.T_pregrasp[:3, 3] * 1000, 1)} mm")
-        print(f"TCP grasp:    {np.round(plan.T_grasp[:3, 3] * 1000, 1)} mm  (5 cm past cup center)")
+        print(f"TCP grasp:    {np.round(plan.T_grasp[:3, 3] * 1000, 1)} mm  ({cfg.cup_overshoot_m * 100:.0f} cm past cup center)")
         print(f"TCP lift:     {np.round(plan.T_lift[:3, 3] * 1000, 1)} mm")
         return
 

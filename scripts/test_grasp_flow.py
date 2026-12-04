@@ -393,10 +393,15 @@ def main() -> None:
         plan = _build_plan(args, label, arm_xy=arm_xy, cfg=cfg, objs=objs)
         if (args.flow == "cup") != isinstance(plan, CupGraspPlan) or (args.flow == "lid2") != isinstance(plan, LidOnCupPlan):
             raise SystemExit(f"Selected object {plan.label!r} does not match --flow {args.flow}")
+        if isinstance(plan, CupGraspPlan):  # try rotated approaches when the radial one is out of reach
+            from tasks.hard_code_per_object import reachable_cup_plan
+
+            plan, q_hover, issues = reachable_cup_plan(robot, plan, cfg)
+        else:
+            q_hover, issues = check_plan_reachability(robot, plan)
         print()
         print_plan(plan, cfg)
 
-        q_hover, issues = check_plan_reachability(robot, plan)
         issues += preflight(robot, st)
         if issues:
             print("\nNOT moving, because:")

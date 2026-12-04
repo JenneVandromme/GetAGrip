@@ -33,6 +33,7 @@ from tasks.hard_code_per_object import (
     execute_lid_on_cup,
     execute_place_object,
     plan_cup_grasp,
+    cup_approach_dirs,
     plan_lid_on_cup,
     plan_object_grasp,
     plan_place_object,
@@ -265,7 +266,7 @@ def _resolve_reachable_grasp_plan(
         r_dir = c_xy / r_norm if r_norm > 1e-6 else np.array([0.0, -1.0])
         perp = np.array([-r_dir[1], r_dir[0]])
         raw_dirs = [
-            r_dir,
+            *cup_approach_dirs(c_xy),  # radial, then +-15..60 deg off radial
             np.array([0.0, -1.0]),
             perp,
             -perp,
