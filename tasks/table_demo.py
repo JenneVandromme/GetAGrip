@@ -770,6 +770,7 @@ def clean_the_table(
                   + (f", yaw={np.degrees(to_pose.yaw):.0f} deg" if to_pose.yaw is not None else ""))
             lid_rode_along = (label == "coffee_cup" and _is_lid_on_cup(current_poses))
             moved = False
+            reach_retries = 0
             while True:
                 try:
                     mv_kw = {
@@ -790,6 +791,14 @@ def clean_the_table(
                         print("  [Safety] Aborting cleanup on user gesture.")
                         return
                 except _MOVE_ERRORS as exc:
+                    # Start spot at the edge of the arm's reach: pull the target 2 cm toward the base and retry.
+                    r = float(np.hypot(to_pose.x, to_pose.y))
+                    if "IK" in str(exc) and reach_retries < 3 and r > 0.1:
+                        reach_retries += 1
+                        k = (r - 0.02) / r
+                        to_pose = ObjectPose(to_pose.x * k, to_pose.y * k, to_pose.yaw)
+                        print(f"  [Reach] IK failed; retrying with target pulled in to ({to_pose.x:+.3f}, {to_pose.y:+.3f}) m")
+                        continue
                     print(f"  [Error] Could not return '{label}': {exc}. Continuing cleanup.")
                     break
             if moved:
