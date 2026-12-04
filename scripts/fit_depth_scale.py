@@ -3,7 +3,7 @@
     uv run python scripts/fit_depth_scale.py --camera zed          # measure only
     uv run python scripts/fit_depth_scale.py --camera zed --save   # write depth_scale/offset into table.json
 
-Uses every table pixel in the workspace: depth the ZED measures vs the depth the table plane should have from
+Uses every table pixel inside the detection ROI (vision/calib/roi.json): depth the ZED measures vs the depth the table plane should have from
 T_base_cam + table_z. Flat things on the table are fine; the camera must be free (stop perception_node).
 Rerun after every new calibrate_click / calibrate_camera (they reset the correction to none).
 """
@@ -22,6 +22,7 @@ import numpy as np
 from vision.calibration import DEFAULT_CALIB, TableCalibration
 from vision.camera import open_camera
 from vision.locate import Locator
+from vision.roi import load_optional_roi
 
 
 def main() -> None:
@@ -58,6 +59,9 @@ def main() -> None:
     with np.errstate(invalid="ignore"):
         near = np.abs(P[..., 2] - raw.table_z) < 0.08
     m = loc._in_workspace(P, plane_xy) & np.isfinite(D) & (D > 0) & (expected > 0) & near
+    roi = load_optional_roi()  # fit only where the objects are: the error grows with range, a whole-field fit overshoots there
+    if roi is not None:
+        m &= roi.mask(D.shape)
     x, y = expected[m], D[m]
     if x.size < 5000:
         raise SystemExit(f"only {x.size} table pixels found: camera moved, or calibration far off?")

@@ -54,3 +54,12 @@ Area: infra
   impossible (needs J6=180, soft limit +-175), so the arm uses the wrist-flipped branch (J4 ~+70, J5 ~-62). New
   `poses/cup_ready.json` = rolled pregrasp +150 mm in that branch (max 35 deg joint change to the pregrasp); it is the first
   IK seed in `_pose_seeds`. Play `cup_ready` before a cup grasp so the wrist flip happens high, not next to the table.
+- 2026-12-04 11:10: **depth correction refit on the ROI only** (`fit_depth_scale.py` now masks to `vision/calib/roi.json`). The whole-field fit
+  (1.0543, +6.8 mm; pixels out to 1.5 m) overshot by +11 mm in the working area (0.5-0.75 m): plates measured 188-191 mm instead of the
+  hard-coded 181 and the bare table read 10 mm too low. ROI fit: depth * 1.090 - 24.3 mm, bare-table residual 3 mm, within 1 mm of the table
+  plane at 0.5-1.5 m. Live check: plates 184-188 mm (+2..3 %, i.e. ~3 mm mask halo per side), doilies 195 (true 188), flat items 2-5 mm high.
+  Still wrong, NOT depth: napkin 228x212 (true 197x103; mask merges with something), cup 62x49 / top 98 mm (true Ø70 / 110: rim is thin in
+  depth), one plate 184x129 (occluded). Plate rim is only 6-10 mm in depth (true 20). Rerun `fit_depth_scale.py --save` after every recalibration.
+  Colour rule finding for the plate/doily labels: under the cool light unsigned chroma overlapped (plates 9.1 / 14.0, doilies 13.0 / 11.2; wrong
+  3 of 6), but the SIGNED Lab b* separates cleanly (plates +9.7 / +14.1, doilies -11.1 / -9.0) and so does lightness L (plates 184, doilies 217).
+  Not applied: another session was editing `vision/segments.py` (colour.json threshold work) at the same time.
