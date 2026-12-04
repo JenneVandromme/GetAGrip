@@ -149,7 +149,7 @@ def test_finger_pct_for_width_matches_parallelogram_kinematics():
 ])
 def test_tcp_pose_horizontal_all_closing_axes(axis, col, sign):
     approach = np.array([0.0, -1.0])  # pointing along -y (horizontal)
-    T = tcp_pose_horizontal([0.20, -0.40], approach, tcp_z=0.03, cfg=ScrapeGraspConfig(closing_axis=axis))
+    T = tcp_pose_horizontal([0.20, -0.40], approach, tcp_z=0.03, cfg=ScrapeGraspConfig(closing_axis=axis, cup_roll_180=False))
     # TCP +z points horizontally along approach_dir
     assert np.allclose(T[:3, 2], [0.0, -1.0, 0.0])
     # Closing axis is strictly horizontal (z == 0) and points left -> right == cross(z_tcp, [0,0,1]) == [-1, 0, 0]
@@ -159,6 +159,15 @@ def test_tcp_pose_horizontal_all_closing_axes(axis, col, sign):
     # Proper right-handed rotation matrix
     assert np.isclose(np.linalg.det(T[:3, :3]), 1.0)
     assert np.allclose(T[:3, :3].T @ T[:3, :3], np.eye(3))
+
+
+def test_tcp_pose_horizontal_roll_180_connector_up():
+    """Default cup wrist is rolled 180 deg about the approach axis (connector on top): x, y flip, z unchanged."""
+    a = np.array([0.0, -1.0])
+    T0 = tcp_pose_horizontal([0.2, -0.4], a, 0.03, cfg=ScrapeGraspConfig(cup_roll_180=False))
+    T1 = tcp_pose_horizontal([0.2, -0.4], a, 0.03, cfg=ScrapeGraspConfig())
+    assert np.allclose(T1[:3, 2], T0[:3, 2]) and np.allclose(T1[:3, :2], -T0[:3, :2])
+    assert np.isclose(np.linalg.det(T1[:3, :3]), 1.0)
 
 
 def test_plan_cup_grasp_and_place_geometry():

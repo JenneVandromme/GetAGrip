@@ -204,6 +204,7 @@ class ScrapeGraspConfig:
 
     # Horizontal side grasp (coffee_cup)
     cup_grasp_height_m: float = 8.0 * CM         # wrist/fingertip height above table_z when grasping cup (8 cm, changed from 7 at the robot 2026-12-04)
+    cup_roll_180: bool = True                    # horizontal cup wrist rolled 180 deg: connector on top (2026-12-04)
     cup_overshoot_m: float = 5.0 * CM            # fingertips 5 cm past cup center (grasp 5 cm behind tips)
     cup_approach_standoff_m: float = 10.0 * CM   # pre-grasp / post-release distance before cup center
     cup_squeeze_width_m: float = CUP_DIAMETER_BOTTOM_M  # squeeze until finger gap == bottom diameter (4.7 cm)
@@ -440,6 +441,8 @@ def tcp_pose_horizontal(
     else:  # "-y"
         y_axis = -right_horiz
         x_axis = np.cross(y_axis, z_axis)
+    if cfg.cup_roll_180:  # 180 deg about the approach axis: the gripper's connector points up instead of at the table
+        x_axis, y_axis = -x_axis, -y_axis
 
     T = np.eye(4, dtype=float)
     T[:3, 0] = x_axis
@@ -780,9 +783,9 @@ def _ik_seed(robot) -> np.ndarray:
 
 
 def _pose_seeds() -> list[np.ndarray]:
-    """Extra IK seeds from recorded poses (demo.json = elbow config that reaches the horizontal cup grasp)."""
+    """Extra IK seeds from recorded poses (cup_ready.json = connector-up horizontal cup wrist branch)."""
     out = []
-    for name in ("demo", "touch2", "handshake"):
+    for name in ("cup_ready", "demo", "touch2", "handshake"):  # cup_ready: connector-up horizontal wrist branch
         try:
             out.append(np.radians(json.loads((Path(__file__).resolve().parents[1] / "poses" / f"{name}.json")
                                              .read_text())["joints_deg"][0]))

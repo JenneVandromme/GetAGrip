@@ -49,3 +49,8 @@ Area: infra
   old BLE link (MEGAGRIPPER stops advertising): `bluetoothctl disconnect EA:3D:94:4F:E4:13` fixes it. A ~square napkin got
   yaw=None (round test) and the napkin planner refused it, so paper_napkin is now never "round" (`SeenObject.from_detection`).
   Cup grasp height 7 -> 8 cm (team decision at the robot). `--lift-mm 300/400` cup plans are reachable (flat objects are not).
+- 2026-12-04 11:20: **Horizontal (cup) grasp: gripper rolled 180 deg, connector on TOP** (it hit the table side).
+  `ScrapeGraspConfig.cup_roll_180=True` flips tool x/y in `tcp_pose_horizontal` (grasp + place). The J6-only roll is
+  impossible (needs J6=180, soft limit +-175), so the arm uses the wrist-flipped branch (J4 ~+70, J5 ~-62). New
+  `poses/cup_ready.json` = rolled pregrasp +150 mm in that branch (max 35 deg joint change to the pregrasp); it is the first
+  IK seed in `_pose_seeds`. Play `cup_ready` before a cup grasp so the wrist flip happens high, not next to the table.
