@@ -11,7 +11,10 @@ Run latency + open/close/cup/release_wiggle characterization benchmark (asks 'ye
 
 from __future__ import annotations
 
-import _common  # noqa: F401
+try:
+    import _common  # noqa: F401
+except ImportError:
+    from scripts import _common  # noqa: F401
 
 import argparse
 import csv
