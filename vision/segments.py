@@ -6,13 +6,28 @@ A segment is ``(label, score, mask)`` with a full-resolution bool mask.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import cv2
 import numpy as np
 
 # Plate (kraft, coloured) vs onderleggertje (white lace): decided by Lab chroma of the mask, NOT by height (ZED depth
-# noise ~8 mm is as thick as the difference). >= FLAT_ROUND_CHROMA -> plate. Tune on site with the c=<chroma> HUD text.
+# noise ~8 mm is as thick as the difference). >= threshold -> plate. Measure it on site (scripts/calibrate_colour.py
+# writes vision/calib/colour.json); the viewers print c=<chroma> per object. Seen live: doilies 5-9, plates 11-16.
 FLAT_ROUND = ("paper_plate", "onderleggertje")
-FLAT_ROUND_CHROMA = 12.0
+COLOUR_FILE = Path(__file__).resolve().parent / "calib" / "colour.json"
+DEFAULT_FLAT_ROUND_CHROMA = 10.0
+
+
+def load_flat_round_chroma(path: Path = COLOUR_FILE) -> float:
+    try:
+        return float(json.loads(Path(path).read_text())["flat_round_chroma"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return DEFAULT_FLAT_ROUND_CHROMA
+
+
+FLAT_ROUND_CHROMA = load_flat_round_chroma()
 
 
 def to_lab(bgr: np.ndarray) -> np.ndarray:
@@ -29,8 +44,8 @@ def mask_chroma(lab: np.ndarray, mask: np.ndarray) -> float:
     return float(np.median(np.linalg.norm(px[:, 1:] - 128, axis=1)))
 
 
-def flat_round_label(chroma: float) -> str:
-    return "paper_plate" if chroma >= FLAT_ROUND_CHROMA else "onderleggertje"
+def flat_round_label(chroma: float, threshold: float | None = None) -> str:
+    return "paper_plate" if chroma >= (FLAT_ROUND_CHROMA if threshold is None else threshold) else "onderleggertje"
 
 
 def clean_mask(m: np.ndarray) -> np.ndarray:
@@ -62,3 +77,14 @@ def refine_segments(bgr: np.ndarray, segs: list[tuple[str, float, np.ndarray]]) 
             lbl = flat_round_label(mask_chroma(lab, m))
         out.append((lbl, sc, m))
     return out
+
+
+def fit_flat_round_threshold(plates: list[float], doilies: list[float]) -> tuple[float, float] | None:
+    """Labelled chromas -> (threshold, margin): midpoint of the gap between the classes and half the gap width.
+    None when they overlap (colour alone can't separate them) or a class is empty."""
+    if not plates or not doilies:
+        return None
+    lo, hi = max(doilies), min(plates)
+    if hi <= lo:
+        return None
+    return (lo + hi) / 2, (hi - lo) / 2

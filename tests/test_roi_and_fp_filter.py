@@ -224,19 +224,55 @@ def test_mask_chroma_ignores_lace_holes():
     assert flat_round_label(mask_chroma(lab, mask)) == "onderleggertje"
 
 
-def test_sim_segmenter_and_overlay_match_scene(tmp_path):
-    """The simulator goes through the same refine/colour path and the shared overlay as a real camera."""
+def test_sim_goes_through_detect_live_and_overlay(tmp_path):
+    """The simulator uses the same ObjectLocator.detect / LiveDetector / overlay path as a real camera."""
     from sim.fairino.sim_objects import spawn_demo_set
+    from vision.api import ObjectLocator
     from vision.camera import FairinoSimCamera
-    from vision.learned import make_segmenter
-    from vision.overlay import draw_segments
+    from vision.live import LiveDetector
+    from vision.overlay import detections_to_segments, draw_segments
 
     scene = tmp_path / "scene.json"
     spawn_demo_set(path=scene)
     cam = FairinoSimCamera(scene_path=scene)
-    seg = make_segmenter(cam)
-    img = cam.read()
+    loc = ObjectLocator(cam, frames=1)
+    live = LiveDetector(loc)
+    for _ in range(3):
+        img = cam.read()
+        dets = live.update(img, cam.read_depth(), cam.K)
     truth = sorted(d.label for d in cam.last_detections)
-    got = sorted(lbl for lbl, _, _ in seg.segment(img))
-    assert len(truth) == 4 and got == truth  # colour rule agrees with the sim's rendered colours (plate vs onderleggertje)
-    assert draw_segments(img, seg.segment(img)).shape == img.shape
+    assert len(truth) == 4 and sorted(d.label for d in dets) == truth  # colour rule agrees with sim colours
+    assert draw_segments(img, detections_to_segments(dets, img.shape[:2])).shape == img.shape
+
+
+def test_fit_flat_round_threshold():
+    from vision.segments import fit_flat_round_threshold
+
+    thr, margin = fit_flat_round_threshold([11, 15, 16], [5, 8, 9])
+    assert thr == 10.0 and margin == 1.0
+    assert fit_flat_round_threshold([9, 15], [10, 5]) is None  # overlap
+    assert fit_flat_round_threshold([], [5]) is None
+
+
+def test_tracker_votes_flat_round_by_median_chroma():
+    from vision.detect import Detection
+    from vision.tracker import TemporalObjectTracker
+
+    tr = TemporalObjectTracker(min_hits=2, window=5)
+    for chroma, lbl in [(14, "paper_plate"), (9.5, "onderleggertje"), (13, "paper_plate"), (9.0, "onderleggertje"),
+                        (15, "paper_plate")]:
+        d = Detection(lbl, (10.0, 10.0), 0.0, (5.0, 5.0), 100.0, np.zeros((0, 1, 2), np.float32), 0.9)
+        d.xy, d.height, d.chroma = (0.3, -0.3), 0.02, chroma
+        d.closing_yaw, d.length, d.width, d.area_m2 = 0.0, 0.18, 0.18, 0.0257
+        out = tr.update([d])
+    assert out[0].label == "paper_plate"  # median chroma 13 >= 10, regardless of the flickering per-frame label
+
+
+def test_roi_filter_keeps_full_mask():
+    from vision.roi import ImageROI
+
+    roi = ImageROI(rect=(0.0, 0.0, 1.0, 1.0), exclude_rects=[(0.0, 0.0, 0.2, 1.0)])
+    m = np.zeros((100, 100), bool)
+    m[40:60, 10:50] = True  # 10 of 40 columns inside the exclusion zone
+    (_, _, out), = roi.filter_segments([("paper_plate", 0.9, m)], (100, 100))
+    assert out.sum() == m.sum()

@@ -104,6 +104,7 @@ class _TrackState:
     areas: deque[float] = field(default_factory=deque)
     scores: deque[float] = field(default_factory=deque)
     labels: deque[str] = field(default_factory=deque)
+    chromas: deque[float] = field(default_factory=deque)
     hits: int = 0
     misses: int = 0
     last_seen_ts: float = 0.0
@@ -123,6 +124,11 @@ class _TrackState:
             dq.append(val)
             while len(dq) > self.window:
                 dq.popleft()
+        chroma = getattr(det, "chroma", None)
+        if chroma is not None and np.isfinite(chroma):
+            self.chromas.append(float(chroma))
+            while len(self.chromas) > self.window:
+                self.chromas.popleft()
         self.hits += 1
         self.misses = 0
         self.last_seen_ts = ts
@@ -135,6 +141,10 @@ class _TrackState:
 
     @property
     def majority_label(self) -> str:
+        from vision.segments import FLAT_ROUND, flat_round_label
+
+        if self.chromas and self.labels[-1] in FLAT_ROUND:  # plate vs onderleggertje: median colour over the window
+            return flat_round_label(float(np.median(self.chromas)))
         counts = Counter(self.labels)
         top_n = counts.most_common(1)[0][1]
         # Break ties in favor of the most recent label
