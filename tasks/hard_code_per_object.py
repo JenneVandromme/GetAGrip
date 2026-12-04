@@ -223,6 +223,7 @@ class ScrapeGraspConfig:
     finger: ParallelogramFinger = field(default_factory=ParallelogramFinger)
     joint_speed: float = 0.3                # rad/s for move_to_joint_configuration (MoveJ)
     linear_speed: float = 0.02              # m/s for linear moves (MoveL)
+    cup_linear_speed: float = 1.2           # m/s cup approach + lift after grabbing: 60 % of the FR3 max 2 m/s (2026-12-04)
     move_timeout_s: float = 120.0           # covers long MoveL cup transits even at slow real-robot speed (30%, 2 cm/s)            # seconds per arm motion
 
 
@@ -1042,7 +1043,7 @@ def descend_to_table(robot, plan: ScrapeGraspPlan, cfg: ScrapeGraspConfig = Scra
 def approach_cup(robot, plan: CupGraspPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
     """Horizontal MoveL from the pre-grasp pose until the fingertips are ``cup_overshoot_m`` past the cup centre."""
     _wait_move(
-        robot.move_linear_to_tcp_pose(plan.T_grasp, linear_speed=cfg.linear_speed),
+        robot.move_linear_to_tcp_pose(plan.T_grasp, linear_speed=cfg.cup_linear_speed),
         "cup_grasp",
         cfg.move_timeout_s,
     )
@@ -1060,7 +1061,8 @@ def grab_cup(gripper, pct: float | None = None, speed: float | None = None) -> N
     gripper.set_both(pct, pct)
 
 
-def lift(robot, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), rotation: np.ndarray | None = None) -> None:
+def lift(robot, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), rotation: np.ndarray | None = None,
+         speed: float | None = None) -> None:
     """Lift ``cfg.lift_height_m`` straight up (MoveL) from where the TCP is now.
 
     ``rotation`` (3x3) overrides the hand orientation, e.g. to stay exactly perpendicular to the table.
@@ -1069,7 +1071,8 @@ def lift(robot, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), rotation: np.ndarr
     if rotation is not None:
         T[:3, :3] = rotation
     T[2, 3] += cfg.lift_height_m
-    _wait_move(robot.move_linear_to_tcp_pose(T, linear_speed=cfg.linear_speed), "lift", cfg.move_timeout_s)
+    _wait_move(robot.move_linear_to_tcp_pose(T, linear_speed=cfg.linear_speed if speed is None else speed), "lift",
+               cfg.move_timeout_s)
 
 
 def move_vertical(robot, dz_m: float, cfg: ScrapeGraspConfig = ScrapeGraspConfig(), speed: float | None = None,
@@ -1171,7 +1174,7 @@ def execute_cup_grasp(
     grab_cup(gripper, plan.squeeze_pct, speed=cfg.finger_speed)
     if on_grasped is not None:
         on_grasped()
-    _wait_move(robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.linear_speed), "cup_lift", cfg.move_timeout_s)
+    _wait_move(robot.move_linear_to_tcp_pose(plan.T_lift, linear_speed=cfg.cup_linear_speed), "cup_lift", cfg.move_timeout_s)
 
 
 def carry_lid_over_cup(robot, plan: LidOnCupPlan, cfg: ScrapeGraspConfig = ScrapeGraspConfig()) -> None:
