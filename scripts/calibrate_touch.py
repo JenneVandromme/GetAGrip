@@ -27,7 +27,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from fairino_check import add_target_args, confirm, connect, read_status, set_manual
+from fairino_check import add_target_args, connect, enter_drag, set_manual
 
 from vision.calibration import (DEFAULT_CALIB, board_corners_page, camera_pose_from_points, detect_board,
                                 fit_rigid, table_calibration_from_pose)
@@ -133,14 +133,8 @@ def main() -> None:
         time.sleep(0.3)
         drag = False
         if args.drag:
-            st = read_status(sdk)
-            if st["fault"] != (0, 0):
-                raise SystemExit(f"Controller fault {st['fault']}: clear it first (fairino_check.py --reset --manual).")
-            print("Turning drag mode ON. Hold the arm: it can sag if the payload isn't configured.")
-            if not confirm(args):
+            if not enter_drag(sdk, args):
                 return
-            if sdk.Mode(1) != 0 or sdk.DragTeachSwitch(1) != 0:
-                raise SystemExit("Could not enable drag mode.")
             drag = True
         xyz, px, z_board, rms_list, img_last = [], [], [], [], None
         touched_px, touched_xyz = [], []
