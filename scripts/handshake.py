@@ -156,8 +156,6 @@ def main() -> None:
         raise SystemExit("--viewer isn't supported here (the camera window needs the main thread)")
     if args.friction and (len(args.friction) not in (1, 6) or not all(0 <= c <= 1 for c in args.friction)):
         raise SystemExit("--friction: 1 or 6 values between 0 and 1")
-    if args.joint_speed > 0.6:
-        raise SystemExit("--joint-speed > 0.6 rad/s: too fast near people")
 
     with connect(args.ip, args.sim, False) as robot:
         arm = Arm(robot, args)
