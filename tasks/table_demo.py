@@ -73,14 +73,15 @@ TOPIC_TASK_STATE = "task/state"
 # MAGIC NUMBERS: Set-table layout (robot base frame, metres & degrees)
 # Edit these coordinates on site after calibrating the table!
 # ===========================================================================
-PLATE_CENTER_XY = (0.05, -0.45)
+SET_TABLE_SHIFT_X = 0.15  # whole table setting moved +15 cm in x (2026-12-04, user request)
+PLATE_CENTER_XY = (0.05 + SET_TABLE_SHIFT_X, -0.45)
 
 TABLE_SETTING_TARGETS: dict[str, ObjectPose] = {
     "onderleggertje": ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
     "paper_plate":    ObjectPose(x=PLATE_CENTER_XY[0], y=PLATE_CENTER_XY[1]),
-    "paper_napkin":   ObjectPose(x=-0.16, y=-0.45, yaw=float(np.radians(90.0))),  # long side along Y
+    "paper_napkin":   ObjectPose(x=-0.16 + SET_TABLE_SHIFT_X, y=-0.45, yaw=float(np.radians(90.0))),  # long side along Y
     # Cup uses a horizontal wrist (310 mm flange+tool reaches forward), so r ~ 0.58-0.65 m is ideal.
-    "coffee_cup":     ObjectPose(x=0.18, y=-0.58),                                # horizontal side grasp
+    "coffee_cup":     ObjectPose(x=0.18 + SET_TABLE_SHIFT_X, y=-0.58),            # horizontal side grasp
 }
 
 # Exact order for setting the table; cleanup runs in the reverse order.
@@ -357,10 +358,21 @@ def make_park_fn(
     *,
     get_obstacles_fn: Callable[[], dict[str, ObjectPose]] | None = None,
     get_table_z_fn: Callable[[], float] | None = None,
+    home_q=None,
 ) -> Callable[[], None] | None:
-    """MoveJ (collision-free) to poses/park.json out of camera view before rescans; None if no robot / pose."""
+    """MoveJ (collision-free) before every rescan: to ``home_q`` (the start pose) if given, else poses/park.json."""
     if robot is None:
         return None
+    if home_q is not None:
+        q_home = np.asarray(home_q, dtype=float)
+
+        def home() -> None:
+            print("  [Vision] back to the start pose before rescanning")
+            obs = get_obstacles_fn() if get_obstacles_fn is not None else None
+            tz = float(get_table_z_fn()) if get_table_z_fn is not None else -0.0703
+            move_to_joint_safe(robot, q_home, tz, obs, cfg, step_name="start_pose", fingers_open=True)
+
+        return home
     if not PARK_POSE.exists():
         print(f"  [Vision] WARNING: {PARK_POSE.name} missing -> rescans happen with the arm wherever it is "
               "(record one out of camera view: uv run python scripts/fairino_teach.py record park)")
@@ -668,7 +680,9 @@ class TableDemoPipeline:
         bus=None,
         verify_rescan: bool = False,
         rescan_each_move: bool = True,
+        home_q=None,
     ) -> None:
+        self.home_q = home_q  # start pose: the arm returns here + rescans before every pick
         self.robot = robot
         self.rescan_each_move = rescan_each_move
         self.gripper = gripper
@@ -720,6 +734,7 @@ class TableDemoPipeline:
                 self.cfg,
                 get_obstacles_fn=lambda: self.current_poses,
                 get_table_z_fn=lambda: self.table_z,
+                home_q=self.home_q,
             )
             if (self.rescan_each_move and not self.dry_run)
             else None
@@ -1232,7 +1247,7 @@ def main() -> None:
                 else:
                     TableDemoPipeline(
                         robot, gripper, get_objects, gestures=gestures, cfg=cfg, bus=bus,
-                        verify_rescan=args.verify_rescan, rescan_each_move=not args.no_rescan,
+                        verify_rescan=args.verify_rescan, rescan_each_move=not args.no_rescan, home_q=q_home,
                     ).run()
         except KeyboardInterrupt:
             print("Stopped by Ctrl+C.")
