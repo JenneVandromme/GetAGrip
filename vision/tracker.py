@@ -214,12 +214,14 @@ class TemporalObjectTracker:
         max_misses: int = 3,
         window: int = 7,
         label_mismatch_penalty_m: float = 0.025,
+        emit_missed: bool = True,
     ) -> None:
         self.match_radius_m = float(match_radius_m)
         self.min_hits = max(1, int(min_hits))
         self.max_misses = max(0, int(max_misses))
         self.window = max(1, int(window))
         self.label_mismatch_penalty_m = float(label_mismatch_penalty_m)
+        self.emit_missed = bool(emit_missed)
         self._next_id = 1
         self._tracks: dict[int, _TrackState] = {}
 
@@ -230,7 +232,10 @@ class TemporalObjectTracker:
     def update(self, detections: Sequence[Detection], *, ts: float | None = None) -> list[TrackedObject]:
         """Ingest one frame's detections and return currently confirmed `TrackedObject`s."""
         now = time.monotonic() if ts is None else float(ts)
-        dets = [d for d in detections if getattr(d, "xy", None) is not None]
+        dets = sorted(
+            (d for d in detections if getattr(d, "xy", None) is not None),
+            key=lambda d: (-float(getattr(d, "score", 1.0)), -float(getattr(d, "area_m2", 0.0))),
+        )
 
         # Build candidate (cost, track_id, det_idx) pairs within match_radius_m
         pairs: list[tuple[float, int, int]] = []
@@ -261,20 +266,33 @@ class TemporalObjectTracker:
                 if tr.misses > self.max_misses:
                     del self._tracks[tid]
 
-        # Spawn new tracks for unmatched detections
+        # Spawn new tracks for unmatched detections (skip same-frame duplicates of an active same-label track)
         for di, d in enumerate(dets):
             if di in matched_dets:
+                continue
+            dx, dy = float(d.xy[0]), float(d.xy[1])
+            d_lbl = str(d.label)
+            if any(
+                self._tracks[tid].majority_label == d_lbl
+                and math.hypot(dx - self._tracks[tid].median_xy[0], dy - self._tracks[tid].median_xy[1]) <= self.match_radius_m
+                for tid in matched_tracks
+            ):
                 continue
             tid = self._next_id
             self._next_id += 1
             tr = _TrackState(track_id=tid, window=self.window)
             tr.push(d, now)
             self._tracks[tid] = tr
+            matched_tracks.add(tid)
 
         return self.confirmed_tracks()
 
     def confirmed_tracks(self) -> list[TrackedObject]:
-        out = [tr.snapshot() for tr in self._tracks.values() if tr.hits >= self.min_hits]
+        out = [
+            tr.snapshot()
+            for tr in self._tracks.values()
+            if tr.hits >= self.min_hits and (self.emit_missed or tr.misses == 0)
+        ]
         return sorted(out, key=lambda t: -t.area_m2)
 
     def confirmed_detections(self) -> list[Detection]:

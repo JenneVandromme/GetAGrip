@@ -14,9 +14,15 @@ from vision.tracker import TemporalObjectTracker
 
 class LiveDetector:
     def __init__(self, locator, *, min_hits: int = 2, max_misses: int = 3, window: int = 5,
-                 match_radius_m: float = 0.06) -> None:
+                 match_radius_m: float = 0.06, emit_missed: bool = False) -> None:
         self.locator = locator  # vision.api.ObjectLocator (real or sim camera)
-        self._kw = dict(match_radius_m=match_radius_m, min_hits=min_hits, max_misses=max_misses, window=window)
+        self._kw = dict(
+            match_radius_m=match_radius_m,
+            min_hits=min_hits,
+            max_misses=max_misses,
+            window=window,
+            emit_missed=emit_missed,
+        )
         self.tracker = TemporalObjectTracker(**self._kw)
         self._lock = threading.Lock()
 

@@ -195,7 +195,7 @@ def _stabilize_frames(
     centers: list[np.ndarray] = []
     for objs in per_frame:
         used_clusters: set[int] = set()
-        for o in objs:
+        for o in sorted(objs, key=lambda x: -x.confidence):
             xy = o.position[:2]
             best_idx, best_key = None, None
             for idx, grp in enumerate(clusters):
@@ -208,6 +208,12 @@ def _stabilize_frames(
                     if best_key is None or key < best_key:
                         best_idx, best_key = idx, key
             if best_idx is None:
+                if any(
+                    float(np.linalg.norm(xy - centers[idx])) <= match_radius_m
+                    and any(g.label == o.label for g in clusters[idx])
+                    for idx in used_clusters
+                ):
+                    continue
                 clusters.append([o])
                 centers.append(xy.copy())
                 used_clusters.add(len(clusters) - 1)

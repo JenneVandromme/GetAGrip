@@ -111,3 +111,78 @@ def test_detect_stack_relations():
     pairs = {(r["top"], r["bottom"]) for r in rels}
     assert ("paper_plate", "onderleggertje") in pairs
     assert ("lid", "coffee_cup") in pairs
+
+
+def test_live_tracker_drops_stale_box_immediately_when_object_moves():
+    """Moving an object > match_radius_m must not keep a ghost box at the old spot or double-count it."""
+    from vision.live import LiveDetector
+
+    class _FakeLocator:
+        def __init__(self):
+            self.dets = []
+
+        def detect(self, _img, _depth, _K):
+            return list(self.dets)
+
+    loc = _FakeLocator()
+    live = LiveDetector(loc, min_hits=2, max_misses=3, window=5, match_radius_m=0.06)
+
+    # Frame 1 & 2: cup at A = (0.20, -0.40) -> confirmed at A
+    loc.dets = [_fake_det("coffee_cup", (0.20, -0.40), height=0.10, area=0.004)]
+    assert live.update(None, None, None) == []
+    out2 = live.update(None, None, None)
+    assert len(out2) == 1
+    orig_id = out2[0].track_id
+
+    # Frame 3: cup moved to B = (0.36, -0.40) -> old box at A must vanish immediately (no ghost!)
+    loc.dets = [_fake_det("coffee_cup", (0.36, -0.40), height=0.10, area=0.004)]
+    out3 = live.update(None, None, None)
+    assert out3 == []
+
+    # Frame 4: cup confirmed at B -> exactly 1 cup at B (never double-counted with A!)
+    out4 = live.update(None, None, None)
+    assert len(out4) == 1
+    assert abs(out4[0].xy[0] - 0.36) < 1e-6
+
+    # Brief 1-frame miss of a stationary object keeps track state warm and resumes immediately
+    loc.dets = []
+    assert live.update(None, None, None) == []
+    loc.dets = [_fake_det("coffee_cup", (0.36, -0.40), height=0.10, area=0.004)]
+    out6 = live.update(None, None, None)
+    assert len(out6) == 1
+    assert out6[0].track_id == out4[0].track_id
+    assert out6[0].track_id != orig_id
+
+
+def test_tracker_and_segments_suppress_same_label_duplicates_but_keep_stacked():
+    from vision.segments import deduplicate_segments
+
+    tracker = TemporalObjectTracker(match_radius_m=0.06, min_hits=2, max_misses=2, emit_missed=False)
+    for ts in (1.0, 2.0):
+        d_hi = _fake_det("coffee_cup", (0.20, -0.40), height=0.10, area=0.004)
+        d_hi.score = 0.92
+        d_lo = _fake_det("coffee_cup", (0.22, -0.405), height=0.10, area=0.003)
+        d_lo.score = 0.65
+        # Stacked plate on onderleggertje within match_radius_m must NOT be deduplicated across classes
+        plate = _fake_det("paper_plate", (0.05, -0.45), height=0.02, area=0.025)
+        doily = _fake_det("onderleggertje", (0.055, -0.448), height=0.002, area=0.028)
+        out = tracker.update([d_hi, d_lo, plate, doily], ts=ts)
+    assert sorted(o.label for o in out) == ["coffee_cup", "onderleggertje", "paper_plate"]
+    cup = next(o for o in out if o.label == "coffee_cup")
+    assert abs(cup.xy[0] - 0.20) < 1e-6
+
+    full = np.zeros((100, 100), dtype=bool)
+    full[20:60, 20:60] = True
+    partial = np.zeros((100, 100), dtype=bool)
+    partial[25:55, 25:55] = True
+    kept = deduplicate_segments([
+        ("coffee_cup", 0.60, partial),
+        ("coffee_cup", 0.90, full),
+        ("paper_plate", 0.85, partial),
+        ("onderleggertje", 0.80, full),
+    ])
+    assert [(lbl, round(sc, 2)) for lbl, sc, _ in kept] == [
+        ("coffee_cup", 0.90),
+        ("paper_plate", 0.85),
+        ("onderleggertje", 0.80),
+    ]

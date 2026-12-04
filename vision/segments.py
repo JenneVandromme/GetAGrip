@@ -155,8 +155,35 @@ def clean_mask(m: np.ndarray) -> np.ndarray:
     return out > 0
 
 
+def deduplicate_segments(
+    segs: list[tuple[str, float, np.ndarray]],
+    min_overlap: float = 0.55,
+) -> list[tuple[str, float, np.ndarray]]:
+    """Drop lower-scoring same-label masks that largely overlap an already-kept mask (e.g. partial + full YOLOE hit).
+    Different labels (e.g. paper_plate on onderleggertje, lid on coffee_cup) are always preserved."""
+    if len(segs) <= 1:
+        return segs
+    ranked = sorted(segs, key=lambda s: (-float(s[1]), -int(np.count_nonzero(s[2]))))
+    kept: list[tuple[str, float, np.ndarray, int]] = []
+    for lbl, sc, mask in ranked:
+        area = int(np.count_nonzero(mask))
+        if area == 0:
+            continue
+        is_dup = False
+        for k_lbl, _, k_mask, k_area in kept:
+            if k_lbl != lbl:
+                continue
+            inter = int(np.count_nonzero(k_mask & mask))
+            if inter / min(k_area, area) >= min_overlap:
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append((lbl, sc, mask, area))
+    return [(lbl, sc, m) for lbl, sc, m, _ in kept]
+
+
 def refine_segments(bgr: np.ndarray, segs: list[tuple[str, float, np.ndarray]]) -> list[tuple[str, float, np.ndarray]]:
-    """clean_mask every segment, then settle plate vs onderleggertje by their lace (colour only for tiny masks)."""
+    """clean_mask every segment, settle plate vs onderleggertje by their lace, and drop same-label duplicates."""
     if not segs:
         return segs
     lab = to_lab(bgr)
@@ -167,7 +194,7 @@ def refine_segments(bgr: np.ndarray, segs: list[tuple[str, float, np.ndarray]]) 
         if lbl in FLAT_ROUND and m.any():
             lbl = classify_flat_round(gray, lab, m, lbl)[0]
         out.append((lbl, sc, m))
-    return out
+    return deduplicate_segments(out)
 
 
 def fit_flat_round_threshold(plates: list[float], doilies: list[float]) -> tuple[float, float] | None:
