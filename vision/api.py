@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -266,6 +267,7 @@ class ObjectLocator:
         self.min_hits = min_hits
         self.match_radius_m = float(match_radius_m)
         self.last_image, self.last_detections = None, []
+        self._lock = threading.RLock()  # the segmenter is not thread-safe: live viewer and scans share it
         if roi == "auto":
             auto_ok = isinstance(camera, str) or calib is None or isinstance(calib, (str, Path)) or seg == "yoloe"
             self.roi = load_optional_roi() if auto_ok else None
@@ -306,6 +308,43 @@ class ObjectLocator:
         locator_kw.setdefault("roi", self.roi)
         self.locator = Locator(self.calib, bg, segmenter=segmenter, **locator_kw)
 
+    def set_roi(self, roi) -> None:
+        """Change the object-detection ROI everywhere it is used (this object, the Locator)."""
+        from vision.roi import parse_roi
+
+        with self._lock:
+            self.roi = parse_roi(roi)
+            if self.locator is not None:
+                self.locator.roi = self.roi
+
+    def detect(self, img, depth, K) -> list:
+        """One frame -> ``Detection`` list (robot frame). THE single detection path: scans, the perception node's
+        live view and zed_live all call this. Sim: the rendered scene's shapes, run through the same colour rule."""
+        with self._lock:
+            if self._is_sim:
+                import copy
+
+                from vision.segments import FLAT_ROUND, flat_round_label, mask_chroma, to_lab
+
+                dets = [copy.copy(d) for d in getattr(self.cam, "last_detections", [])]
+                lab = to_lab(img)
+                above = np.zeros(img.shape[:2], bool)  # the sim paints lowest-first: judge only the visible part
+                for d in reversed(dets):
+                    m = np.zeros(img.shape[:2], np.uint8)
+                    cv2.fillPoly(m, [np.asarray(d.contour, np.int32).reshape(-1, 1, 2)], 1)
+                    visible = (m > 0) & ~above
+                    above |= m > 0
+                    if visible.sum() < 200:  # e.g. an onderleggertje almost hidden under its plate: keep ground truth
+                        continue
+                    d.chroma = mask_chroma(lab, visible)
+                    if d.label in FLAT_ROUND:
+                        d.label = flat_round_label(d.chroma)
+                if self._workspace is not None:
+                    (x0, x1), (y0, y1) = self._workspace
+                    dets = [d for d in dets if x0 <= d.xy[0] <= x1 and y0 <= d.xy[1] <= y1]
+                return dets
+            return self.locator.locate(img, depth, K)
+
     def get_objects(self, labels: tuple[str, ...] | None = None, frames: int | None = None,
                     min_hits: int | None = None) -> list[SeenObject]:
         """Grab ``frames`` fresh frames, stabilize detections across them, and return objects (most confident first)."""
@@ -319,13 +358,7 @@ class ObjectLocator:
                     raise
                 break
             stamp = getattr(self.cam, "stamp", None) or time.time()
-            if self._is_sim:
-                dets = list(getattr(self.cam, "last_detections", []))
-                if self._workspace is not None:
-                    (x0, x1), (y0, y1) = self._workspace
-                    dets = [d for d in dets if x0 <= d.xy[0] <= x1 and y0 <= d.xy[1] <= y1]
-            else:
-                dets = self.locator.locate(img, self.cam.read_depth(), self.cam.K)
+            dets = self.detect(img, self.cam.read_depth() if hasattr(self.cam, "read_depth") else None, self.cam.K)
             self.last_image, self.last_detections = img, dets
             frame_objs = [SeenObject.from_detection(d, self.calib.table_z, stamp) for d in dets]
             frame_objs = [o for o in frame_objs if o.confidence >= self.min_confidence]

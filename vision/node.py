@@ -98,6 +98,8 @@ class PerceptionNode:
         hand_det: Any = None,
         table_calib: Any = None,
         hand_calib: Any = None,
+        live: bool = True,
+        live_hz: float = 3.0,
     ) -> None:
         from vision.calibration import DEFAULT_CALIB as DEFAULT_TABLE_CALIB, TableCalibration
         from vision.camera import open_camera, supports_depth
@@ -167,6 +169,20 @@ class PerceptionNode:
                 roi=self.roi,
             )
 
+        # Live view of what a scan would see: same ObjectLocator.detect + tracking, in the background at ~live_hz
+        self._live = None
+        self._live_dets: list = []
+        self._live_frame: tuple | None = None
+        self._live_stop = threading.Event()
+        self._live_thread: threading.Thread | None = None
+        if live and self.locator is not None and hasattr(self.locator, "detect"):
+            from vision.live import LiveDetector
+
+            self._live = LiveDetector(self.locator)
+            self._live_period = 1.0 / max(float(live_hz), 0.2)
+            self._live_thread = threading.Thread(target=self._live_loop, daemon=True, name="perception-live")
+            self._live_thread.start()
+
         # Keep MediaPipe HandDetector + PoseHold warm in memory
         self.hand_det = hand_det
         self.hold = None
@@ -197,7 +213,30 @@ class PerceptionNode:
         self.bus.subscribe(TOPIC_TASK_OBJECTS, self._on_task_objects)
         self.bus.subscribe(TOPIC_TASK_PROMPT, self._on_task_prompt)
 
+    def _live_loop(self) -> None:
+        """Background detection on the newest frame (never blocks the HUD / gesture loop; errors don't kill it)."""
+        last_err, seen = "", None
+        while not self._live_stop.is_set():
+            with self._state_lock:
+                fr = self._live_frame
+            if fr is None or fr is seen:
+                self._live_stop.wait(0.05)
+                continue
+            seen = fr
+            img, depth, K = fr
+            t0 = time.monotonic()
+            try:
+                dets = self._live.update(img, depth, K)
+                with self._state_lock:
+                    self._live_dets = dets
+            except Exception as exc:
+                if str(exc) != last_err:
+                    last_err = str(exc)
+                    print(f"[perception_node] live detection error: {exc}")
+            self._live_stop.wait(max(0.0, self._live_period - (time.monotonic() - t0)))
+
     def close(self) -> None:
+        self._live_stop.set()
         if self.hand_det is not None and hasattr(self.hand_det, "close"):
             try:
                 self.hand_det.close()
@@ -326,6 +365,9 @@ class PerceptionNode:
             time.sleep(0.1)
             return True
         self._consecutive_read_errors = 0
+        if self._live is not None and (depth_raw is not None or self._is_sim_cam):
+            with self._state_lock:
+                self._live_frame = (img, depth_raw, self.cam.K)  # unmirrored: detection works in camera coordinates
         depth_disp = cv2.flip(depth_raw, 1) if (self.mirror and depth_raw is not None) else depth_raw
         if self.mirror:
             img = cv2.flip(img, 1)
@@ -382,8 +424,11 @@ class PerceptionNode:
         if hb is not None:
             cv2.rectangle(vis, (hb[0], hb[1]), (hb[2] - 1, hb[3] - 1), (0, 255, 120), 1, cv2.LINE_AA)
             cv2.putText(vis, "HAND ROI", (hb[0] + 6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 120), 1, cv2.LINE_AA)
-        last = getattr(self.locator, "last_detections", None) if self.locator is not None else None
-        if last and not self.mirror:  # masks + labels (+ chroma) of the last object scan, same overlay as zed_live
+        with self._state_lock:
+            last = list(self._live_dets) if self._live is not None else []
+        if self._live is None and self.locator is not None:
+            last = list(getattr(self.locator, "last_detections", None) or [])  # no live thread: last scan
+        if last and not self.mirror:  # masks + labels (+ chroma): the same pipeline and overlay as zed_live
             from vision.overlay import detections_to_segments, draw_segments
 
             vis = draw_segments(vis, detections_to_segments(last, vis.shape[:2]))
@@ -405,7 +450,7 @@ class PerceptionNode:
             K_arr = np.asarray(K_cur, float)
             for lbl, p_dict in poses.items():
                 fp = footprints.get(lbl)
-                if fp is not None and len(fp) >= 3:
+                if fp is not None and len(fp) >= 3 and not last:  # masks already show the objects
                     pts_2d = []
                     for vx, vy in fp:
                         pc_fp = T_cb @ np.array([vx, vy, table_z, 1.0])
@@ -460,9 +505,9 @@ class PerceptionNode:
                 self.roi = new_roi
                 new_roi.save(DEFAULT_ROI)
                 if self.locator is not None:
-                    self.locator.roi = new_roi
-                    if getattr(self.locator, "locator", None) is not None:
-                        self.locator.locator.roi = new_roi
+                    self.locator.set_roi(new_roi)
+                    if self._live is not None:
+                        self._live.reset()
                 print(f"[perception_node] Updated object ROI -> {new_roi.rect} ({DEFAULT_ROI})")
         elif key == ord("s") and self.locator is not None:
             try:
@@ -487,6 +532,8 @@ def main() -> None:
     p.add_argument("--no-roi", action="store_true", help="disable image ROI filter for object detection")
     p.add_argument("--no-objects", action="store_true", help="skip loading YOLOE object locator")
     p.add_argument("--no-hands", action="store_true", help="skip loading MediaPipe hand detector")
+    p.add_argument("--no-live", action="store_true", help="HUD shows only the last scan instead of live detections")
+    p.add_argument("--live-hz", type=float, default=3.0, help="live detection rate for the HUD (default 3)")
     p.add_argument("--no-mirror", action="store_true", help="disable selfie mirroring on webcam")
     p.add_argument("--headless", action="store_true", help="do not open the OpenCV HUD window")
     p.add_argument("--scan-on-start", action="store_true", help="run an initial object scan immediately on startup")
@@ -511,6 +558,8 @@ def main() -> None:
             enable_hands=not args.no_hands,
             mirror=mirror,
             show=not args.headless,
+            live=not args.no_live,
+            live_hz=args.live_hz,
         ) as node:
             print(
                 f"[perception_node] Ready on camera={args.camera!r} "

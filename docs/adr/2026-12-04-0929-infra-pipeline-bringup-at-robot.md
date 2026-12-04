@@ -49,3 +49,26 @@ Area: infra
   old BLE link (MEGAGRIPPER stops advertising): `bluetoothctl disconnect EA:3D:94:4F:E4:13` fixes it. A ~square napkin got
   yaw=None (round test) and the napkin planner refused it, so paper_napkin is now never "round" (`SeenObject.from_detection`).
   Cup grasp height 7 -> 8 cm (team decision at the robot). `--lift-mm 300/400` cup plans are reachable (flat objects are not).
+- 2026-12-04 11:20: **Horizontal (cup) grasp: gripper rolled 180 deg, connector on TOP** (it hit the table side).
+  `ScrapeGraspConfig.cup_roll_180=True` flips tool x/y in `tcp_pose_horizontal` (grasp + place). The J6-only roll is
+  impossible (needs J6=180, soft limit +-175), so the arm uses the wrist-flipped branch (J4 ~+70, J5 ~-62). New
+  `poses/cup_ready.json` = rolled pregrasp +150 mm in that branch (max 35 deg joint change to the pregrasp); it is the first
+  IK seed in `_pose_seeds`. Play `cup_ready` before a cup grasp so the wrist flip happens high, not next to the table.
+- 2026-12-04 11:10: **depth correction refit on the ROI only** (`fit_depth_scale.py` now masks to `vision/calib/roi.json`). The whole-field fit
+  (1.0543, +6.8 mm; pixels out to 1.5 m) overshot by +11 mm in the working area (0.5-0.75 m): plates measured 188-191 mm instead of the
+  hard-coded 181 and the bare table read 10 mm too low. ROI fit: depth * 1.090 - 24.3 mm, bare-table residual 3 mm, within 1 mm of the table
+  plane at 0.5-1.5 m. Live check: plates 184-188 mm (+2..3 %, i.e. ~3 mm mask halo per side), doilies 195 (true 188), flat items 2-5 mm high.
+  Still wrong, NOT depth: napkin 228x212 (true 197x103; mask merges with something), cup 62x49 / top 98 mm (true Ø70 / 110: rim is thin in
+  depth), one plate 184x129 (occluded). Plate rim is only 6-10 mm in depth (true 20). Rerun `fit_depth_scale.py --save` after every recalibration.
+  Colour rule finding for the plate/doily labels: under the cool light unsigned chroma overlapped (plates 9.1 / 14.0, doilies 13.0 / 11.2; wrong
+  3 of 6), but the SIGNED Lab b* separates cleanly (plates +9.7 / +14.1, doilies -11.1 / -9.0) and so does lightness L (plates 184, doilies 217).
+  Not applied: another session was editing `vision/segments.py` (colour.json threshold work) at the same time.
+- 2026-12-04 11:40: **SUPERSEDES the 11:20 entry. The wrist-flipped cup_ready made the arm move into itself** (no fault,
+  stopped). Now: J6-ONLY roll. `cup_roll_deg=172` (J6 soft limit +-175, `limit_problems` keeps 2 deg margin, and the
+  controller IK refuses 175 anyway). Fingers end 8 deg short of upright, ~11 mm tip height difference. `_cup_ik_j6_roll`
+  solves the UNROLLED pose from the demo/touch2/handshake seeds (never from the current joints), adds the roll to J6 and
+  REJECTS any rolled solution whose joints 1-5 differ by >10 deg, so no wrist flips. Verified on the real controller: pregrasp
+  [73,-48,137,-88,62,172] = unrolled + J6. New `poses/cup_ready.json` = that branch +150 mm [73,-87,129,-42,62,172].
+  Transitions from the recorded poses to cup_ready all need big J5/J6 swings, so DRAG the arm near cup_ready by hand first.
+- 2026-12-04 11:45: cup grasp stopped short of the cup on the real arm: `cup_overshoot_m` 5 -> 8 cm (TCP 8 cm past the cup centre; place uses the same offset, so the cup still lands centred).
+- 2026-12-04 11:55: cup grasp works end to end on the real arm (connector up, 8 cm overshoot, 8 cm height). Cup approach + lift after grabbing now MoveL at `cup_linear_speed` 1.2 m/s (60 % of max, times the global override; was 0.02 m/s = 1 %, i.e. ~1 cm/s at global 50 %). Team choice over a 0.2 m/s middle option.

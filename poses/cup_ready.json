@@ -1,0 +1,14 @@
+{
+  "joints_deg": [
+    [
+      72.53,
+      -87.34,
+      129.1,
+      -41.76,
+      62.02,
+      172.0
+    ]
+  ],
+  "recorded": "2026-12-04 10:37:45",
+  "note": "computed: connector-up cup pregrasp +150 mm, J6-ONLY roll 172 deg (same arm branch as the unrolled grasp), cup at [0.114, -0.616]"
+}

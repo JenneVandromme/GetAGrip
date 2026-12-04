@@ -104,7 +104,8 @@ class ImageROI:
         min_overlap: float = 0.5,
         min_pixels: int = 20,
     ) -> list[tuple[str, float, np.ndarray]]:
-        """Clip segmentation masks to the ROI and drop detections mostly outside it."""
+        """Drop detections mostly outside the ROI. Masks are NOT clipped: an object touching an exclusion zone keeps its
+        true footprint (clipping shifted its centre/size and, for lace doilies, its colour statistics)."""
         if self.is_empty():
             return segs
         roi_mask = self.mask(shape)
@@ -117,7 +118,7 @@ class ImageROI:
             kept = int(clipped.sum())
             if kept < min_pixels or (kept / total) < min_overlap:
                 continue
-            out.append((lbl, sc, clipped))
+            out.append((lbl, sc, m))
         return out
 
     def draw(

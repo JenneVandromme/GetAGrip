@@ -149,7 +149,7 @@ def test_finger_pct_for_width_matches_parallelogram_kinematics():
 ])
 def test_tcp_pose_horizontal_all_closing_axes(axis, col, sign):
     approach = np.array([0.0, -1.0])  # pointing along -y (horizontal)
-    T = tcp_pose_horizontal([0.20, -0.40], approach, tcp_z=0.03, cfg=ScrapeGraspConfig(closing_axis=axis))
+    T = tcp_pose_horizontal([0.20, -0.40], approach, tcp_z=0.03, cfg=ScrapeGraspConfig(closing_axis=axis, cup_roll_deg=0.0))
     # TCP +z points horizontally along approach_dir
     assert np.allclose(T[:3, 2], [0.0, -1.0, 0.0])
     # Closing axis is strictly horizontal (z == 0) and points left -> right == cross(z_tcp, [0,0,1]) == [-1, 0, 0]
@@ -161,6 +161,16 @@ def test_tcp_pose_horizontal_all_closing_axes(axis, col, sign):
     assert np.allclose(T[:3, :3].T @ T[:3, :3], np.eye(3))
 
 
+def test_tcp_pose_horizontal_roll_connector_up():
+    """Default cup wrist is rolled ~180 deg (172, J6 limit) about the approach axis (connector on top), z unchanged."""
+    a = np.array([0.0, -1.0])
+    T0 = tcp_pose_horizontal([0.2, -0.4], a, 0.03, cfg=ScrapeGraspConfig(cup_roll_deg=0.0))
+    T1 = tcp_pose_horizontal([0.2, -0.4], a, 0.03, cfg=ScrapeGraspConfig())
+    assert np.allclose(T1[:3, 2], T0[:3, 2])
+    assert np.degrees(np.arccos(np.clip(T1[:3, 0] @ T0[:3, 0], -1, 1))) == pytest.approx(172.0, abs=0.01)
+    assert np.isclose(np.linalg.det(T1[:3, :3]), 1.0)
+
+
 def test_plan_cup_grasp_and_place_geometry():
     cfg = ScrapeGraspConfig()
     cup_xy = np.array([0.0, -0.50])
@@ -169,21 +179,22 @@ def test_plan_cup_grasp_and_place_geometry():
     assert isinstance(plan, CupGraspPlan)
     # Approaches radially from base along [0, -1]
     assert np.allclose(plan.approach_dir, [0.0, -1.0])
-    h = cfg.cup_grasp_height_m  # 7 cm
+    h = cfg.cup_grasp_height_m
     # Pre-grasp is 10 cm before cup center, cup_grasp_height_m above table_z
     assert np.allclose(plan.T_pregrasp[:3, 3], [0.0, -0.40, table_z + h])
-    # Grasp is 5 cm PAST cup center, cup_grasp_height_m above table_z
-    assert np.allclose(plan.T_grasp[:3, 3], [0.0, -0.55, table_z + h])
+    # Grasp is cup_overshoot_m PAST cup center, cup_grasp_height_m above table_z
+    ov = cfg.cup_overshoot_m
+    assert np.allclose(plan.T_grasp[:3, 3], [0.0, -0.50 - ov, table_z + h])
     # Lift is 10 cm higher than grasp, wrist stays strictly horizontal (TCP z[2] == 0)
-    assert np.allclose(plan.T_lift[:3, 3], [0.0, -0.55, table_z + h + cfg.lift_height_m])
+    assert np.allclose(plan.T_lift[:3, 3], [0.0, -0.50 - ov, table_z + h + cfg.lift_height_m])
     for T in (plan.T_pregrasp, plan.T_grasp, plan.T_lift):
         assert np.isclose(T[2, 2], 0.0)
 
     # Place cup at [0.20, -0.40] keeping same horizontal wrist orientation
     drop = plan_place_cup([0.20, -0.40], table_z, approach_dir=plan.approach_dir, cfg=cfg)
     assert isinstance(drop, CupPlacePlan)
-    # Fingertips are 5 cm past target cup center along approach_dir ([0, -1]) -> y = -0.45
-    assert np.allclose(drop.T_release[:2, 3], [0.20, -0.45])
+    # Fingertips are cup_overshoot_m past target cup center along approach_dir ([0, -1])
+    assert np.allclose(drop.T_release[:2, 3], [0.20, -0.40 - ov])
     # Release Z is cup_grasp_height_m + release_clearance above table_z
     assert np.isclose(drop.T_release[2, 3], table_z + h + cfg.release_clearance_m)
     # Retreat backs away horizontally (along -approach_dir = +y) to 10 cm before cup center

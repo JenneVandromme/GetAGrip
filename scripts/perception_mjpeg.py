@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 from vision.camera import open_camera
-from vision.overlay import draw_segments
+from vision.overlay import detections_to_segments, draw_segments
 
 INDEX_HTML = b"""<!doctype html><html><head><meta charset="utf-8"><title>GetAGrip Camera HUD</title>
 <style>body{margin:0;background:#020b12;color:#cdefff;font-family:monospace;display:grid;place-items:center;height:100vh}
@@ -145,14 +145,14 @@ def main() -> None:
         bus = None
 
     cam = open_camera(args.camera)
-    segmenter = None
+    live = None
     if args.seg == "on" or (args.seg == "auto" and getattr(cam, "is_fairino_sim", False)):
         try:
-            from vision.learned import make_segmenter
+            from vision.live import open_live_detector
 
-            segmenter = make_segmenter(cam)
+            live = open_live_detector(cam)
         except Exception as exc:
-            print(f"[mjpeg] segmentation overlay off: {exc}")
+            print(f"[mjpeg] detection overlay off: {exc}")
 
     def _capture_loop():
         period = 1.0 / max(args.fps, 1.0)
@@ -160,8 +160,9 @@ def main() -> None:
             t0 = time.monotonic()
             try:
                 bgr = cam.read()
-                if segmenter is not None:
-                    bgr = draw_segments(bgr, segmenter.segment(bgr), cam.read_depth() if hasattr(cam, "read_depth") else None)
+                if live is not None:
+                    depth = cam.read_depth() if hasattr(cam, "read_depth") else None
+                    bgr = draw_segments(bgr, detections_to_segments(live.update(bgr, depth, cam.K), bgr.shape[:2]), depth)
                 hub.update(draw_bus_overlay(bgr, bus_state), quality=args.quality)
             except Exception:
                 time.sleep(0.1)

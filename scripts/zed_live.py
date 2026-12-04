@@ -17,7 +17,7 @@ import numpy as np
 
 from vision.camera import open_camera
 from vision.locate import filter_segments_by_depth
-from vision.overlay import draw_segments
+from vision.overlay import detections_to_segments, draw_segments
 from vision.roi import DEFAULT_ROI, load_optional_roi, parse_roi, select_roi_interactive
 
 def depth_panel(depth: np.ndarray, min_m: float = 0.3, max_m: float = 2.0) -> np.ndarray:
@@ -49,18 +49,28 @@ def main() -> None:
 
     roi = None if args.no_roi else (parse_roi(args.roi) if args.roi is not None else load_optional_roi())
 
-    def make_seg(cam):
-        from vision.learned import make_segmenter
+    seg_kw = {"weights": args.weights, "conf": args.conf, "imgsz": args.imgsz}
 
-        return make_segmenter(cam, weights=args.weights, conf=args.conf, imgsz=args.imgsz, roi=roi)
+    def make_pipeline(cam):
+        """(live detector, raw segmenter): the calibrated pipeline shared with the perception node when a table
+        calibration exists, else just the segmenter (raw masks, no 3D)."""
+        from vision.live import open_live_detector
+
+        live = open_live_detector(cam, roi=roi, seg_kw=seg_kw)
+        if live is not None:
+            return live, None
+        from vision.learned import YoloeSegmenter
+
+        return None, YoloeSegmenter(**seg_kw)
 
     use_seg = not args.no_seg
     show_depth = args.depth
-    segmenter = None
+    live = segmenter = None
 
     win = f"ZED live ({args.camera}) [s: seg, d: depth, r: roi, q: quit]"
     with open_live_camera(args.camera, args.timeout) as cam:
-        segmenter = make_seg(cam) if use_seg else None
+        if use_seg:
+            live, segmenter = make_pipeline(cam)
         cv2.namedWindow(win, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(win, 1600 if show_depth else 1280, 450 if show_depth else 720)
         while True:
@@ -73,9 +83,14 @@ def main() -> None:
                 continue
             t1 = time.time()
             depth = cam.read_depth() if hasattr(cam, "read_depth") else None
-            dets = segmenter.segment(img, roi=roi) if use_seg and segmenter is not None else []
-            if dets and depth is not None:
-                dets = filter_segments_by_depth(dets, depth, getattr(cam, "K", None))
+            dets = []
+            if use_seg and live is not None:  # same path as the perception node: Locator + tracking + colour rule
+                if depth is not None or getattr(cam, "is_fairino_sim", False):
+                    dets = detections_to_segments(live.update(img, depth, getattr(cam, "K", None)), img.shape[:2])
+            elif use_seg and segmenter is not None:
+                dets = segmenter.segment(img, roi=roi)
+                if dets and depth is not None:
+                    dets = filter_segments_by_depth(dets, depth, getattr(cam, "K", None))
             t2 = time.time()
 
             vis = draw_segments(img, dets, depth) if use_seg else img.copy()
@@ -100,12 +115,15 @@ def main() -> None:
                 new_roi = select_roi_interactive(img)
                 if new_roi is not None:
                     roi = new_roi
+                    if live is not None:
+                        live.locator.set_roi(new_roi)
+                        live.reset()
                     roi.save(DEFAULT_ROI)
                     print(f"Saved object ROI {roi.rect} -> {DEFAULT_ROI}", flush=True)
             if k == ord("s"):
                 use_seg = not use_seg
-                if use_seg and segmenter is None:
-                    segmenter = make_seg(cam)
+                if use_seg and live is None and segmenter is None:
+                    live, segmenter = make_pipeline(cam)
 
 
 if __name__ == "__main__":
