@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import io
 import os
+import threading
 import time
 
 import numpy as np
@@ -45,6 +46,33 @@ def confirm(args, prompt: str = "Type 'yes' to continue: ") -> bool:
     return input(prompt).strip().lower() == "yes"
 
 
+class _LockedProxy:
+    """Thread-safe wrapper around the SDK's xmlrpc ServerProxy: one call at a time. The table demo's UI object
+    tracker polls get_tcp_pose at 30 Hz from a thread while the main thread streams ServoCart; two calls in flight on
+    one ServerProxy -> http.client.CannotSendRequest + replies swapped ('inverse kinematics: Idle'), 2026-12-04."""
+
+    def __init__(self, proxy):
+        self._proxy = proxy
+        self._lock = threading.RLock()
+
+    def __getattr__(self, name):
+        attr = getattr(self._proxy, name)
+        if not callable(attr):
+            return attr
+
+        def call(*a, **kw):
+            with self._lock:
+                return attr(*a, **kw)
+
+        return call
+
+
+def _lock_sdk_proxy(sdk) -> None:
+    proxy = getattr(sdk, "robot", None)
+    if proxy is not None and type(proxy).__name__ == "ServerProxy":
+        sdk.robot = _LockedProxy(proxy)
+
+
 @contextlib.contextmanager
 def connect(ip: str, sim: bool = False, viewer: bool = False):
     """Open a Fairino connection (real robot, or the simulator with sim=True).
@@ -66,6 +94,7 @@ def connect(ip: str, sim: bool = False, viewer: bool = False):
         robot = airo_fairino.Fairino(ip)
     if sim:
         print("[SIM] connected to the simulated Fairino FR3 (no real robot involved)")
+    _lock_sdk_proxy(robot.robot)
     from ui.telemetry import publish_fairino  # no-op unless started from the UI (launch.py)
 
     stop_telemetry = publish_fairino(robot.robot, "sim" if sim else "real")
