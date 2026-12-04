@@ -514,3 +514,43 @@ def test_refresh_pose_uses_fresh_scan_closest_detection():
     assert parked == [1] and np.allclose(new.xy, [0.01, -0.59])
     # not seen -> keep the last known pose
     assert refresh_pose(lambda: [], None, "coffee_cup", last) is last
+
+
+def test_interactive_wake_rescans_before_point():
+    """OPEN PALM wake (arm to listen pose) rescans: the POINT then selects the object at its NEW position."""
+    from types import SimpleNamespace
+
+    from tasks.table_demo import handle_interactive_taps
+    from vision.api import SeenObject
+
+    def mk(label, x, y):
+        T = np.eye(4)
+        T[:3, 3] = [x, y, -0.07]
+        return SeenObject(label, 0.9, T, (0.07, 0.07, 0.09), None, -0.07, np.zeros((4, 2)), 0.0)
+
+    calls = []
+
+    class G:
+        on_wake = staticmethod(lambda: calls.append("listen"))
+
+        def __init__(self):
+            self.n = 0
+
+        def wait_for_gesture(self):
+            self.n += 1
+            self.on_wake()  # what the palm dialogue does before accepting a POINT
+            if self.n == 1:
+                return SimpleNamespace(kind="point", xy=(0.30, -0.30))  # where the cup is NOW
+            return SimpleNamespace(kind="thumbs_up", xy=None)
+
+        def wait_for_drop_xy(self, label=None):
+            calls.append(("selected", label))
+            return None  # cancel: nothing moves
+
+    poses = {"coffee_cup": ObjectPose(0.10, -0.60), "paper_plate": ObjectPose(-0.10, -0.40)}
+    scan = lambda: [mk("coffee_cup", 0.30, -0.30), mk("paper_plate", -0.10, -0.40)]
+    g = G()
+    handle_interactive_taps(None, None, poses, -0.07, g, rescan_fn=scan, dry_run=True)
+    assert calls[0] == "listen" and ("selected", "coffee_cup") in calls
+    assert np.allclose(poses["coffee_cup"].xy, [0.30, -0.30])
+    assert g.on_wake is G.on_wake  # hook restored afterwards

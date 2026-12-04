@@ -526,6 +526,37 @@ def set_the_table(
     print("\n=== TABLE IS SET ===")
 
 
+def rescan_scene(rescan_fn: Callable[[], list], current_poses: dict[str, ObjectPose],
+                 footprints: dict[str, np.ndarray] | None) -> bool:
+    """Fresh scan -> update ``current_poses`` / ``footprints`` in place (per label: the detection closest to its last
+    known pose; labels not seen keep their last pose). True if the scan returned anything."""
+    try:
+        objs = rescan_fn()
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [Vision] rescan failed ({exc}); keeping the last known positions")
+        return False
+    if not objs:
+        print("  [Vision] rescan saw nothing; keeping the last known positions")
+        return False
+    best: dict[str, Any] = {}
+    for o in objs:
+        try:
+            label = canonical_label(o.label)
+        except ValueError:
+            continue
+        last = current_poses.get(label)
+        d = 0.0 if last is None else float(np.hypot(*(np.asarray(o.position[:2], float) - last.xy)))
+        if label not in best or d < best[label][0]:
+            best[label] = (d, o)
+    for label, (d, o) in best.items():
+        current_poses[label] = ObjectPose(float(o.position[0]), float(o.position[1]), o.yaw)
+        fp = np.asarray(getattr(o, "footprint", ()), dtype=float).reshape(-1, 2)
+        if footprints is not None and len(fp) >= 3:
+            footprints[label] = fp
+    print("  [Vision] rescanned: " + ", ".join(f"{k} ({v.x:+.3f}, {v.y:+.3f})" for k, v in sorted(current_poses.items())))
+    return True
+
+
 def handle_interactive_taps(
     robot,
     gripper,
@@ -541,12 +572,33 @@ def handle_interactive_taps(
     scene_tracker: SceneObjectTracker | None = None,
     verify_grab_fn: Callable[[], list] | None = None,
     pause_monitor: OpenPalmPauseMonitor | None = None,
+    rescan_fn: Callable[[], list] | None = None,
 ) -> None:
     """Wait for hand gestures: point selects the closest object, point again = destination, thumbs up = move it
-    (open palm stops the arm). Thumbs up without a selection ends (-> cleanup)."""
+    (open palm stops the arm). Thumbs up without a selection ends (-> cleanup). With ``rescan_fn``: every OPEN PALM
+    wake (arm to the listen pose) rescans the table before the POINT is taken."""
     print("\n=== STEP 2: INTERACTIVE MODE (point to move an object, thumbs up to clean up) ===")
     if hasattr(gestures, "set_objects"):
         gestures.set_objects(current_poses, table_z, footprints)
+    prev_wake = getattr(gestures, "on_wake", None)
+    if rescan_fn is not None and prev_wake is not None:
+        def wake_and_rescan() -> None:
+            prev_wake()  # arm to the listen pose
+            if rescan_scene(rescan_fn, current_poses, footprints) and hasattr(gestures, "set_objects"):
+                gestures.set_objects(current_poses, table_z, footprints)
+
+        gestures.on_wake = wake_and_rescan
+    try:
+        _interactive_loop(robot, gripper, current_poses, table_z, gestures, footprints=footprints,
+                          max_pick_dist_m=max_pick_dist_m, cfg=cfg, close_fn=close_fn, dry_run=dry_run,
+                          scene_tracker=scene_tracker, verify_grab_fn=verify_grab_fn, pause_monitor=pause_monitor)
+    finally:
+        if rescan_fn is not None and prev_wake is not None:
+            gestures.on_wake = prev_wake
+
+
+def _interactive_loop(robot, gripper, current_poses, table_z, gestures, *, footprints, max_pick_dist_m, cfg,
+                      close_fn, dry_run, scene_tracker, verify_grab_fn, pause_monitor) -> None:
     while True:
         event = gestures.wait_for_gesture()
         if event.kind == "thumbs_up":
@@ -801,6 +853,7 @@ class TableDemoPipeline:
                 self.robot, self.gripper, self.current_poses, self.table_z, self.gestures,
                 footprints=footprints, cfg=self.cfg, close_fn=self.close_fn, dry_run=self.dry_run,
                 scene_tracker=tracker, verify_grab_fn=verify_grab_fn, pause_monitor=self.pause_monitor,
+                rescan_fn=None if self.dry_run else self.get_objects_fn,
             )
 
             self._transition("cleanup")
