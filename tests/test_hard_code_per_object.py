@@ -9,6 +9,7 @@ from tasks.hard_code_per_object import (
     BORD_DIAMETER_M,
     CUP_DIAMETER_BOTTOM_M,
     ONDERLEGGER_DIAMETER_M,
+    SERVIETTE_LENGTH_M,
     SERVIETTE_WIDTH_M,
     CupGraspPlan,
     CupPlacePlan,
@@ -102,29 +103,29 @@ def test_round_scrape_plan_and_compensation_direction(label, diameter):
     assert np.isclose(plan.T_lift[2, 3], end_pose[2, 3] + cfg.lift_height_m)
 
 
-def test_serviette_plan_aligns_along_short_axis_closest_to_arm():
+def test_serviette_plan_aligns_along_long_axis_closest_to_arm():
     center = np.array([0.30, -0.20])
-    # Long axis along +x (yaw = 0) -> short axis along +/-y
-    arm_xy = np.array([0.30, 0.00])  # arm is on +y side
+    # Long axis along +x (yaw = 0) -> outward along +/-x
+    arm_xy = np.array([0.60, -0.20])  # arm is on +x side
     cfg = ScrapeGraspConfig()
 
     plan = plan_scrape_grasp("serviette", center, table_z=0.0, yaw=0.0, arm_xy=arm_xy, cfg=cfg)
 
     assert plan.label == "paper_napkin"
-    assert np.allclose(plan.outward_dir, [0.0, 1.0])
-    half_w = SERVIETTE_WIDTH_M / 2.0
-    assert np.allclose(plan.right_finger_xy, center + np.array([0.0, half_w - cfg.right_finger_inset_m]))
+    assert np.allclose(plan.outward_dir, [1.0, 0.0])
+    half_l = SERVIETTE_LENGTH_M / 2.0
+    assert np.allclose(plan.right_finger_xy, center + np.array([half_l - cfg.right_finger_inset_m, 0.0]))
     assert np.allclose(
         plan.left_finger_xy,
-        center + np.array([0.0, half_w - cfg.right_finger_inset_m + cfg.open_finger_span_m]),
+        center + np.array([half_l - cfg.right_finger_inset_m + cfg.open_finger_span_m, 0.0]),
     )
-    # Sideways compensation points toward right finger (-y)
-    assert np.allclose(plan.comp.sideways_dir, [0.0, -1.0, 0.0])
+    # Sideways compensation points toward right finger (-x)
+    assert np.allclose(plan.comp.sideways_dir, [-1.0, 0.0, 0.0])
 
-    # With arm on -y side, outward_dir flips to -y and compensation flips to +y
-    plan_neg = plan_scrape_grasp("paper_napkin", center, table_z=0.0, yaw=0.0, arm_xy=[0.30, -0.50], cfg=cfg)
-    assert np.allclose(plan_neg.outward_dir, [0.0, -1.0])
-    assert np.allclose(plan_neg.comp.sideways_dir, [0.0, 1.0, 0.0])
+    # With arm on -x side, outward_dir flips to -x and compensation flips to +x
+    plan_neg = plan_scrape_grasp("paper_napkin", center, table_z=0.0, yaw=0.0, arm_xy=[0.00, -0.20], cfg=cfg)
+    assert np.allclose(plan_neg.outward_dir, [-1.0, 0.0])
+    assert np.allclose(plan_neg.comp.sideways_dir, [1.0, 0.0, 0.0])
 
 
 def test_serviette_requires_yaw():
@@ -424,15 +425,15 @@ def test_plan_place_object_round_center_offset_and_z_clearance():
 
 def test_plan_place_serviette_rotates_wrist_to_target_yaw():
     cfg = ScrapeGraspConfig()
-    # Pick serviette with long axis along +x (yaw = 0) -> grasped along y
-    grasp = plan_scrape_grasp("serviette", [0.30, -0.20], table_z=0.0, yaw=0.0, arm_xy=[0.30, 0.0], cfg=cfg)
-    # Place serviette rotated 90 deg (long axis along +y, yaw = pi/2) -> closing_dir must align along +/-x
+    # Pick serviette with long axis along +x (yaw = 0) -> grasped along x
+    grasp = plan_scrape_grasp("serviette", [0.30, -0.20], table_z=0.0, yaw=0.0, arm_xy=[0.60, -0.20], cfg=cfg)
+    # Place serviette rotated 90 deg (long axis along +y, yaw = pi/2) -> closing_dir must align along +/-y
     place = plan_place_object(
         "serviette", [0.0, -0.50], table_z=0.0, target_yaw=np.pi / 2, current_closing_dir=grasp.closing_dir, cfg=cfg
     )
-    # closing_dir is perpendicular to target long axis (y) -> must be [+/-1, 0]
-    assert np.isclose(abs(place.closing_dir[0]), 1.0)
-    assert np.isclose(place.closing_dir[1], 0.0)
+    # closing_dir is parallel to target long axis (y) -> must be [0, +/-1]
+    assert np.isclose(place.closing_dir[0], 0.0)
+    assert np.isclose(abs(place.closing_dir[1]), 1.0)
     # TCP closing_axis (-x) in world frame must equal place.closing_dir
     assert np.allclose(-place.T_release[:2, 0], place.closing_dir)
     # Reconstructed object center lands on target [0.0, -0.50]
@@ -576,14 +577,14 @@ def test_round_scrape_grabs_side_perpendicular_to_camera_ray(label):
     assert np.allclose(plan.outward_dir, cands[0])
 
 
-def test_serviette_keeps_original_short_axis_with_camera_xy():
+def test_serviette_keeps_long_axis_with_camera_xy():
     cam_xy = (-0.65, -0.35)
     cfg = ScrapeGraspConfig(camera_xy=cam_xy)
-    # Napkin rotated 30 deg: short axis is perpendicular to long axis, NOT forced to camera ray
+    # Napkin rotated 30 deg: long axis is [cos(30), sin(30)], NOT forced to camera ray
     yaw = float(np.radians(30.0))
-    plan = plan_scrape_grasp("serviette", [0.10, -0.45], table_z=-0.07, yaw=yaw, arm_xy=[0.10, 0.0], cfg=cfg)
-    expected_short = np.array([-np.sin(yaw), np.cos(yaw)])
-    assert np.allclose(plan.outward_dir, expected_short)
+    plan = plan_scrape_grasp("serviette", [0.10, -0.45], table_z=-0.07, yaw=yaw, arm_xy=[0.50, -0.20], cfg=cfg)
+    expected_long = np.array([np.cos(yaw), np.sin(yaw)])
+    assert np.allclose(plan.outward_dir, expected_long)
 
 
 def test_default_camera_xy_loads_from_table_json():
@@ -612,7 +613,7 @@ def test_motion_executor_prefers_camera_aligned_directions():
 @pytest.mark.parametrize("label,extent_m,yaw", [
     ("onderleggertje", ONDERLEGGER_DIAMETER_M, None),
     ("paper_plate", BORD_DIAMETER_M, None),
-    ("paper_napkin", SERVIETTE_WIDTH_M, 0.0),
+    ("paper_napkin", SERVIETTE_LENGTH_M, 0.0),
 ])
 def test_flat_place_anti_fold_sweep_direction_and_diameter_height(label, extent_m, yaw):
     cfg = ScrapeGraspConfig(camera_xy=None)

@@ -198,8 +198,8 @@ def rank_scrape_outward_dirs(
     if canon == "paper_napkin":
         if yaw is None:
             return []
-        short_dir = np.array([-np.sin(float(yaw)), np.cos(float(yaw))], dtype=float)
-        cands = [short_dir, -short_dir]
+        long_dir = np.array([np.cos(float(yaw)), np.sin(float(yaw))], dtype=float)
+        cands = [long_dir, -long_dir]
         if float(np.dot(cands[1], pref)) > float(np.dot(cands[0], pref)):
             cands = [cands[1], cands[0]]
     else:

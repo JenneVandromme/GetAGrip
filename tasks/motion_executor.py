@@ -336,17 +336,17 @@ def _resolve_reachable_grasp_plan(
                 for u in ranked_out
             ]
         elif canon == "paper_napkin" and from_pose.yaw is not None:
-            # Explicit two opposite short-axis sides (arm-facing side first, other side on retry).
-            short_dir = np.array([-np.sin(float(from_pose.yaw)), np.cos(float(from_pose.yaw))], dtype=float)
+            # Explicit two opposite long-axis sides (arm-facing side first, other side on retry).
+            long_dir = np.array([np.cos(float(from_pose.yaw)), np.sin(float(from_pose.yaw))], dtype=float)
             if arm_xy is not None:
                 to_arm = np.asarray(arm_xy, dtype=float).reshape(2) - c_xy
-                if float(np.dot(short_dir, to_arm)) < 0.0:
-                    short_dir = -short_dir
+                if float(np.dot(long_dir, to_arm)) < 0.0:
+                    long_dir = -long_dir
             candidates = [
                 plan_object_grasp(
                     canon, c_xy, table_z, yaw=from_pose.yaw, arm_xy=arm_xy, stack_z_m=stack_z_m, cfg=cfg, outward_dir=u
                 )
-                for u in (short_dir, -short_dir)
+                for u in (long_dir, -long_dir)
             ]
         elif canon in ROUND_SCRAPE_DIAMETERS_M:
             # Round flat objects: primary direction (perpendicular to camera ray if calibrated, else arm-facing),

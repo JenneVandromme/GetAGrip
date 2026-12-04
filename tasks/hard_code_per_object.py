@@ -219,12 +219,12 @@ def canonical_label(label: str) -> str:
 
 
 def object_half_extent_m(label: str) -> float:
-    """Distance from object center to the grasped border [m] (radius for round, width/2 for serviette)."""
+    """Distance from object center to the grasped border [m] (radius for round, length/2 for serviette)."""
     canon = canonical_label(label)
     if canon in ROUND_SCRAPE_DIAMETERS_M:
         return 0.5 * ROUND_SCRAPE_DIAMETERS_M[canon]
     if canon == "paper_napkin":
-        return 0.5 * SERVIETTE_WIDTH_M
+        return 0.5 * SERVIETTE_LENGTH_M
     if canon == "lid":
         raise NotImplementedError("Grasp/place for 'lid' is not implemented yet.")
     if canon == "coffee_cup":
@@ -617,6 +617,20 @@ def _choose_short_axis_outward_dir(
     return short_dir
 
 
+def _choose_long_axis_outward_dir(
+    center_xy: np.ndarray,
+    long_axis_yaw: float,
+    arm_xy: np.ndarray | None,
+) -> np.ndarray:
+    """Pick the outward unit vector along the long (length) axis closest to ``arm_xy``."""
+    long_dir = np.array([np.cos(long_axis_yaw), np.sin(long_axis_yaw)], dtype=float)
+    if arm_xy is not None:
+        to_arm = np.asarray(arm_xy, dtype=float).reshape(2) - center_xy
+        if float(np.dot(long_dir, to_arm)) < 0.0:
+            long_dir = -long_dir
+    return long_dir
+
+
 # ---------------------------------------------------------------------------
 # Planning: flat scrape objects & horizontal cup
 # ---------------------------------------------------------------------------
@@ -748,7 +762,7 @@ def plan_scrape_grasp(
     elif canon == "paper_napkin":
         if yaw is None:
             raise ValueError("serviette / paper_napkin requires `yaw` (orientation of its long side in radians)")
-        outward_dir = _choose_short_axis_outward_dir(c_xy, float(yaw), a_xy)
+        outward_dir = _choose_long_axis_outward_dir(c_xy, float(yaw), a_xy)
     else:
         raise ValueError(f"Unsupported object label: {canon!r}")
 
@@ -842,7 +856,7 @@ def plan_place_object(
         if target_yaw is None:
             closing_dir = cur_dir if cur_dir is not None else np.array([1.0, 0.0], dtype=float)
         else:
-            cand = np.array([-np.sin(float(target_yaw)), np.cos(float(target_yaw))], dtype=float)
+            cand = np.array([np.cos(float(target_yaw)), np.sin(float(target_yaw))], dtype=float)
             if cur_dir is not None and float(np.dot(cand, cur_dir)) < 0.0:
                 cand = -cand
             closing_dir = cand

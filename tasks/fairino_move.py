@@ -24,9 +24,9 @@ from robot.fairino_arm import FairinoArm
 from tasks.finger_compensation import FingerCompensation, perpendicular
 from tasks.hard_code_per_object import (
     ROUND_SCRAPE_DIAMETERS_M,
-    SERVIETTE_WIDTH_M,
+    SERVIETTE_LENGTH_M,
+    _choose_long_axis_outward_dir,
     _choose_round_outward_dir,
-    _choose_short_axis_outward_dir,
 )
 from vision.api import SeenObject
 
@@ -181,12 +181,12 @@ def choose_strategy(obj: SeenObject, params: MoveParams) -> str:
 
 
 def _object_scrape_extent(obj: SeenObject) -> float:
+    if obj.label == "paper_napkin":
+        return float(obj.length) if obj.length > 0.04 else float(SERVIETTE_LENGTH_M)
     if obj.width > 0.04:
         return float(obj.width)
     if obj.label in ROUND_SCRAPE_DIAMETERS_M:
         return float(ROUND_SCRAPE_DIAMETERS_M[obj.label])
-    if obj.label == "paper_napkin":
-        return float(SERVIETTE_WIDTH_M)
     return 0.08
 
 
@@ -196,7 +196,7 @@ def _plan_scrape_for_arm(arm: FairinoArm, obj: SeenObject, p: MoveParams) -> tup
     arm_xy = np.asarray(arm.get_tcp_pose(), dtype=float)[:2, 3]
     if obj.label == "paper_napkin":
         yaw = 0.0 if obj.yaw is None else float(obj.yaw)
-        primary_dir = _choose_short_axis_outward_dir(c_xy, yaw, arm_xy)
+        primary_dir = _choose_long_axis_outward_dir(c_xy, yaw, arm_xy)
     else:
         primary_dir = _choose_round_outward_dir(c_xy, arm_xy)
 

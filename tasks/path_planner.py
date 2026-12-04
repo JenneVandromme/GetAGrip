@@ -315,17 +315,17 @@ def _held_object_world_spheres(T_tcp: np.ndarray, held: HeldObject) -> tuple[np.
     center_local = held.center_offset_m * ax + held.dz_closed_m * z_local
 
     if held.label == "paper_napkin":
-        # Short axis is along `ax` (width = 10.3 cm), long axis along `perp` (length = 19.7 cm).
-        hw = max(0.0, 0.5 * SERVIETTE_WIDTH_M - r_disc)
+        # Long axis is along `ax` (length = 19.7 cm), short axis along `perp` (width = 10.3 cm).
         hl = max(0.0, 0.5 * SERVIETTE_LENGTH_M - r_disc)
+        hw = max(0.0, 0.5 * SERVIETTE_WIDTH_M - r_disc)
         offsets_local = [
             center_local,
-            center_local + hw * ax + hl * perp,
-            center_local + hw * ax - hl * perp,
-            center_local - hw * ax + hl * perp,
-            center_local - hw * ax - hl * perp,
-            center_local + hl * perp,
-            center_local - hl * perp,
+            center_local + hl * ax + hw * perp,
+            center_local + hl * ax - hw * perp,
+            center_local - hl * ax + hw * perp,
+            center_local - hl * ax - hw * perp,
+            center_local + hl * ax,
+            center_local - hl * ax,
         ]
     else:
         diam = {
