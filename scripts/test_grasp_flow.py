@@ -102,8 +102,8 @@ class HandArm:
         return self.T
 
 
-def run_scrape(robot, plan, gripper, cfg, args, q_hover, release=open_fingers) -> list[tuple]:
-    print("  -> hover");                 move_to_hover(robot, plan, cfg, q_hover)
+def run_scrape(robot, plan, gripper, cfg, args, q_hover, release=open_fingers, q_path=None) -> list[tuple]:
+    print("  -> hover");                 move_to_hover(robot, plan, cfg, q_hover, q_path=q_path)
     print("  -> open fingers");          open_fingers(gripper, plan.comp.start)
     print("  -> descend to table");      descend_to_table(robot, plan, cfg)
     wait_for_y("CLOSE (compensated close)")
@@ -125,8 +125,8 @@ def run_scrape(robot, plan, gripper, cfg, args, q_hover, release=open_fingers) -
     return log
 
 
-def run_cup(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
-    print("  -> hover");                 move_to_hover(robot, plan, cfg, q_hover)
+def run_cup(robot, plan, gripper, cfg, args, q_hover, q_path=None) -> list[tuple]:
+    print("  -> hover");                 move_to_hover(robot, plan, cfg, q_hover, q_path=q_path)
     print("  -> open fingers");          open_fingers(gripper)
     print("  -> move towards cup");      approach_cup(robot, plan, cfg)
     wait_for_y("GRAB the cup")
@@ -138,14 +138,14 @@ def run_cup(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
     return []
 
 
-def run_lid(robot, plan, gripper, cfg, args, q_hover) -> list[tuple]:
+def run_lid(robot, plan, gripper, cfg, args, q_hover, q_path=None) -> list[tuple]:
     """Lid: like the scrape flow, but closes to ``LID_CLOSE_PCT`` (cfg) and releases with ``release_lid``."""
-    return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_lid)
+    return run_scrape(robot, plan, gripper, cfg, args, q_hover, release=release_lid, q_path=q_path)
 
 
-def run_lid2(robot, plan: LidOnCupPlan, gripper, cfg, args, q_hover) -> list[tuple]:
+def run_lid2(robot, plan: LidOnCupPlan, gripper, cfg, args, q_hover, q_path=None) -> list[tuple]:
     """Lid v2 = lid onto the cup (``execute_lid_on_cup`` with a y before the grab and before the release)."""
-    print("  -> hover over the lid");   move_to_hover(robot, plan, cfg, q_hover)
+    print("  -> hover over the lid");   move_to_hover(robot, plan, cfg, q_hover, q_path=q_path)
     print("  -> open fingers");         open_fingers(gripper)
     print("  -> down: open fingertips 6 mm above the table"); descend_to_table(robot, plan, cfg)
     wait_for_y(f"CLOSE on the lid ({plan.comp.end:g} % at {plan.comp.speed:g} %/s)")
@@ -276,31 +276,37 @@ def _acquire_objects(args) -> list | None:
     return objs
 
 
-def _best_scrape_plan(robot, args, label, arm_xy, cfg, objs, plan):
-    """The edge facing the TCP can be unreachable (e.g. after dragging the arm): try 12 edges around the object."""
-    import logging
-
+def _best_scrape_plan(robot, args, label, arm_xy, cfg, objs, plan, sibling_obs=()):
+    """The edge facing the TCP can be unreachable or blocked by a sibling object: try 12 edges around the object."""
     from loguru import logger
+
+    from tasks.path_planner import check_grasp_plan_collisions, obstacles_3d_from_any
 
     logger.disable("airo_robots")  # silence the per-candidate IK failures
     q_now = np.asarray(robot.get_joint_configuration(), dtype=float)
     c = np.asarray(plan.center_xy, dtype=float)
+    obs_3d = obstacles_3d_from_any(sibling_obs, plan.table_z, exclude_labels=(plan.label,)) if sibling_obs else []
     best, first = None, None
     try:
-        for k in range(13):
-            if k == 0:
-                cand = plan
-            else:
-                a = np.radians(30.0 * (k - 1))
-                cand = _build_plan(args, label, arm_xy=c + 0.35 * np.array([np.cos(a), np.sin(a)]), cfg=cfg, objs=objs)
-            q, iss = check_plan_reachability(robot, cand)
-            if first is None:
-                first = (cand, q, iss)
-            if iss or q is None:
-                continue
-            jump = float(np.degrees(np.abs(np.asarray(q) - q_now)).max())
-            if best is None or jump < best[0]:
-                best = (jump, cand, q, iss)
+        for col_margin in ((0.012, 0.002) if obs_3d else (0.012,)):
+            for k in range(13):
+                if k == 0:
+                    cand = plan
+                else:
+                    a = np.radians(30.0 * (k - 1))
+                    cand = _build_plan(args, label, arm_xy=c + 0.35 * np.array([np.cos(a), np.sin(a)]), cfg=cfg, objs=objs)
+                q, iss = check_plan_reachability(robot, cand)
+                if not iss and q is not None and obs_3d:
+                    iss = check_grasp_plan_collisions(robot, cand, q, obs_3d, cfg=cfg, margin_m=col_margin)
+                if first is None:
+                    first = (cand, q, iss)
+                if iss or q is None:
+                    continue
+                jump = float(np.degrees(np.abs(np.asarray(q) - q_now)).max())
+                if best is None or jump < best[0]:
+                    best = (jump, cand, q, iss)
+            if best is not None:
+                break
     finally:
         logger.enable("airo_robots")
     if best is None:
@@ -431,20 +437,57 @@ def main() -> None:
         plan = _build_plan(args, label, arm_xy=arm_xy, cfg=cfg, objs=objs)
         if (args.flow == "cup") != isinstance(plan, CupGraspPlan) or (args.flow == "lid2") != isinstance(plan, LidOnCupPlan):
             raise SystemExit(f"Selected object {plan.label!r} does not match --flow {args.flow}")
-        if isinstance(plan, CupGraspPlan):  # try rotated approaches when the radial one is out of reach
+
+        from tasks.collision_planner import TableObstacle
+        from tasks.path_planner import (
+            check_grasp_plan_collisions,
+            obstacle_3d_from_table_obstacle,
+            obstacles_3d_from_any,
+            plan_joint_path,
+        )
+
+        sibling_obs: list[TableObstacle] = []
+        if objs:
+            for o in objs:
+                if o.label.strip().lower() != plan.label:
+                    sibling_obs.append(TableObstacle(label=o.label, xy=np.asarray(o.position[:2], dtype=float), yaw=o.yaw))
+
+        if isinstance(plan, CupGraspPlan):  # try rotated approaches when the radial one is out of reach or blocked
             from tasks.hard_code_per_object import reachable_cup_plan
 
             plan, q_hover, issues = reachable_cup_plan(robot, plan, cfg)
+            if not issues and q_hover is not None and sibling_obs:
+                obs_3d = obstacles_3d_from_any(sibling_obs, plan.table_z, exclude_labels=("coffee_cup",))
+                issues = check_grasp_plan_collisions(robot, plan, q_hover, obs_3d, cfg=cfg)
         elif isinstance(plan, LidOnCupPlan):
             q_hover, issues = check_plan_reachability(robot, plan)
-        else:  # flat: try edges all around, keep the reachable one closest to the current joints
-            plan, q_hover, issues = _best_scrape_plan(robot, args, label, arm_xy, cfg, objs, plan)
+        else:  # flat: try edges all around, keep the collision-free reachable one closest to the current joints
+            plan, q_hover, issues = _best_scrape_plan(robot, args, label, arm_xy, cfg, objs, plan, sibling_obs=sibling_obs)
+
+        q_path = None
+        if not issues and q_hover is not None and hasattr(robot, "get_joint_configuration"):
+            transit_obs = obstacles_3d_from_any(sibling_obs, plan.table_z)
+            if isinstance(plan, CupGraspPlan):
+                transit_obs.append(obstacle_3d_from_table_obstacle(TableObstacle("coffee_cup", plan.center_xy), plan.table_z))
+            try:
+                q_now = np.asarray(robot.get_joint_configuration(), dtype=float)
+                q_path = plan_joint_path(robot, q_now, q_hover, transit_obs, plan.table_z, fingers_open=True)
+                if len(q_path) > 1:
+                    print(f"  [Planner] Transit to {plan.label}: avoiding obstacle(s) via {len(q_path)} MoveJ steps")
+            except RuntimeError as exc:
+                issues.append(str(exc))
+
         print()
         print_plan(plan, cfg)
 
         issues += preflight(robot, st)
-        if q_hover is not None:  # big one-shot MoveJ = wrist swings through the arm/gripper (seen 2026-12-04)
-            issues += big_joint_moves(np.asarray(q_hover) - robot.get_joint_configuration())
+        if q_hover is not None:  # check EVERY MoveJ leg for big wrist/joint swings (safe against hardware/cable twist)
+            chain = [np.asarray(robot.get_joint_configuration(), dtype=float)] + (q_path if q_path else [np.asarray(q_hover, dtype=float)])
+            for leg_i in range(len(chain) - 1):
+                bad = big_joint_moves(chain[leg_i + 1] - chain[leg_i])
+                if bad:
+                    issues += bad
+                    break
         if issues:
             print("\nNOT moving, because:")
             for issue in issues:
@@ -466,7 +509,7 @@ def main() -> None:
                 gripper = connect_gripper(args.gripper_name, sim=args.sim)
             run = FLOWS[args.flow]
             with armed(sdk, args.speed, gripper):
-                log = run(robot, plan, gripper, cfg, args, q_hover)
+                log = run(robot, plan, gripper, cfg, args, q_hover, q_path=q_path)
             print("Done.")
         except KeyboardInterrupt:
             print("Stopped.")
